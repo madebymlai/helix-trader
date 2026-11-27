@@ -369,3 +369,28 @@ fn a_contract_defined_twice_is_read_once_as_its_latest_definition() {
         )]
     );
 }
+
+/// OG's September and October options exercise into October's future, GCV26 (COMEX rule
+/// 115101), a month GC's roll calendar never trades.
+#[rstest]
+fn a_roots_options_on_a_contract_of_any_month_are_read() {
+    const JULY: &str = "2026-07-01T10:00:00Z";
+    let october = vec![
+        option("OGU26 C3700.GLBX", "GCV26", "2026-08-26T17:30:00Z", JULY),
+        option("OGV26 P3700.GLBX", "GCV26", "2026-09-24T17:30:00Z", JULY),
+        option("OGZ26 C3700.GLBX", "GCZ26", "2026-11-23T18:30:00Z", JULY),
+    ];
+    let series = series("GC.GLBX", &["OG"], 2);
+
+    let read = series.defined(&defined(october.clone())).unwrap();
+
+    let read: BTreeSet<InstrumentId> = read.iter().map(|contract| contract.id).collect();
+    assert_eq!(
+        read,
+        ids(&["OGU26 C3700.GLBX", "OGV26 P3700.GLBX", "OGZ26 C3700.GLBX"])
+    );
+    assert_eq!(
+        *set_at(&series, &october, at("2026-08-03T00:00:00Z")).members(),
+        ids(&["OGU26 C3700.GLBX", "OGV26 P3700.GLBX"])
+    );
+}

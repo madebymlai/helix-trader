@@ -143,7 +143,9 @@ impl OptionSeries {
     /// Returns whether `contract` is an option of one of the series' products on its underlying.
     ///
     /// The contract's underlying, on the contract's venue, is the series' underlying itself or,
-    /// when that is a futures root of the roll calendar, a dated contract of it (`rolls::root_of`).
+    /// when that is a futures root of the roll calendar, a dated contract of it in any month
+    /// (`rolls::dated_root_of`), whether the root rolls through that month or not: OG's September
+    /// and October options exercise into October's future, which GC never rolls through.
     #[must_use]
     pub fn reads(&self, contract: &OptionContract) -> bool {
         contract.id.venue == self.underlying.venue
@@ -154,7 +156,7 @@ impl OptionSeries {
 
     fn on_underlying(&self, contract: &OptionContract) -> bool {
         let underlying = underlying_of(contract);
-        underlying == self.underlying || rolls::root_of(underlying) == Some(self.underlying)
+        underlying == self.underlying || rolls::dated_root_of(underlying) == Some(self.underlying)
     }
 
     /// The underlying the cache is asked for by (`Cache::instruments`): the series' own, or none
