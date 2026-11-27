@@ -142,6 +142,7 @@ async fn fill_catalog_fills_an_idealpro_pairs_bid_and_ask_minute_bars() {
         bar_types: vec![bid, ask],
         ticks: vec![],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let start: Timestamp = "2026-11-12T10:00:00Z".parse().unwrap();

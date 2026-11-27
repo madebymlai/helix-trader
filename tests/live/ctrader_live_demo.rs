@@ -112,6 +112,7 @@ async fn live_gold_quotes_and_bars_built_from_them_follow_a_warmup_up_to_now() {
         ticks: vec![],
         custom: vec![],
         warmup,
+        options: vec![],
     };
     let record = Rc::new(RefCell::new(Record::default()));
     let fed = Rc::new(crate::FedBars::default());

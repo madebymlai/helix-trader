@@ -47,6 +47,7 @@ mod backtest_model_ema_trained;
 mod backtest_model_stake;
 mod backtest_okx_swap;
 mod backtest_okx_swap_funding;
+mod backtest_option_series;
 mod backtest_quote_gap;
 mod backtest_read_only_venue;
 mod backtest_retrain;

@@ -5,7 +5,7 @@
 //! - a value it cannot read
 //! - an unknown strategy
 //! - a window, or a train's span, that does not end after its start
-//! - a config it cannot load
+//! - a config it cannot load, an option series it cannot read among them
 //! - a train for a strategy with no model
 //!
 //! Each refusal exits non-zero and puts the flag or the facts in stderr ahead of clap's usage,
@@ -282,6 +282,107 @@ fn the_binary_refuses_a_command_line_naming_why_and_runs_nothing(
     let refusal = stderr.split("\nUsage:").next().unwrap();
     for part in named {
         assert!(refusal.contains(part), "{part}: {stderr}");
+    }
+    assert_eq!(stdout, "");
+    assert!(!dir.path().join("catalog").exists());
+}
+
+/// The EMA crossover's config, reading its hourly bars and `entry`, an option series.
+fn reading_options(entry: &str) -> String {
+    format!(
+        r#"
+[data]
+series = [
+  {{ data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = {{ step = 1, aggregation = "HOUR", price_type = "MID" }} }},
+  {entry},
+]
+warmup = "72h"
+
+[indicators.fast]
+period = 10
+
+[indicators.slow]
+period = 30
+
+[trade]
+instruments = [{{ instrument_id = "XAUUSD.ICMARKETS" }}]
+risk = "0.5%"
+"#
+    )
+}
+
+const GOLD_OPTIONS: &str =
+    r#"{ data = "trades", option_underlying = "GC.GLBX", products = ["OG", "OG1"], expiries = 2 }"#;
+
+/// Each entry is the series `GOLD_OPTIONS` changed in one key. A key of another kind of series is
+/// refused beside `option_underlying` as a key foreign to a kind is. The crossover reads its bars
+/// alone, so it reads no option series.
+#[rstest]
+#[case::an_empty_list_of_products(
+    GOLD_OPTIONS.replace(r#"["OG", "OG1"]"#, "[]"),
+    &["GC.GLBX", "products"]
+)]
+#[case::no_products(GOLD_OPTIONS.replace(r#"products = ["OG", "OG1"], "#, ""), &["GC.GLBX", "products"])]
+#[case::a_product_listed_twice(
+    GOLD_OPTIONS.replace(r#"["OG", "OG1"]"#, r#"["OG", "OG1", "OG"]"#),
+    &["GC.GLBX", "OG", "products[2]"]
+)]
+#[case::zero_expiries(GOLD_OPTIONS.replace("expiries = 2", "expiries = 0"), &["GC.GLBX", "expiries"])]
+#[case::no_expiries(GOLD_OPTIONS.replace(", expiries = 2", ""), &["GC.GLBX", "expiries"])]
+#[case::a_bar_spec(
+    GOLD_OPTIONS.replace(" }", r#", bar_spec = { step = 1, aggregation = "HOUR", price_type = "LAST" } }"#),
+    &["GC.GLBX", "bar_spec"]
+)]
+#[case::a_from(
+    GOLD_OPTIONS.replace(" }", r#", from = { step = 1, aggregation = "MINUTE", aggregation_source = "EXTERNAL" } }"#),
+    &["GC.GLBX", "from"]
+)]
+#[case::an_instrument_id(
+    GOLD_OPTIONS.replace(" }", r#", instrument_id = "GCZ26.GLBX" }"#),
+    &["GC.GLBX", "instrument_id"]
+)]
+#[case::an_identifier(GOLD_OPTIONS.replace(" }", r#", identifier = "OG" }"#), &["GC.GLBX", "identifier"])]
+#[case::metadata(
+    GOLD_OPTIONS.replace(" }", r#", metadata = { source = "options" } }"#),
+    &["GC.GLBX", "metadata"]
+)]
+#[case::products_without_an_option_underlying(
+    GOLD_OPTIONS.replace(r#"option_underlying = "GC.GLBX""#, r#"instrument_id = "GCZ26.GLBX""#),
+    &["option_underlying", "products"]
+)]
+#[case::a_data_kind_its_venue_serves_no_options_as(
+    GOLD_OPTIONS.replace(r#""trades""#, r#""quotes""#),
+    &["data.series[1]", "GLBX", "TradeTick", "QuoteTick"]
+)]
+#[case::a_venue_serving_no_options(
+    GOLD_OPTIONS.replace("GC.GLBX", "SPY.ARCA"),
+    &["data.series[1]", "ARCA", "GLBX", "OPRA"]
+)]
+#[case::an_option_series_no_feature_reads(
+    GOLD_OPTIONS.to_string(),
+    &["data.series[1]", "does not read", "TradeTick of the options on GC.GLBX of OG, OG1"]
+)]
+fn the_binary_refuses_an_option_series_it_cannot_read_naming_its_entry(
+    #[case] entry: String,
+    #[case] named: &[&str],
+) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ema.toml"), reading_options(&entry)).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+        .env_clear()
+        .current_dir(dir.path())
+        .args(argv(&[&BACKTEST, &COSTS]))
+        .output()
+        .unwrap();
+
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(!output.status.success(), "{stdout}{stderr}");
+    for part in named.iter().chain(&["ema.toml"]) {
+        assert!(stderr.contains(part), "{part}: {stderr}");
     }
     assert_eq!(stdout, "");
     assert!(!dir.path().join("catalog").exists());

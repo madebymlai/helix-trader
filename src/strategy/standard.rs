@@ -1,6 +1,7 @@
 use std::{
     fmt::{Debug, Display},
     marker::PhantomData,
+    num::NonZeroUsize,
     str::FromStr,
 };
 
@@ -27,6 +28,7 @@ use super::{
 };
 use crate::{
     model::config::{ModelConfig, ModelSection},
+    option_series::{OptionProduct, OptionSeries},
     rolls::Transition,
     venues,
 };
@@ -249,7 +251,7 @@ impl<P: Part> StandardConfig<P> {
             .iter()
             .filter_map(|series| match series {
                 Series::Ticks(ticks) => Some(ticks.clone()),
-                Series::Bars(_) | Series::Custom(_) => None,
+                Series::Bars(_) | Series::Custom(_) | Series::Options(_) => None,
             })
             .chain(self.trade.quotes_unpriced_by(&self.data))
             .collect();
@@ -259,8 +261,8 @@ impl<P: Part> StandardConfig<P> {
                 Series::Bars(bars) if !bar_types.contains(&bars) => bar_types.push(bars),
                 Series::Ticks(read) if !ticks.contains(&read) => ticks.push(read),
                 Series::Bars(_) | Series::Ticks(_) => {}
-                Series::Custom(custom) => {
-                    unreachable!("a pair's rates are read from its bars or quotes, not {custom}")
+                Series::Custom(_) | Series::Options(_) => {
+                    unreachable!("a pair's rates are read from its bars or quotes, not {series}")
                 }
             }
         }
@@ -271,6 +273,11 @@ impl<P: Part> StandardConfig<P> {
                 .data
                 .custom()
                 .map(|(_, custom)| custom.clone())
+                .collect(),
+            options: self
+                .data
+                .options()
+                .map(|(_, options)| options.clone())
                 .collect(),
             warmup: self.data.warmup,
         }
@@ -297,7 +304,7 @@ impl DataConfig {
     pub fn bar_types(&self) -> impl Iterator<Item = BarType> + '_ {
         self.series.iter().filter_map(|series| match series {
             Series::Bars(bar_type) => Some(*bar_type),
-            Series::Ticks(_) | Series::Custom(_) => None,
+            Series::Ticks(_) | Series::Custom(_) | Series::Options(_) => None,
         })
     }
 
@@ -307,7 +314,17 @@ impl DataConfig {
             .enumerate()
             .filter_map(|(i, series)| match series {
                 Series::Custom(custom) => Some((i, custom)),
-                Series::Bars(_) | Series::Ticks(_) => None,
+                Series::Bars(_) | Series::Ticks(_) | Series::Options(_) => None,
+            })
+    }
+
+    fn options(&self) -> impl Iterator<Item = (usize, &OptionSeries)> + '_ {
+        self.series
+            .iter()
+            .enumerate()
+            .filter_map(|(i, series)| match series {
+                Series::Options(options) => Some((i, options)),
+                Series::Bars(_) | Series::Ticks(_) | Series::Custom(_) => None,
             })
     }
 
@@ -316,7 +333,8 @@ impl DataConfig {
     /// Nautilus prices a market order and the top of a simulated L1 book from its bars, quotes or
     /// trades. The risk engine prices from the cache's bid or ask, last trade or external bar
     /// (`Cache::price` reads quotes and trades alone). An L1 book ignores deltas. So depth, deltas
-    /// and custom series do not price it.
+    /// and custom series do not price it. Nor does an option series, whose contracts are known
+    /// only from their definitions, never by id in the config.
     #[must_use]
     pub fn prices(&self, instrument_id: InstrumentId) -> bool {
         self.series.iter().any(|series| match series {
@@ -328,7 +346,7 @@ impl DataConfig {
                         NautilusDataType::QuoteTick | NautilusDataType::TradeTick
                     )
             }
-            Series::Custom(_) => false,
+            Series::Custom(_) | Series::Options(_) => false,
         })
     }
 
@@ -410,6 +428,15 @@ impl DataConfig {
             }
             if let Err(e) = venues::serves_custom(custom) {
                 errors.push(ConfigError::invalid_value(field, format!("{e:#}")));
+            }
+        }
+
+        for (i, options) in self.options() {
+            if let Err(e) = venues::serves_options(options) {
+                errors.push(ConfigError::invalid_value(
+                    format!("data.series[{i}]"),
+                    format!("{e:#}"),
+                ));
             }
         }
         let venue = self
@@ -509,6 +536,11 @@ impl DataConfig {
 ///   is a custom series (see `CustomSeries`). It brings no instrument. Under a root's id it rolls
 ///   as the root's other series do (`CustomSeries::root`). It is keyed by its identifier alone: an
 ///   `instrument_id` is refused, pointing at the identifier.
+/// - `{ data, option_underlying, products, expiries }` is an option series (see `OptionSeries`):
+///   the `data` of the contracts of `products` on the option underlying at its `expiries` nearest
+///   expiries. The `option_underlying` key, in place of `instrument_id`, marks the entry as the
+///   underlying's options, so its name is never read as a series of its own. It takes none of the
+///   other keys.
 /// - Any other series, of an instrument, is ticks (see `TickSeries`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "SeriesFields")]
@@ -516,6 +548,7 @@ pub enum Series {
     Bars(BarType),
     Ticks(TickSeries),
     Custom(CustomSeries),
+    Options(OptionSeries),
 }
 
 impl Display for Series {
@@ -524,6 +557,7 @@ impl Display for Series {
             Self::Bars(bar_type) => write!(f, "bars {bar_type}"),
             Self::Ticks(ticks) => write!(f, "{ticks}"),
             Self::Custom(custom) => write!(f, "{custom}"),
+            Self::Options(options) => write!(f, "{options}"),
         }
     }
 }
@@ -580,6 +614,12 @@ struct SeriesFields {
     bar_spec: Option<BarSpecification>,
     #[serde(default)]
     from: Option<CompositeSource>,
+    #[serde(default)]
+    option_underlying: Option<InstrumentId>,
+    #[serde(default)]
+    products: Option<Vec<String>>,
+    #[serde(default)]
+    expiries: Option<usize>,
 }
 
 impl TryFrom<SeriesFields> for Series {
@@ -587,6 +627,8 @@ impl TryFrom<SeriesFields> for Series {
 
     /// Builds a series from its fields.
     ///
+    /// - An option series needs its `option_underlying`, `products` and `expiries`, one or more,
+    ///   and takes no other key (`options`).
     /// - A custom series needs an `identifier` and takes `metadata`. It takes no instrument.
     /// - Any other series needs an `instrument_id` and takes neither.
     /// - Bars need a `bar_spec` and take a `from`, which Nautilus checks
@@ -599,7 +641,29 @@ impl TryFrom<SeriesFields> for Series {
             metadata,
             bar_spec,
             from,
+            option_underlying,
+            products,
+            expiries,
         } = fields;
+
+        if let Some(underlying) = option_underlying {
+            let others = [
+                ("instrument_id", instrument_id.is_some()),
+                ("identifier", identifier.is_some()),
+                ("metadata", metadata.is_some()),
+                ("bar_spec", bar_spec.is_some()),
+                ("from", from.is_some()),
+            ];
+            return options(&data, underlying, products, expiries, &others).map(Self::Options);
+        }
+
+        if products.is_some() || expiries.is_some() {
+            return Err(format!(
+                "products and expiries are of an option series, keyed by option_underlying, not \
+                 of the {data}"
+            ));
+        }
+
         if let Ok(NautilusDataType::Custom { type_name }) = NautilusDataType::from_str(&data) {
             let Some(identifier) = identifier else {
                 return Err(match instrument_id {
@@ -657,6 +721,45 @@ impl TryFrom<SeriesFields> for Series {
         };
         Ok(Self::Bars(bar_type))
     }
+}
+
+/// Builds the option series of `data` on `underlying` from its keys.
+///
+/// `others` are the keys of the other kinds, each with whether it is given. The data kind is any
+/// Nautilus data type here: the venue's row decides which it serves (`venues::serves_options`).
+fn options(
+    data: &str,
+    underlying: InstrumentId,
+    products: Option<Vec<String>>,
+    expiries: Option<usize>,
+    others: &[(&str, bool)],
+) -> Result<OptionSeries, String> {
+    let given: Vec<&str> = others
+        .iter()
+        .filter(|&&(_, given)| given)
+        .map(|&(key, _)| key)
+        .collect();
+
+    if !given.is_empty() {
+        return Err(format!(
+            "the options of {underlying} are keyed by option_underlying, products and expiries: \
+             they take no {}",
+            given.join(", ")
+        ));
+    }
+    let data = NautilusDataType::from_str(data).map_err(|e| e.to_string())?;
+    let products = products
+        .unwrap_or_default()
+        .iter()
+        .map(|code| OptionProduct::new(code))
+        .collect::<Result<Vec<_>, _>>()?;
+    let expiries = expiries.and_then(NonZeroUsize::new).ok_or_else(|| {
+        format!(
+            "the options of {underlying} need expiries, the number of their nearest expiries \
+             read, at least 1"
+        )
+    })?;
+    OptionSeries::new(data, underlying, products, expiries)
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -1036,6 +1139,7 @@ mod tests {
                     instrument_id: InstrumentId::from("ESH24.CME"),
                 }],
                 custom: vec![],
+                options: vec![],
                 warmup: SignedDuration::from_hours(720),
             }
         );
@@ -1870,6 +1974,40 @@ mod tests {
         let err = load(&with_custom(&[US10Y, US10Y])).unwrap_err();
 
         assert_eq!(fields_of(&err), ["data.series[4]"]);
+    }
+
+    #[rstest]
+    #[case::on_a_futures_root("GC.GLBX", &["OG", "OG1"], 2)]
+    #[case::on_an_index("SPX.OPRA", &["SPX", "SPXW"], 1)]
+    fn an_option_series_loads_into_the_requirements_as_declared(
+        #[case] underlying: &str,
+        #[case] products: &[&str],
+        #[case] expiries: usize,
+    ) {
+        let listed: Vec<String> = products.iter().map(|code| format!("\"{code}\"")).collect();
+        let entry = format!(
+            "{{ data = \"trades\", option_underlying = \"{underlying}\", products = [{}], \
+             expiries = {expiries} }},\n        ]",
+            listed.join(", ")
+        );
+        let toml = TOML.replacen("\n        ]", &format!("\n            {entry}"), 1);
+        assert_ne!(toml, TOML);
+
+        let config = load(&toml).unwrap();
+
+        assert_eq!(
+            config.data_requirements().options,
+            [OptionSeries::new(
+                NautilusDataType::TradeTick,
+                InstrumentId::from(underlying),
+                products
+                    .iter()
+                    .map(|code| OptionProduct::new(code).unwrap())
+                    .collect(),
+                NonZeroUsize::new(expiries).unwrap(),
+            )
+            .unwrap()]
+        );
     }
 
     #[rstest]

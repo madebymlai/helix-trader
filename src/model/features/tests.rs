@@ -22,6 +22,7 @@ use crate::{
         decide::DecisionRule,
         targets::{BracketSpec, Distance, Target, TargetConfig},
     },
+    option_series::OptionSeries,
     strategy::{AtrArgs, EmaArgs, Series, requirements::DataRequirements},
 };
 
@@ -828,6 +829,7 @@ fn width_of(distance: Distance) -> Rc<BracketWidth> {
             instrument_id: id(AUD),
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::from_hours(24),
     };
     let rule = DecisionRule::Every(SignedDuration::from_mins(15));
@@ -1692,5 +1694,153 @@ fn an_event_filter_over_the_bracket_reads_the_sets_width() {
 
     for part in ["over", "bracket"] {
         assert!(unwidthed.contains(part), "{unwidthed}");
+    }
+}
+
+/// Counts the trades it reads of an option series.
+#[derive(Debug, Default)]
+struct OptionTrades(usize);
+
+impl Indicator for OptionTrades {
+    fn name(&self) -> String {
+        "OptionTrades".to_string()
+    }
+
+    fn has_inputs(&self) -> bool {
+        self.0 > 0
+    }
+
+    fn initialized(&self) -> bool {
+        self.0 > 0
+    }
+
+    fn handle_trade(&mut self, _trade: &TradeTick) {
+        self.0 += 1;
+    }
+
+    fn reset(&mut self) {
+        self.0 = 0;
+    }
+}
+
+impl Feature for OptionTrades {
+    #[expect(clippy::cast_precision_loss)]
+    fn value(&self) -> f64 {
+        self.0 as f64
+    }
+
+    fn option_set_handler(&mut self) -> Option<&mut dyn OptionSetHandler> {
+        Some(self)
+    }
+}
+
+impl OptionSetHandler for OptionTrades {
+    fn on_set_change(&mut self, _change: &SetChange, _cache: &Rc<RefCell<Cache>>) {}
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptionTradesArgs {}
+
+impl IndicatorArgs for OptionTradesArgs {
+    type Indicator = OptionTrades;
+
+    fn build(self) -> anyhow::Result<OptionTrades> {
+        Ok(OptionTrades::default())
+    }
+}
+
+const OPTION_TRADES: Declared<OptionTradesArgs> = Declared::new("option_trades");
+
+fn option_series(
+    data: NautilusDataType,
+    underlying: &str,
+    products: &[&str],
+    expiries: usize,
+) -> Series {
+    Series::Options(
+        OptionSeries::new(
+            data,
+            id(underlying),
+            products
+                .iter()
+                .map(|code| crate::option_series::OptionProduct::new(code).unwrap())
+                .collect(),
+            std::num::NonZeroUsize::new(expiries).unwrap(),
+        )
+        .unwrap(),
+    )
+}
+
+fn gold_options(products: &[&str], expiries: usize) -> Series {
+    option_series(NautilusDataType::TradeTick, "GC.GLBX", products, expiries)
+}
+
+fn reading_options(series: &[Series]) -> Rc<FeatureSet> {
+    let tables: IndicatorsConfig = toml::from_str("option_trades = {}").unwrap();
+    FeatureSet::builder()
+        .feature(series, OPTION_TRADES, &tables)
+        .build()
+        .unwrap()
+}
+
+/// Nautilus' exponential average is told of no set (it has no `Feature::option_set_handler`).
+#[rstest]
+fn a_feature_on_an_option_series_without_a_reset_hook_is_refused_when_the_set_is_built() {
+    let gold = gold_options(&["OG"], 1);
+
+    let err = FeatureSet::builder()
+        .feature(&[quotes(AUD), gold.clone()], LAST, &tables())
+        .build()
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains(&gold.to_string()), "{err}");
+    assert!(err.contains("last"), "{err}");
+    assert!(err.contains("option_set_handler"), "{err}");
+}
+
+#[rstest]
+fn a_sets_option_series_are_those_of_its_features_each_once() {
+    let (og, og1) = (gold_options(&["OG"], 1), gold_options(&["OG", "OG1"], 2));
+    let tables: IndicatorsConfig =
+        toml::from_str("option_trades = {}\nlast = { period = 1 }").unwrap();
+
+    let features = FeatureSet::builder()
+        .feature(&[og1.clone(), og.clone()], OPTION_TRADES, &tables)
+        .feature(&[quotes(AUD)], LAST, &tables)
+        .build()
+        .unwrap();
+
+    let read: Vec<Series> = features
+        .options()
+        .into_iter()
+        .map(Series::Options)
+        .collect();
+    assert_eq!(read, [og1, og]);
+    assert_eq!(
+        features.ticks(),
+        [TickSeries {
+            data: NautilusDataType::QuoteTick,
+            instrument_id: id(AUD)
+        }]
+    );
+}
+
+/// The series as declared: its data kind, underlying, products in order and expiries.
+#[rstest]
+fn the_fingerprint_changes_with_the_option_series_a_feature_reads() {
+    let fingerprint = |series: Series| reading_options(&[series]).fingerprint();
+    let base = fingerprint(gold_options(&["OG", "OG1"], 2));
+
+    assert_eq!(base, fingerprint(gold_options(&["OG", "OG1"], 2)));
+    for other in [
+        gold_options(&["OG"], 2),
+        gold_options(&["OG1", "OG"], 2),
+        gold_options(&["OG", "OG1"], 1),
+        option_series(NautilusDataType::QuoteTick, "GC.GLBX", &["OG", "OG1"], 2),
+        option_series(NautilusDataType::TradeTick, "SI.GLBX", &["OG", "OG1"], 2),
+    ] {
+        assert_ne!(base, fingerprint(other.clone()), "{other}");
     }
 }

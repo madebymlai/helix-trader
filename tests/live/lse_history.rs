@@ -137,6 +137,7 @@ async fn a_day_of_gold_and_treasury_futures_trades_fills_from_lse() {
             })
             .to_vec(),
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let (start, end) = the_day();
@@ -189,6 +190,7 @@ async fn a_day_of_gold_spot_candles_fills_from_lse_as_bars_stamped_at_their_clos
         bar_types: vec![BarType::from(bar_type.as_str())],
         ticks: vec![],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let (start, end) = the_day();
@@ -241,6 +243,7 @@ async fn five_minutes_of_the_s_and_p_500_fill_from_lse_as_quotes() {
             instrument_id: InstrumentId::from(SPX),
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let start: Timestamp = "2026-11-12T15:00:00Z".parse().unwrap();
@@ -290,6 +293,7 @@ async fn a_day_of_bond_yields_fills_from_lse_as_custom_data() {
         bar_types: vec![],
         ticks: vec![],
         custom: vec![us10y.clone()],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let (start, _) = the_day();
@@ -365,6 +369,7 @@ async fn a_day_of_a_gc_contract_s_trades_and_quotes_fills_from_lse_its_definitio
             })
             .to_vec(),
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let (start, end) = the_day();
@@ -437,6 +442,7 @@ async fn a_day_of_an_option_s_trades_and_bars_fills_from_lse_its_definition_from
             instrument_id: InstrumentId::from(AAPL_CALL),
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let (start, end) = the_day();
@@ -503,6 +509,7 @@ async fn filled_rows(
         bar_types: vec![],
         ticks: vec![],
         custom: vec![data_type.clone()],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     register_custom_data();

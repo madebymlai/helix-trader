@@ -211,6 +211,7 @@ pub(crate) fn backtest(
         pairs: vec![],
         balance: Money::from("10000 EUR"),
         logging: LoggerConfig::default(),
+        options: vec![],
     }
 }
 

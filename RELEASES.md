@@ -8,12 +8,15 @@ Released on TBD (UTC).
 - Added `FeatureSetBuilder::event_filter`: a model strategy's indicator that limits its decisions, dataset rows and trades to the grid ticks it marks as events
 - Added `EventTimes`, the times an edge event filter records, so live keeps an event that a later one read before a late decision callback would replace
 - Added the example strategy `model_cross`: `model_ema` with an event filter, a cross of the simple averages of Nautilus' MACD (`config/model_cross.toml`)
+- Added option series to `[data] series`, `{ data, option_underlying, products, expiries }`, replayed by a backtest and a dataset run on GLBX and OPRA
+- Added `OptionSetHandler`, a feature's reset hook at each change of an option series' set, and `TickRule`, signing trades that carry no aggressor side
 
 ### Breaking Changes
 
 - Changed the dataset version to 11, so every dataset and model store is keyed anew; build the datasets and train again
 - Changed `ModelHandle::decide` to take the decision timer's `TimeEvent` and decide at its scheduled time; pass it the event `on_time_event` gets
 - Changed a model target ATR without `bar_interval` to be refused on a decision interval under one minute; set its `bar_interval`
+- Changed `Backtest` and `DataRequirements` to take `options` and `Series` to have `Options`; set `options: vec![]` where no option series is read
 
 ### Fixes
 

@@ -138,6 +138,7 @@ async fn phase() {
             .to_vec(),
         ticks: vec![],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::from_mins(2),
     };
 

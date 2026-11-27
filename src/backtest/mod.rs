@@ -20,11 +20,15 @@ use nautilus_model::{
     data::{BarType, NautilusDataType},
     enums::ContinuousFutureAdjustmentType,
     identifiers::{InstrumentId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    instruments::{Instrument, InstrumentAny, NautilusInstrumentType},
     types::Money,
 };
 use nautilus_persistence::{
-    backend::parquet::catalog::ParquetDataCatalog, catalog::types::data_path_prefix,
+    backend::parquet::catalog::ParquetDataCatalog,
+    catalog::{
+        traits::CatalogReader,
+        types::{CatalogInstrumentQuery, data_path_prefix},
+    },
 };
 use nautilus_trading::strategy::{Strategy, StrategyNative};
 
@@ -35,6 +39,7 @@ pub use self::{
     trades::Trades,
 };
 use crate::{
+    option_series::{self, OptionSeries},
     rolls::ContinuousBars,
     strategy::{
         TradeConfig, conversions,
@@ -68,6 +73,14 @@ pub struct Backtest {
     /// Nautilus decodes custom data by its type's name, which is registered as the process starts
     /// (`venues::register_custom_data`).
     pub custom: Vec<CustomSeries>,
+    /// The option series the strategy reads (`strategy::requirements::DataRequirements::options`).
+    ///
+    /// The run reads each series' definitions from the catalog and replays the trades of each
+    /// contract over the slices it is in the set (`option_series::slices`). Each contract is
+    /// registered in the cache as the run starts, as its definition is stored, and its venue is a
+    /// simulated venue. A contract with no trades stored in a slice gets a warning, as any series
+    /// does.
+    pub options: Vec<OptionSeries>,
     pub start: Timestamp,
     pub end: Timestamp,
     /// The commission that each venue's fee model charges (`Commission::fee_model`).
@@ -176,16 +189,30 @@ impl Backtest {
     /// It does when a broker trades the venue (`venues::has_broker`) and the strategy reads an
     /// instrument on it besides the untraded `pairs`. For example, IDEALPRO's EUR/USD for gold on
     /// GLBX leaves IDEALPRO with nothing.
+    /// The contracts of an option series are read instruments too.
     fn funds(&self, venue: Venue) -> bool {
         venues::has_broker(venue)
-            && self
+            && (self
                 .declared()
                 .iter()
                 .any(|id| id.venue == venue && !self.pairs.contains(id))
+                || self
+                    .options
+                    .iter()
+                    .any(|series| series.underlying().venue == venue))
     }
 
     fn declared(&self) -> BTreeSet<InstrumentId> {
         self.requirements().instrument_ids().into_iter().collect()
+    }
+
+    /// The venues of the instruments read and of the option series.
+    fn venues(&self) -> BTreeSet<Venue> {
+        self.declared()
+            .iter()
+            .map(|id| id.venue)
+            .chain(self.options.iter().map(|series| series.underlying().venue))
+            .collect()
     }
 
     /// A backtest requests no warmup.
@@ -194,6 +221,7 @@ impl Backtest {
             bar_types: self.bar_types.clone(),
             ticks: self.ticks.clone(),
             custom: self.custom.clone(),
+            options: self.options.clone(),
             warmup: SignedDuration::ZERO,
         }
     }
@@ -207,6 +235,8 @@ impl Backtest {
     ///   ticks.
     /// - The book depth of each contract of the bar types' instruments whose catalog stores one.
     /// - The funding of each contract whose catalog stores it, which the venue settles.
+    /// - The data kind of each contract of an option series over each slice it is in the set,
+    ///   from the definitions the catalog stores (`option_slices`).
     ///
     /// An instrument with no bar source series stored (CME gold's book without its quotes) has its
     /// book replayed and no bar built. An instrument read through ticks alone has no book
@@ -214,7 +244,8 @@ impl Backtest {
     ///
     /// # Errors
     ///
-    /// Returns an error if what the catalog stores cannot be read.
+    /// Returns an error if what the catalog stores cannot be read, or an option series names a
+    /// product the catalog defines no option of on its underlying (`option_slices`).
     fn series(&self) -> anyhow::Result<Vec<SeriesSlice>> {
         let (from, to) = (self.start, self.end);
         let catalog = ParquetDataCatalog::builder()
@@ -255,6 +286,7 @@ impl Backtest {
                 bar_types,
                 ticks,
                 custom: vec![],
+                options: vec![],
                 warmup: SignedDuration::ZERO,
             }
             .slices(from, to)
@@ -292,12 +324,61 @@ impl Backtest {
                 built.push(*bar_type);
             }
         }
+        let options = self.option_slices()?;
         Ok(SeriesSlice::merged(
             read(built, self.ticks.clone())
                 .into_iter()
                 .chain(books)
-                .chain(funding),
+                .chain(funding)
+                .chain(options),
         ))
+    }
+
+    /// Returns the slices of the contracts of each option series over the run, in its data kind.
+    ///
+    /// The set at each time comes from the catalog's definitions of option contracts
+    /// (`option_series::slices`), each known from its `ts_init`, as the run's cache then holds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the catalog's definitions cannot be read, or a series names a product
+    /// with no definition on its venue or one whose options are on another underlying
+    /// (`OptionSeries::defined`).
+    fn option_slices(&self) -> anyhow::Result<Vec<SeriesSlice>> {
+        if self.options.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(&self.catalog)
+            .build()
+            .with_context(|| format!("opening the catalog {}", self.catalog.display()))?;
+        let defined = CatalogReader::instruments(
+            &mut catalog,
+            &CatalogInstrumentQuery::new()
+                .with_instrument_type(Some(NautilusInstrumentType::OptionContract)),
+        )
+        .with_context(|| {
+            format!(
+                "reading the option definitions of the catalog {}",
+                self.catalog.display()
+            )
+        })?;
+        let mut slices = Vec::new();
+
+        for series in &self.options {
+            let contracts = series.defined(&defined)?;
+            for slice in option_series::slices(series, &contracts, self.start, self.end) {
+                slices.push(SeriesSlice {
+                    series: CatalogSeries::Ticks(TickSeries {
+                        data: series.data().clone(),
+                        instrument_id: slice.instrument_id,
+                    }),
+                    from: slice.from,
+                    to: slice.to,
+                });
+            }
+        }
+        Ok(slices)
     }
 }
 
@@ -450,6 +531,7 @@ mod tests {
                     BarType::from(format!("{id}-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL").as_str())
                 })
                 .collect(),
+            options: vec![],
             start: "2026-09-01T00:00:00Z".parse().unwrap(),
             end: "2026-09-30T00:00:00Z".parse().unwrap(),
             ticks: vec![],

@@ -83,6 +83,7 @@ fn eur_usd_quotes() -> DataRequirements {
             instrument_id: InstrumentId::from(EUR_USD),
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }
@@ -198,6 +199,7 @@ async fn a_small_bar_fill_across_a_night_holds_bars_of_both_sessions() {
         bar_types: vec![bar_type],
         ticks: vec![],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let (start, end) = (november("12T16:00:00"), november("13T08:30:00"));

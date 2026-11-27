@@ -98,6 +98,7 @@ pub(crate) async fn fill_quotes_through_node(
             instrument_id,
         }],
         custom: vec![],
+        options: vec![],
         warmup: jiff::SignedDuration::ZERO,
     };
     let matches = HistoryVenueArgs::augment_args(Command::new("fill-catalog"))

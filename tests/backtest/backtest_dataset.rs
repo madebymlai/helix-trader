@@ -382,6 +382,7 @@ fn reading_quotes(warmup: SignedDuration) -> DataRequirements {
         }],
         custom: vec![],
         warmup,
+        options: vec![],
     }
 }
 

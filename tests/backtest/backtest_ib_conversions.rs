@@ -196,6 +196,7 @@ fn rows() -> Vec<TargetRow> {
         bar_types: requirements.bar_types,
         ticks: requirements.ticks,
         custom: requirements.custom,
+        options: vec![],
         start: ic::at("08:00:00"),
         end: ic::at("13:00:00"),
         commission: venue.commission,
