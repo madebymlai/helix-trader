@@ -240,6 +240,7 @@ mod tests {
                 instrument_id: InstrumentId::from(id),
             }],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         fill_at(dir, lse, None, &requirements, definitions, (from, to), now)
@@ -408,6 +409,7 @@ mod tests {
             bar_types: vec![BarType::from(bars.as_str())],
             ticks: vec![],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
 
@@ -529,6 +531,7 @@ mod tests {
                 instrument_id: InstrumentId::from(id),
             }],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
 
@@ -618,6 +621,7 @@ mod tests {
             bar_types: vec![BarType::from(bars.as_str())],
             ticks: vec![],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
 
@@ -676,6 +680,7 @@ mod tests {
                 instrument_id: InstrumentId::from(SPX),
             }],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
 
@@ -780,6 +785,7 @@ mod tests {
             bar_types: vec![],
             ticks: vec![],
             custom: vec![us10y()],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         fill_at(dir, lse, None, &requirements, vec![], (from, to), now)
@@ -978,6 +984,7 @@ mod tests {
             bar_types: vec![],
             ticks: vec![],
             custom: vec![series.clone()],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         fill_requirements(
@@ -1305,6 +1312,7 @@ mod tests {
                 })
                 .to_vec(),
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
 
@@ -1429,6 +1437,7 @@ mod tests {
                 instrument_id: InstrumentId::from(GCZ26),
             }],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
 
@@ -1498,6 +1507,7 @@ mod tests {
             })
             .to_vec(),
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
 
@@ -1559,6 +1569,7 @@ mod tests {
                 instrument_id: InstrumentId::from(AAPL_CALL),
             }],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
 
@@ -1714,6 +1725,7 @@ mod tests {
             })
             .to_vec(),
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
 

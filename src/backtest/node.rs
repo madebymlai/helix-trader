@@ -12,7 +12,7 @@
 //! which drops what was added before. So a run with custom data loads all its data at once, with
 //! no `chunk_size`.
 
-use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
+use std::{fmt::Debug, sync::Arc};
 
 use anyhow::Context;
 use nautilus_analysis::statistics::max_drawdown::MaxDrawdown;
@@ -117,7 +117,7 @@ fn config(backtest: &Backtest, run: Run) -> anyhow::Result<BacktestRunConfig> {
         "backtest start {start} must be before its end {end}"
     );
 
-    let venues: BTreeSet<Venue> = backtest.declared().iter().map(|id| id.venue).collect();
+    let venues = backtest.venues();
     anyhow::ensure!(!venues.is_empty(), "no instruments");
     let catalog = catalog_config(&backtest.catalog)?;
     let venues = venues
@@ -458,6 +458,7 @@ mod tests {
     fn backtest(catalog: &Path) -> Backtest {
         Backtest {
             catalog: catalog.to_path_buf(),
+            options: vec![],
             start: "2026-07-01T00:00:00Z".parse().unwrap(),
             end: "2026-10-01T00:00:00Z".parse().unwrap(),
             bar_types: vec![

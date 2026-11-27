@@ -17,7 +17,10 @@ use nautilus_persistence::common::{
     coverage::merge_closed_intervals, paths::urisafe_instrument_id,
 };
 
-use crate::rolls::{self, Slice, Transition, TransitionTable, front};
+use crate::{
+    option_series::OptionSeries,
+    rolls::{self, Slice, Transition, TransitionTable, front},
+};
 
 /// What a strategy needs from data, stated by its config.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +45,12 @@ pub struct DataRequirements {
     ///   (`venues::streams_custom`).
     /// - A custom series brings no instrument.
     pub custom: Vec<CustomSeries>,
+    /// The option series read (`option_series`).
+    ///
+    /// A backtest and a dataset run replay each contract of a series over the slices it is in the
+    /// set (`backtest::Backtest::options`). Neither a catalog fill nor a live run reads one yet:
+    /// both refuse it (`venues::fill_history`, `venues::live_clients`).
+    pub options: Vec<OptionSeries>,
     /// How far back before a live start the warmup history starts. A backtest requests none.
     pub warmup: SignedDuration,
 }
@@ -270,6 +279,7 @@ impl DataRequirements {
                 .cloned()
                 .collect(),
             custom: vec![],
+            options: vec![],
             warmup: self.warmup,
         }
     }
@@ -553,6 +563,7 @@ mod tests {
                 tick(NautilusDataType::OrderBookDepth, "GC.v.0.GLBX"),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         }
     }
@@ -566,6 +577,7 @@ mod tests {
             ],
             ticks: vec![],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(720),
         }
     }
@@ -652,6 +664,7 @@ mod tests {
             bar_types: vec![],
             ticks: vec![tick(NautilusDataType::OrderBookDelta, "GC.v.0.GLBX")],
             custom: vec![imbalances("GCZ26.GLBX")],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         assert_eq!(
@@ -718,6 +731,7 @@ mod tests {
                 tick(NautilusDataType::TradeTick, "GCZ26.GLBX"),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
@@ -741,6 +755,7 @@ mod tests {
                 tick(NautilusDataType::OrderBookDepth, "GC.GLBX"),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
@@ -777,6 +792,7 @@ mod tests {
             bar_types: vec![BarType::from("GC.GLBX-1-HOUR-LAST-INTERNAL")],
             ticks: vec![],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(24),
         };
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
@@ -804,6 +820,7 @@ mod tests {
                 tick(NautilusDataType::TradeTick, "GCQ26.GLBX"),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
@@ -827,6 +844,7 @@ mod tests {
             bar_types: vec![BarType::from("GC.GLBX-1-HOUR-LAST-INTERNAL")],
             ticks: vec![tick(NautilusDataType::OrderBookDepth, "GCQ26.GLBX")],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
@@ -933,6 +951,7 @@ mod tests {
                 imbalances("GCQ26.GLBX"),
                 yields("US10Y"),
             ],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));

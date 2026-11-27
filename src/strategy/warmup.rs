@@ -411,6 +411,7 @@ impl Warmup {
                 bar_types: self.built(),
                 ticks: self.ticks.clone(),
                 custom: self.custom.clone(),
+                options: vec![],
                 warmup: self.length,
             };
             let requested = start(
@@ -432,6 +433,7 @@ impl Warmup {
                 bar_types: self.fed_bars.clone(),
                 ticks: self.fed_ticks.clone(),
                 custom: self.fed_custom.clone(),
+                options: vec![],
                 warmup: self.length,
             };
             self.merge.start(&requested, &own, &fed, now);
@@ -1397,6 +1399,7 @@ mod tests {
             bar_types: bar_types.iter().map(|&b| BarType::from(b)).collect(),
             ticks: vec![],
             custom: vec![],
+            options: vec![],
             warmup: DAY,
         }
     }

@@ -48,6 +48,15 @@
 //! two contracts, and decisions wait until the windows refill. A raw feature reads the post
 //! contract's latest cached point.
 //!
+//! A feature on an option series (`option_series`) reads the trades of every contract in the
+//! series' set, each once, in delivery order with its other series. The set changes as the
+//! rotator says (`option_series::Rotator`): `rotate` moves the series' members and hands the change
+//! to the feature's reset hook (`OptionSetHandler`), with the cache, which holds each member's
+//! definition (strike, right, expiry, underlying, multiplier). The hook drops what the feature
+//! held of the contracts that left. A feature or event filter on an option series without the hook
+//! is refused at build. A trade carries the aggressor side its source gives. A feature signing
+//! trades with none uses the tick rule (`TickRule`).
+//!
 //! A set may declare one event filter (`FeatureSetBuilder::event_filter`, an `EventFilter`), on a
 //! list of series and from its table, as a feature is declared. It says whether a decision is an
 //! event, the only decisions the strategy makes (`event`, read by `decide`). A filter of time alone
@@ -103,6 +112,7 @@
 //! - The whole data type of each custom series.
 //! - The arguments of each table by value (`IndicatorsConfig::canonical_args`), however the TOML
 //!   spells them.
+//! - Each option series as declared: its data kind, underlying, products and expiries.
 //! - The event filter's table and series, if any.
 //! - The warmup.
 //! - The version of the strategy's feature code (`FeatureSetBuilder::version`), which is bumped by
@@ -142,6 +152,7 @@ use sha2::{Digest, Sha256};
 
 use super::{calibration::Expected, targets::BracketWidth};
 use crate::{
+    option_series::{OptionSeries, Rotation, SetChange},
     rolls::{Transition, front},
     strategy::{
         Declaration, Declared, IndicatorArgs, IndicatorsConfig, Series,
@@ -151,8 +162,10 @@ use crate::{
 };
 
 mod event_times;
+mod tick_rule;
 
 pub use event_times::EventTimes;
+pub use tick_rule::TickRule;
 
 /// The names of a side model's features: `names`, then the target's `payoff` names.
 #[must_use]
@@ -210,6 +223,12 @@ pub trait Feature: Indicator {
     fn over_bracket(&mut self) -> Option<&mut dyn OverBracket> {
         None
     }
+
+    /// Returns its reset hook for the set of an option series, or `None` if it has none. A
+    /// feature on an option series with no hook is refused at build.
+    fn option_set_handler(&mut self) -> Option<&mut dyn OptionSetHandler> {
+        None
+    }
 }
 
 /// A Nautilus indicator that says whether a decision is an event, the only decisions the strategy
@@ -239,6 +258,12 @@ pub trait EventFilter: Indicator {
 
     /// Returns how it reads the target's bracket, or `None` unless it is formed over it.
     fn over_bracket(&mut self) -> Option<&mut dyn OverBracket> {
+        None
+    }
+
+    /// Returns its reset hook for the set of an option series, or `None` if it has none. A filter
+    /// on an option series with no hook is refused at build.
+    fn option_set_handler(&mut self) -> Option<&mut dyn OptionSetHandler> {
         None
     }
 }
@@ -273,6 +298,17 @@ pub trait CustomHandler {
     fn handle_custom(&mut self, data: &CustomData) -> anyhow::Result<()>;
 }
 
+/// The reset hook of a feature or an event filter on an option series
+/// (`Feature::option_set_handler`, `EventFilter::option_set_handler`).
+pub trait OptionSetHandler {
+    /// Takes `change`, the set of one of its option series as it is from now on, and the contracts
+    /// that joined and left it. The first comes as the strategy starts, every contract joining.
+    ///
+    /// `cache` holds the definition of each member, an `OptionContract`. From then on, the feature
+    /// gets the trades of the members alone.
+    fn on_set_change(&mut self, change: &SetChange, cache: &Rc<RefCell<Cache>>);
+}
+
 impl<T: MovingAverage> Feature for T {
     fn value(&self) -> f64 {
         MovingAverage::value(self)
@@ -302,10 +338,12 @@ enum Slot {
 /// - Bars match by their standard bar type (`BarType::standard`).
 /// - Ticks of one kind match by the contract read.
 /// - A custom series matches by its data type as read (`read_type`).
+/// - An option series matches its data kind of a member of its set, empty until `rotate`.
 enum Source {
     Bars(BarType),
     Ticks(NautilusDataType, Reading),
     Custom(CustomSeries, Option<Reading>),
+    Options(OptionSeries, BTreeSet<InstrumentId>),
 }
 
 /// The instrument or root read, and the contract standing for it, or the instrument itself if none.
@@ -506,7 +544,7 @@ impl FeatureSet {
                     .iter()
                     .filter_map(|source| match source {
                         Source::Custom(series, _) => Some(series),
-                        Source::Bars(_) | Source::Ticks(..) => None,
+                        Source::Bars(_) | Source::Ticks(..) | Source::Options(..) => None,
                     })
                     .collect(),
             };
@@ -538,6 +576,23 @@ impl FeatureSet {
         custom
     }
 
+    /// The option series the features and the event filter read, each once, in the order declared.
+    #[must_use]
+    pub fn options(&self) -> Vec<OptionSeries> {
+        let mut options: Vec<OptionSeries> = Vec::new();
+
+        for slot in self.slots.borrow().iter() {
+            for source in slot.sources() {
+                if let Source::Options(series, _) = source
+                    && !options.contains(series)
+                {
+                    options.push(series.clone());
+                }
+            }
+        }
+        options
+    }
+
     /// The `ts_init` of the latest update of `instrument_id` that a feature read, if any.
     #[must_use]
     pub fn last_update(&self, instrument_id: InstrumentId) -> Option<UnixNanos> {
@@ -552,8 +607,8 @@ impl FeatureSet {
 
     /// Returns whether any of `sources` reads the tick.
     ///
-    /// It records the update under the instrument of each source that does, or under the root for a
-    /// root.
+    /// It records the update under the instrument of each source that does, under the root for a
+    /// root, or under the contract for a member of an option series' set.
     fn reads_ticks(
         &self,
         sources: &[Source],
@@ -564,12 +619,18 @@ impl FeatureSet {
         let mut read = false;
 
         for source in sources {
-            if let Source::Ticks(of, reading) = source
-                && of == data
-                && reading.contract == contract
-            {
-                self.updated(reading.instrument_id, ts_init);
-                read = true;
+            match source {
+                Source::Ticks(of, reading) if of == data && reading.contract == contract => {
+                    self.updated(reading.instrument_id, ts_init);
+                    read = true;
+                }
+                Source::Options(series, members)
+                    if series.data() == data && members.contains(&contract) =>
+                {
+                    self.updated(contract, ts_init);
+                    read = true;
+                }
+                Source::Bars(_) | Source::Ticks(..) | Source::Custom(..) | Source::Options(..) => {}
             }
         }
         read
@@ -578,7 +639,7 @@ impl FeatureSet {
     fn reads_bar(&self, sources: &[Source], bar: &Bar) -> bool {
         let read = sources.iter().any(|source| match source {
             Source::Bars(bar_type) => bar_type.standard() == bar.bar_type.standard(),
-            Source::Ticks(..) | Source::Custom(..) => false,
+            Source::Ticks(..) | Source::Custom(..) | Source::Options(..) => false,
         });
 
         if read {
@@ -626,6 +687,32 @@ impl FeatureSet {
     pub fn roll(&self, roll: &Transition) {
         for slot in self.slots.borrow_mut().iter_mut() {
             slot.roll(roll);
+        }
+    }
+
+    /// Moves the features and the event filter on each option series `rotation` changes to its
+    /// new set, and hands them the change (`OptionSetHandler::on_set_change`).
+    ///
+    /// The rotator returns `rotation` (`option_series::Rotator`), at the strategy's start and at
+    /// the last nanosecond before each change.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the set is not registered (`register`).
+    pub fn rotate(&self, rotation: &Rotation) {
+        let cache = self.cache.borrow();
+        let cache = cache
+            .as_ref()
+            .expect("the set is registered before its option series rotate");
+
+        for change in &rotation.changes {
+            for slot in self.slots.borrow_mut().iter_mut() {
+                if slot.rotate(change) {
+                    slot.option_set_handler()
+                        .expect("a reader of an option series has its hook, checked at build")
+                        .on_set_change(change, cache);
+                }
+            }
         }
     }
 }
@@ -729,6 +816,33 @@ impl Slot {
         }
     }
 
+    fn option_set_handler(&mut self) -> Option<&mut dyn OptionSetHandler> {
+        match self {
+            Self::Feature(_, feature) => feature.option_set_handler(),
+            Self::EventFilter(_, filter) => filter.option_set_handler(),
+            Self::Custom(..) => None,
+        }
+    }
+
+    /// Moves the slot's reading of `change`'s series to its new set, returning whether it reads
+    /// the series.
+    fn rotate(&mut self, change: &SetChange) -> bool {
+        let (Self::Feature(sources, _) | Self::EventFilter(sources, _)) = self else {
+            return false;
+        };
+        let mut read = false;
+
+        for source in sources {
+            if let Source::Options(series, members) = source
+                && *series == change.series
+            {
+                members.clone_from(change.set.members());
+                read = true;
+            }
+        }
+        read
+    }
+
     fn readings_mut(&mut self) -> Vec<&mut Reading> {
         match self {
             Self::Feature(sources, _) | Self::EventFilter(sources, _) => sources
@@ -736,7 +850,7 @@ impl Slot {
                 .filter_map(|source| match source {
                     Source::Ticks(_, reading) => Some(reading),
                     Source::Custom(_, reading) => reading.as_mut(),
-                    Source::Bars(_) => None,
+                    Source::Bars(_) | Source::Options(..) => None,
                 })
                 .collect(),
             Self::Custom(_, reading, _) => reading.iter_mut().collect(),
@@ -785,6 +899,7 @@ impl Source {
                 Self::Ticks(ticks.data.clone(), Reading::of(ticks.instrument_id))
             }
             Series::Custom(custom) => Self::Custom(custom.clone(), custom.root().map(Reading::of)),
+            Series::Options(options) => Self::Options(options.clone(), BTreeSet::new()),
         }
     }
 
@@ -794,14 +909,14 @@ impl Source {
                 data: data.clone(),
                 instrument_id: reading.instrument_id,
             }),
-            Self::Bars(_) | Self::Custom(..) => None,
+            Self::Bars(_) | Self::Custom(..) | Self::Options(..) => None,
         }
     }
 
     fn reads_custom(&self, data: &CustomData) -> bool {
         match self {
             Self::Custom(series, reading) => read_type(series, reading.as_ref()) == data.data_type,
-            Self::Bars(_) | Self::Ticks(..) => false,
+            Self::Bars(_) | Self::Ticks(..) | Self::Options(..) => false,
         }
     }
 
@@ -813,6 +928,7 @@ impl Source {
                 .expect("a tick source has a tick series")
                 .to_string(),
             Self::Custom(series, _) => series.to_string(),
+            Self::Options(series, _) => series.to_string(),
         }
     }
 }
@@ -906,8 +1022,8 @@ impl ActorIndicator for FeatureSet {
 impl FeatureSetBuilder {
     /// Declares the feature of `declared`, built from its table in `indicators`, on `series`.
     ///
-    /// `build` refuses an empty list of series, and a custom series if the feature has no custom
-    /// handler. The load refuses a missing, unparsable or refused table for an indicator the
+    /// `build` refuses an empty list of series, a custom series if the feature has no custom
+    /// handler, and an option series if it has no reset hook. The load refuses a missing, unparsable or refused table for an indicator the
     /// strategy declares (`Part::INDICATORS`).
     ///
     /// # Panics
@@ -932,8 +1048,9 @@ impl FeatureSetBuilder {
 
     /// Declares the event filter of `declared`, built from its table in `indicators`, on `series`.
     ///
-    /// A filter of time alone reads no series. `build` refuses a second event filter, and a custom
-    /// series if the filter has no custom handler. The load refuses its table as a feature's
+    /// A filter of time alone reads no series. `build` refuses a second event filter, a custom
+    /// series if the filter has no custom handler, and an option series if it has no reset hook.
+    /// The load refuses its table as a feature's
     /// (`feature`).
     ///
     /// # Panics
@@ -970,6 +1087,14 @@ impl FeatureSetBuilder {
                 &format!("the event filter of [indicators.{table}]"),
                 series,
                 "EventFilter::custom_handler",
+            );
+        }
+
+        if filter.option_set_handler().is_none() {
+            self.refuse_unhooked_options(
+                &format!("the event filter of [indicators.{table}]"),
+                series,
+                "EventFilter::option_set_handler",
             );
         }
         let sources = series.iter().map(Source::of).collect();
@@ -1051,10 +1176,10 @@ impl FeatureSetBuilder {
     ///
     /// Returns an error if:
     /// - No feature is declared.
-    /// - A feature is declared on no series, or on a custom series it has no custom handler for
-    ///   (see `feature`).
+    /// - A feature is declared on no series, on a custom series it has no custom handler for, or on
+    ///   an option series it has no reset hook for (see `feature`).
     /// - A second event filter is declared, or one on a custom series it has no custom handler for
-    ///   (see `event_filter`).
+    ///   or an option series it has no reset hook for (see `event_filter`).
     /// - Two features share a name.
     /// - A feature or the event filter over the target's bracket is given no width.
     /// - A width is given twice or read by no feature or event filter (see `bracket`).
@@ -1190,6 +1315,14 @@ impl FeatureSetBuilder {
                 "Feature::custom_handler",
             );
         }
+
+        if feature.option_set_handler().is_none() {
+            self.refuse_unhooked_options(
+                &format!("the feature of [indicators.{table}]"),
+                series,
+                "Feature::option_set_handler",
+            );
+        }
         let sources = series.iter().map(Source::of).collect();
         self.declare(Name::Table(table), Slot::Feature(sources, feature))
     }
@@ -1201,6 +1334,18 @@ impl FeatureSetBuilder {
                 self.refused.push(format!(
                     "{reader} is declared on the custom series {custom}, which it does not read: \
                      it has no custom handler (`{handler}`)"
+                ));
+            }
+        }
+    }
+
+    /// Refuses each option series among `series` of `reader`, which has no reset `hook`.
+    fn refuse_unhooked_options(&mut self, reader: &str, series: &[Series], hook: &str) {
+        for series in series {
+            if let Series::Options(options) = series {
+                self.refused.push(format!(
+                    "{reader} is declared on the option series {options}, whose set it is not \
+                     told of: it has no reset hook (`{hook}`)"
                 ));
             }
         }

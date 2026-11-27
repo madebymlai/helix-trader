@@ -4,10 +4,13 @@
 pub mod backtest;
 pub mod catalog;
 pub mod live;
-#[cfg(test)]
-mod log_capture;
 pub mod model;
+pub mod option_series;
 pub mod rolls;
 pub mod strategy;
-mod time_range;
 pub mod venues;
+
+mod time_range;
+
+#[cfg(test)]
+mod log_capture;

@@ -463,6 +463,7 @@ mod tests {
             ],
             ticks: vec![],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         }
         .slices(at(from), at(to))
@@ -561,6 +562,7 @@ mod tests {
                     ],
                     ticks: vec![],
                     custom: vec![],
+                    options: vec![],
                     warmup: SignedDuration::ZERO,
                 }
                 .slices(at("2026-10-01T00:00:00Z"), at("2026-10-08T00:00:00Z")),

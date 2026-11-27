@@ -311,6 +311,7 @@ pub(crate) fn requirements() -> DataRequirements {
             instrument_id: InstrumentId::from(ic::INSTRUMENT_ID),
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }
@@ -329,6 +330,7 @@ pub(crate) fn backtest(catalog: &Path, from: Timestamp, to: Timestamp) -> Backte
         bar_types: vec![],
         ticks: requirements().ticks,
         custom: vec![],
+        options: vec![],
         start: from,
         end: to,
         commission: venue().commission,

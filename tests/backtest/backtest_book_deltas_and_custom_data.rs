@@ -326,6 +326,7 @@ fn a_feature_on_custom_data_and_quotes_gets_both_replayed_in_time_order() {
         bar_types: vec![],
         ticks: vec![quotes],
         custom: vec![imbalances()],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let (probe, _) = dataset::probe_reading(

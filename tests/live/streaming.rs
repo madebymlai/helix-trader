@@ -308,6 +308,7 @@ fn streamed_dataset() {
                 bar_types: requirements.bar_types,
                 ticks: requirements.ticks,
                 custom: vec![],
+                options: vec![],
                 start: from,
                 end: to,
                 commission: venue.commission,

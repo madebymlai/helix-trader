@@ -215,6 +215,7 @@ fn backtest(catalog: &tempfile::TempDir, ticks: Vec<TickSeries>) -> Backtest {
         bar_types: vec![],
         ticks,
         custom: vec![],
+        options: vec![],
         start: tuesday("23:00:00"),
         end: wednesday("01:00:00"),
         commission: Commission::Rate(Decimal::ZERO),

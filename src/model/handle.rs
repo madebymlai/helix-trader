@@ -61,6 +61,12 @@
 //!   freshness.
 //! - The custom series (`DataRequirements::custom`). They reach `on_data`.
 //!
+//! An `option_series::Rotator` covers the option series of the features and the requirements. At
+//! the start and at each change of a series' set, its subscriptions and its features move to the
+//! new set (`Subscriptions::rotate`, `FeatureSet::rotate`). A backtest and a dataset run find each
+//! contract in the cache, registered up front. A live run reads no option series yet, and refuses
+//! one before it connects (`venues::live_clients`).
+//!
 //! A `rolls::Roller` covers the instruments of the ticks and the roots of the custom series
 //! (`Roller::custom_roots`). `start` subscribes each series once, on the contract standing for its
 //! instrument or root, and sets each root's roll alert. The strategy hands the handle its time
@@ -121,6 +127,7 @@ use super::{
     targets::{NoTarget, TargetRow, TargetSetter, Targets},
 };
 use crate::{
+    option_series::Rotator,
     rolls::Roller,
     strategy::{
         orders::{self, Trade},
@@ -237,6 +244,7 @@ pub struct ModelHandle {
     warmup: Rc<Warmup>,
     subscriptions: Subscriptions,
     roller: Roller,
+    rotator: Rotator,
 }
 
 #[derive(Debug)]
@@ -284,6 +292,13 @@ impl ModelHandle {
             Mode::Backtest { .. } | Mode::Dataset { .. } => Roller::replayed(instrument_ids),
         }
         .custom_roots(requirements.custom.iter().filter_map(CustomSeries::root));
+        let rotator = Rotator::replayed(
+            features
+                .options()
+                .into_iter()
+                .chain(requirements.options.iter().cloned())
+                .collect(),
+        );
         let delay = warmup::bar_build_delay(&requirements.bar_types);
         let serving = match mode {
             Mode::Backtest { models } | Mode::Live { models } => {
@@ -341,6 +356,7 @@ impl ModelHandle {
             subscriptions,
             warmup: Rc::new(warmup),
             roller,
+            rotator,
         }))
     }
 
@@ -350,7 +366,8 @@ impl ModelHandle {
     /// - Refuses an inverse traded instrument (`orders::refuse_inverse`).
     /// - Registers the features.
     /// - Starts the warmup (`Warmup::start`), then the subscriptions (`Subscriptions::start`) from
-    ///   where the warmup ends, and the roller.
+    ///   where the warmup ends, the roller and the rotator, whose first sets the subscriptions and
+    ///   the features take (`Subscriptions::rotate`, `FeatureSet::rotate`).
     /// - Starts the target's ATR, or in a dataset run the targets.
     /// - Starts the decision cadence.
     ///
@@ -359,7 +376,7 @@ impl ModelHandle {
     /// Returns an error if:
     /// - The traded instrument is inverse.
     /// - The warmup fails to start.
-    /// - Nautilus refuses a roll alert or the cadence's timer.
+    /// - Nautilus refuses a roll or rotation alert or the cadence's timer.
     /// - In a dataset run, the targets refuse to start (`Targets::start`).
     pub fn start<S>(&self, strategy: &mut S) -> anyhow::Result<()>
     where
@@ -373,6 +390,10 @@ impl ModelHandle {
         let now = self.warmup.start(strategy)?;
         self.subscriptions.start(strategy, now);
         self.roller.start(strategy, now)?;
+        let rotation = self.rotator.start(strategy, now)?;
+        self.subscriptions.rotate(strategy, &rotation);
+        self.features.rotate(&rotation);
+
         if let Serving::Dataset { targets, rows } = &self.serving {
             targets.start(strategy)?;
             let rows = rows.clone();
@@ -461,15 +482,17 @@ impl ModelHandle {
         }
     }
 
-    /// Hands `event` to the roller.
+    /// Hands `event` to the roller and the rotator.
     ///
     /// At a roll alert, the root's subscriptions and features move to the post contract
-    /// (`Subscriptions::roll`, `FeatureSet::roll`). A trade's time alert belongs to the strategy
+    /// (`Subscriptions::roll`, `FeatureSet::roll`). At a rotation alert, the option series'
+    /// subscriptions and features move to their new sets (`Subscriptions::rotate`,
+    /// `FeatureSet::rotate`). A trade's time alert belongs to the strategy
     /// (`strategy::orders::on_time_event`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the clock refuses the next roll alert.
+    /// Returns an error if the clock refuses the next roll or rotation alert.
     pub fn on_time_event<S>(&self, strategy: &mut S, event: &TimeEvent) -> anyhow::Result<()>
     where
         S: DataActor + DataActorNative + Debug + 'static,
@@ -477,6 +500,11 @@ impl ModelHandle {
         if let Some(roll) = self.roller.on_time_event(strategy, event)? {
             self.subscriptions.roll(strategy, &roll);
             self.features.roll(&roll);
+        }
+
+        if let Some(rotation) = self.rotator.on_time_event(strategy, event)? {
+            self.subscriptions.rotate(strategy, &rotation);
+            self.features.rotate(&rotation);
         }
         Ok(())
     }
@@ -994,6 +1022,7 @@ mod tests {
                 tick(NautilusDataType::QuoteTick, gbp),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let handle = ModelHandle::new(
@@ -1557,6 +1586,7 @@ mod tests {
                 },
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let model = ModelHandle::new(
@@ -1646,6 +1676,7 @@ mod tests {
                 eurusd_quotes(),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let model = ModelHandle::new(
@@ -1717,6 +1748,7 @@ mod tests {
             bar_types: vec![],
             ticks: vec![],
             custom: vec![imbalance_series(AUD)],
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let model = ModelHandle::new(
@@ -1797,6 +1829,7 @@ mod tests {
                 series(NautilusDataType::OrderBookDelta),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let model = ModelHandle::new(
@@ -2481,6 +2514,7 @@ mod tests {
                 aud_quotes(),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let handle = ModelHandle::new(
@@ -2575,6 +2609,7 @@ mod tests {
             bar_types: vec![],
             ticks: vec![aud_quotes(), gc_trades()],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let handle = ModelHandle::new(
@@ -2623,6 +2658,7 @@ mod tests {
             bar_types: vec![],
             ticks: vec![aud_quotes(), gc_trades()],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let handle = ModelHandle::new(
@@ -2665,6 +2701,7 @@ mod tests {
             bar_types,
             ticks,
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let handle = ModelHandle::new(
@@ -2900,6 +2937,7 @@ mod tests {
             bar_types: vec![],
             ticks,
             custom,
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let handle = ModelHandle::new(
@@ -3029,6 +3067,7 @@ mod tests {
             bar_types: vec![],
             ticks: vec![aud_quotes()],
             custom: vec![series.clone()],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let features = FeatureSet::builder()

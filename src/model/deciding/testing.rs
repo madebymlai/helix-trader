@@ -160,6 +160,7 @@ pub(crate) fn requirements() -> DataRequirements {
             instrument_id: InstrumentId::from(AUD),
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }

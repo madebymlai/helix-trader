@@ -454,6 +454,7 @@ mod tests {
                 instrument_id: InstrumentId::from(instrument),
             }],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         }
     }
@@ -916,6 +917,7 @@ mod tests {
                 })
                 .collect(),
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(14),
         }
     }

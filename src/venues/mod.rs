@@ -52,7 +52,8 @@ use nautilus_live::config::RoutingConfig;
 use nautilus_model::{
     data::{BarSpecification, BarType, CustomDataTrait, NautilusDataType},
     enums::{AggregationSource, BarAggregation, BookType, OmsType, PriceType},
-    identifiers::{ClientId, InstrumentId, Venue},
+    identifiers::{ClientId, InstrumentId, Venue, futures::parse_futures_symbol},
+    instruments::OptionContract,
 };
 use nautilus_okx::factories::OKXDataClientFactory;
 use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
@@ -61,6 +62,7 @@ use self::{databento::DatabentoHistory, ib::IbHistory, okx::OkxHistory};
 use crate::{
     catalog::{NodeClient, NodeFill, missing},
     live::node::{Clients, ExecClient},
+    option_series::{OptionProduct, OptionSeries},
     strategy::{
         Series,
         requirements::{
@@ -294,6 +296,106 @@ impl Row {
             _        => Self::new(D::Ib,        H::Ib,        L::Ib,     Some(B::Ib)),
         }
     }
+}
+
+/// The options column of the routing table: the venues whose rows serve options, each with the
+/// form its contracts are named in and the data kinds of them its history serves and its live data
+/// streams.
+///
+/// Both copy LSE, the history and live data source of either venue: it serves CME options as
+/// trades and as candles of 1 minute or longer, refusing their quotes, and US options as trades,
+/// with no side (`lse::serves`, `lse::streams`, which take any GLBX or OPRA instrument alike). An
+/// option series reads no candles. Every other venue's row serves none.
+const OPTION_ROWS: [(&str, OptionsRow); 2] = [
+    (
+        "GLBX",
+        OptionsRow {
+            symbology: OptionSymbology::Cme,
+            kinds: &[NautilusDataType::TradeTick],
+        },
+    ),
+    (
+        "OPRA",
+        OptionsRow {
+            symbology: OptionSymbology::Osi,
+            kinds: &[NautilusDataType::TradeTick],
+        },
+    ),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OptionsRow {
+    symbology: OptionSymbology,
+    kinds: &'static [NautilusDataType],
+}
+
+/// How a venue's option contracts are named, as Nautilus' adapters write their ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionSymbology {
+    /// CME's: the product code, the futures month code and two year digits, then the right and
+    /// strike (`OGF27 C3700`, `OG1F27 P3650`).
+    Cme,
+    /// OCC's (OSI): the root padded to six characters, the expiry date, the right and the strike
+    /// (`SPXW  261218C06000000`).
+    Osi,
+}
+
+impl OptionsRow {
+    fn of(venue: Venue) -> Option<Self> {
+        OPTION_ROWS
+            .iter()
+            .find_map(|&(name, row)| (name == venue.as_str()).then_some(row))
+    }
+}
+
+impl OptionSymbology {
+    fn product(self, symbol: &str) -> Option<OptionProduct> {
+        let code = match self {
+            Self::Cme => {
+                let (contract, _) = symbol.split_once(' ')?;
+                parse_futures_symbol(contract)?.root
+            }
+            Self::Osi => symbol.get(..6)?.trim_end(),
+        };
+        OptionProduct::new(code).ok()
+    }
+}
+
+/// Returns the product `contract` belongs to, as its venue names its contracts, if the venue's row
+/// serves options and the id has the venue's form.
+pub(crate) fn option_product(contract: &OptionContract) -> Option<OptionProduct> {
+    OptionsRow::of(contract.id.venue)?
+        .symbology
+        .product(contract.id.symbol.as_str())
+}
+
+/// Checks that the row of the venue of `series` serves options, and their data kind it reads.
+///
+/// # Errors
+///
+/// Returns an error if the venue's row serves no options, naming those that do, or not the data
+/// kind of `series`, naming those it serves.
+pub(crate) fn serves_options(series: &OptionSeries) -> anyhow::Result<()> {
+    let venue = series.underlying().venue;
+    let Some(row) = OptionsRow::of(venue) else {
+        let serving: Vec<&str> = OPTION_ROWS.iter().map(|&(name, _)| name).collect();
+        anyhow::bail!(
+            "{venue}'s routing row serves no options, so {series} cannot be read: the rows of {} \
+             do",
+            serving.join(" and ")
+        );
+    };
+
+    if !row.kinds.contains(series.data()) {
+        let kinds: Vec<String> = row.kinds.iter().map(ToString::to_string).collect();
+        anyhow::bail!(
+            "{venue}'s routing row serves options as {} alone, not as {}, so {series} cannot be \
+             read",
+            kinds.join(", "),
+            series.data()
+        );
+    }
+    Ok(())
 }
 
 /// A custom data type's row, keyed by type name alone, as Nautilus routes a custom data command by
@@ -673,6 +775,8 @@ fn of_definitions_source(slices: &[SeriesSlice], source: DefinitionsSource) -> V
 /// # Errors
 ///
 /// Returns an error if:
+/// - `requirements` reads an option series, which a fill does not fill yet, before anything
+///   connects.
 /// - A venue's history or a custom series' type's does not serve a series, before anything
 ///   connects.
 /// - IB holds no bars of a series as old as its slice, before anything connects.
@@ -688,6 +792,7 @@ pub async fn fill_history(
     venues: &HistoryVenueArgs,
     catalog_dir: &Path,
 ) -> anyhow::Result<()> {
+    refuse_options(requirements, "fill-catalog fills")?;
     for series in &requirements.custom {
         serves_custom(series)?;
     }
@@ -883,6 +988,18 @@ impl LiveRoutes {
     }
 }
 
+/// Refuses the option series of `requirements`: `reads` reads none yet, as only a backtest and a
+/// dataset run do, from what the catalog holds.
+fn refuse_options(requirements: &DataRequirements, reads: &str) -> anyhow::Result<()> {
+    if let Some(series) = requirements.options.first() {
+        anyhow::bail!(
+            "{reads} no option series yet, and the strategy reads {series}: only a backtest and a \
+             dataset run read one, from the definitions and trades the catalog holds"
+        );
+    }
+    Ok(())
+}
+
 /// Returns the live node's clients for the instruments and custom series `requirements` reads
 /// (see `LiveRoutes`).
 ///
@@ -906,6 +1023,8 @@ impl LiveRoutes {
 /// # Errors
 ///
 /// Returns an error if:
+/// - `requirements` reads an option series, which a live run does not read yet, before anything
+///   connects.
 /// - `requirements` reads a series that its venue's live data does not stream, or a custom series
 ///   that its type's does not (see `streams`, `streams_custom`). The error names it and comes
 ///   before anything connects.
@@ -922,6 +1041,7 @@ pub(crate) async fn live_clients(
     venues: &LiveVenueArgs,
     catalog: &Path,
 ) -> anyhow::Result<Vec<Clients>> {
+    refuse_options(requirements, "a live run reads")?;
     for series in requirements.catalog_series() {
         streams(&series)?;
     }
@@ -1024,6 +1144,7 @@ mod tests {
             bar_types: bars.iter().map(|bars| BarType::from(*bars)).collect(),
             ticks: vec![],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         }
     }
@@ -1253,6 +1374,7 @@ mod tests {
                 })
                 .collect(),
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         }
     }
@@ -1370,6 +1492,69 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    fn gold_options() -> OptionSeries {
+        OptionSeries::new(
+            NautilusDataType::TradeTick,
+            InstrumentId::from("GC.GLBX"),
+            vec![OptionProduct::new("OG").unwrap()],
+            NonZeroUsize::MIN,
+        )
+        .unwrap()
+    }
+
+    /// The refusal comes before IB's, which a fill of an IB instrument meets as it connects.
+    #[tokio::test]
+    async fn a_fill_of_an_option_series_is_refused_naming_it_before_anything_connects() {
+        let dir = tempfile::tempdir().unwrap();
+        let requirements = DataRequirements {
+            options: vec![gold_options()],
+            ..ticks(&[(NautilusDataType::TradeTick, "SXR8.IBIS")])
+        };
+
+        let err = fill_history(
+            &requirements,
+            at(FILL_START),
+            at(FILL_END),
+            &history_args(),
+            dir.path(),
+        )
+        .await
+        .unwrap_err();
+
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&gold_options().to_string()) && !err.contains(IB_REFUSES),
+            "{err}"
+        );
+    }
+
+    /// The refusal comes before IB's, which a run trading an IB instrument meets without an
+    /// account.
+    #[tokio::test]
+    async fn a_live_run_of_an_option_series_is_refused_naming_it_before_anything_connects() {
+        let requirements = DataRequirements {
+            options: vec![gold_options()],
+            ..ticks(&[])
+        };
+
+        let Err(e) = live_clients(
+            &requirements,
+            &[InstrumentId::from("SXR8.IBIS")],
+            &live_args(),
+            Path::new("catalog"),
+        )
+        .await
+        else {
+            panic!("set up the clients of a run reading an option series");
+        };
+
+        let err = e.to_string();
+        assert!(
+            err.contains(&gold_options().to_string()) && !err.contains("--account"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
