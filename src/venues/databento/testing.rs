@@ -2,7 +2,8 @@
 //!
 //! Answers each call with Databento's captured answer for its dataset (`test_data/`), whatever
 //! else the call asks, and records it, but a definition asked of one symbol captured on its own
-//! (`SYMBOLS`), and one asked from an instant a test names, answered with none. Nautilus' client
+//! (`SYMBOLS`), or of one day of it (`DATED`), and one asked from an instant a test names,
+//! answered with none. Nautilus' client
 //! answers XNAS.ITCH's three definition records with the last one, in round lots of 100.
 
 use std::{
@@ -54,10 +55,58 @@ const SYMBOLS: [(&str, &str, &[u8]); 3] = [
     ),
 ];
 
+/// The answers for OG's and OG3's parent symbols asked of 24 and 26 November 2026, and for OG3's
+/// asked from the 25th to noon on the 26th, each by symbols, start and, if given, end:
+/// - `SYMBOLS`' captures of the 25th moved by a day, each record's `ts_event` and `ts_recv` and the
+///   metadata's start, end and symbol mappings' dates, built on 28 November 2026, as Databento
+///   stamps each day's snapshot at that day's midnight.
+/// - OG3's of the 26th with two strikes more, copies of its 3700 call's record under the numbers
+///   and names its capture maps (`OG3Z6 C3725`, 42615887, and `OG3Z6 C3750`, 43084910): the 3725
+///   call in the 26th's snapshot and the 3750 call listed at 15:00.
+/// - OG3's from the 25th to noon on the 26th: the 25th's capture, its mappings and end stretched
+///   over the 26th's morning, and the 3725 call of the 26th's snapshot.
+const DATED: [(&str, &str, Option<&str>, &[u8]); 5] = [
+    (
+        "OG.OPT",
+        "1795478400000000000",
+        None,
+        include_bytes!("test_data/definition_ogf7_p3500_20261124.dbn.zst"),
+    ),
+    (
+        "OG.OPT",
+        "1795651200000000000",
+        None,
+        include_bytes!("test_data/definition_ogf7_p3500_20261126.dbn.zst"),
+    ),
+    (
+        "OG3.OPT",
+        "1795478400000000000",
+        None,
+        include_bytes!("test_data/definition_og3z6_c3700_p3700_20261124.dbn.zst"),
+    ),
+    (
+        "OG3.OPT",
+        "1795651200000000000",
+        None,
+        include_bytes!("test_data/definition_og3z6_20261126.dbn.zst"),
+    ),
+    (
+        "OG3.OPT",
+        "1795564800000000000",
+        Some("1795694400000000000"),
+        include_bytes!("test_data/definition_og3z6_20261125_to_26_noon.dbn.zst"),
+    ),
+];
+
 /// An answer of no definitions: the header and metadata of Databento's answer for OG3's parent
 /// symbol over 25 November 2026 (`definition_og3z6_c3700_p3700.dbn.zst`), with no record, built
 /// on 28 November 2026.
 const NO_DEFINITIONS: &[u8] = include_bytes!("test_data/definition_og3_none.dbn.zst");
+
+/// GLBX.MDP3's range as if asked at noon on 26 November 2026: `GLBX_RANGE_27_NOVEMBER` with each
+/// end at 12:00 UTC on the 26th, built on 28 November 2026.
+pub(crate) const GLBX_RANGE_26_NOVEMBER_NOON: &[u8] =
+    include_bytes!("test_data/dataset_range_glbx_20261126_noon.json");
 
 /// GLBX.MDP3's range as captured on 27 November 2026, ending at 16:40:34.34904 UTC.
 pub(crate) const GLBX_RANGE_27_NOVEMBER: &[u8] =
@@ -181,10 +230,19 @@ fn serve(
     let none = call
         .param("start")
         .is_some_and(|start| undefined.contains(&start));
+    let dated = DATED.iter().find(|(symbols, start, end, _)| {
+        call.param("symbols") == Some(symbols)
+            && call.param("start") == Some(start)
+            && end.is_none_or(|end| call.param("end") == Some(end))
+    });
     let (content_type, answer) = match (dataset, symbol) {
         (Some(_), _) if none && path.ends_with("timeseries.get_range") => {
             ("application/octet-stream", NO_DEFINITIONS)
         }
+        (Some(_), _) if dated.is_some() && path.ends_with("timeseries.get_range") => (
+            "application/octet-stream",
+            dated.map(|(.., answer)| *answer).expect("a dated answer"),
+        ),
         (Some(_), Some((.., definition))) if path.ends_with("timeseries.get_range") => {
             ("application/octet-stream", *definition)
         }

@@ -11,7 +11,10 @@
 //! an option product, which Nautilus' client does not answer
 //! (`DatabentoHistory::write_option_definitions`). See `README.md`.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use anyhow::Context;
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
@@ -177,11 +180,14 @@ impl DatabentoHistory {
     /// `GLBX.MDP3`, `SPXW.OPT` of `OPRA.PILLAR`), a UTC day an ask, within its dataset's end
     /// (`within`). A venue's products are asked together of the days before the window, back to
     /// the first a session defines contracts on or a week (`definitions_from`), then each over the
-    /// window's days, so a contract listed before the window is first defined in that session's
-    /// definitions, a strike listed mid-life at its listing. A day is asked once. A definition
-    /// earlier than every one the catalog holds of its contract is written beside them, as when a
-    /// later window was filled first: Nautilus' catalog keeps a contract's definitions by
-    /// `ts_init`, and the set counts the contract from its earliest (`OptionSeries::defined`).
+    /// window's days to the end of the last, so a contract listed before the window is first
+    /// defined in that session's definitions, a strike listed mid-life at its listing. A day is
+    /// asked once, a day cut short by the dataset's end not at all, and a UTC day the catalog holds
+    /// a definition of the product stamped in is not asked again: a day that defines contracts but
+    /// none earlier than stored writes the first of them, stamped that day, as its record. A
+    /// definition earlier than every one the catalog holds of its contract is written beside them,
+    /// as when a later window was filled first: Nautilus' catalog keeps a contract's definitions
+    /// by `ts_init`, and the set counts the contract from its earliest (`OptionSeries::defined`).
     /// Instruments of a product other than option contracts, such as its user-defined spreads,
     /// are not written.
     ///
@@ -214,6 +220,8 @@ impl DatabentoHistory {
             }
         }
         let mut earliest: BTreeMap<InstrumentId, UnixNanos> = BTreeMap::new();
+        let mut stamped = BTreeSet::new();
+
         for stored in CatalogReader::instruments(
             catalog,
             &CatalogInstrumentQuery::new()
@@ -223,10 +231,19 @@ impl DatabentoHistory {
         {
             let known = earliest.entry(stored.id()).or_insert(stored.ts_init());
             *known = (*known).min(stored.ts_init());
+            if let InstrumentAny::OptionContract(contract) = &stored
+                && let Some(product) = super::option_product(contract)
+            {
+                stamped.insert((
+                    parent_of(product, contract.id.venue),
+                    day_of(stored.ts_init()),
+                ));
+            }
         }
         let mut definitions = Definitions {
             catalog,
             earliest,
+            stamped,
             asked: Vec::new(),
         };
 
@@ -234,9 +251,7 @@ impl DatabentoHistory {
             let available_end = self.available_end(venue).await?;
             let parents: Vec<InstrumentId> = products
                 .iter()
-                .map(|product| {
-                    InstrumentId::new(Symbol::from(format!("{product}.OPT").as_str()), venue)
-                })
+                .map(|&product| parent_of(product, venue))
                 .collect();
             definitions_from(start, venue, &products, async |day| {
                 let mut defined = false;
@@ -259,7 +274,7 @@ impl DatabentoHistory {
             let after = last_weekday_before(start) + SignedDuration::from_hours(24);
 
             for &parent in &parents {
-                for (from, to) in days(after, end) {
+                for (from, to) in days(after, day_of(end.into()) + DAY - NANO) {
                     let request = FillRequest {
                         data: FillData::Instrument(parent),
                         from,
@@ -275,7 +290,8 @@ impl DatabentoHistory {
 
     /// Writes the option contracts Databento defines over `request`, a parent symbol's, that are
     /// defined earlier than every one the catalog holds of them, and returns whether it defined any
-    /// option contract. A request asked before is answered as it was.
+    /// option contract. A request asked before is answered as it was, and one short of a whole UTC
+    /// day, cut by the dataset's end, is not asked, as if it defined none.
     async fn write_defined(
         &self,
         definitions: &mut Definitions<'_>,
@@ -285,6 +301,17 @@ impl DatabentoHistory {
             return Ok(defined);
         }
         let parent = request.data.instrument_id();
+        // A day cut short by the dataset's end is asked once whole: written now, its definitions
+        // would mark it, and a contract first defined in it counts from the next midnight anyway
+        if request.to.duration_since(request.from) != DAY - NANO {
+            definitions.asked.push((request, false));
+            return Ok(false);
+        }
+
+        if definitions.stamped.contains(&(parent, request.from)) {
+            definitions.asked.push((request, true));
+            return Ok(true);
+        }
         let dataset = self
             .datasets
             .get_dataset_for_venue(&parent.venue)
@@ -302,12 +329,12 @@ impl DatabentoHistory {
             })
             .await
             .with_context(|| format!("requesting {request} of {dataset}"))?;
-        let mut defined = false;
+        let mut first = None;
         let mut earlier: BTreeMap<InstrumentId, InstrumentAny> = BTreeMap::new();
 
         for instrument in answered {
             if let InstrumentAny::OptionContract(_) = instrument {
-                defined = true;
+                first.get_or_insert_with(|| instrument.clone());
 
                 if definitions
                     .earliest
@@ -320,6 +347,13 @@ impl DatabentoHistory {
                     earlier.insert(instrument.id(), instrument);
                 }
             }
+        }
+        let defined = first.is_some();
+        // A day defining nothing new is marked by one of its definitions, read as asked
+        if earlier.is_empty()
+            && let Some(first) = first
+        {
+            earlier.insert(first.id(), first);
         }
         log::info!(
             "{request}: {} contracts defined earlier than stored before",
@@ -431,7 +465,26 @@ fn weekday_before(day: Timestamp) -> Timestamp {
 struct Definitions<'a> {
     catalog: &'a mut ParquetDataCatalog,
     earliest: BTreeMap<InstrumentId, UnixNanos>,
+    /// Each product's parent and UTC day the catalog holds a definition stamped in.
+    stamped: BTreeSet<(InstrumentId, Timestamp)>,
     asked: Vec<(FillRequest, bool)>,
+}
+
+const DAY: SignedDuration = SignedDuration::from_hours(24);
+const NANO: SignedDuration = SignedDuration::from_nanos(1);
+
+/// The parent symbol `product`'s options are asked of Databento by on `venue` (`OG.OPT`).
+fn parent_of(product: OptionProduct, venue: Venue) -> InstrumentId {
+    InstrumentId::new(Symbol::from(format!("{product}.OPT").as_str()), venue)
+}
+
+/// Midnight UTC of `time`'s day.
+fn day_of(time: UnixNanos) -> Timestamp {
+    Timestamp::from(time)
+        .to_zoned(TimeZone::UTC)
+        .start_of_day()
+        .expect("a definition's day is within jiff's range")
+        .timestamp()
 }
 
 // `GLBX` instruments sit on `GLBX`, not on their exchanges' MICs, as IB maps them
