@@ -73,20 +73,21 @@ pub(crate) async fn clients(
         client_id % 1000 != 0,
         "client id {client_id} is a multiple of 1000, which the IB execution client rejects"
     );
+    let venues = option_venues(options)?;
     let gateway = IbGateway::of_account(account, client_id).await?;
-    Ok(configs(&gateway, account, instrument_ids, options))
+    Ok(configs(&gateway, account, instrument_ids, venues))
 }
 
 // The data client is the one history uses (`data_client_config`), so its bars are those
 // `fill-catalog` stores, quotes come tick by tick (`batch_quotes: false`, and the adapter falls
 // back to `reqMktData` where IB refuses them), and data and exec share `gateway`'s client id, so
-// they use one connection. It writes the contracts of `options`' chains under their venues
-// (`option_venues`).
+// they use one connection. It writes the contracts of option series' chains under the venues of
+// `option_venues` (`option_venues`).
 fn configs(
     gateway: &IbGateway,
     account: &IbAccount,
     instrument_ids: &[InstrumentId],
-    options: &[OptionSeries],
+    option_venues: HashMap<String, String>,
 ) -> IbClients {
     let instrument_provider = InteractiveBrokersInstrumentProviderConfig {
         load_ids: instrument_ids.iter().copied().collect(),
@@ -96,7 +97,7 @@ fn configs(
         data: InteractiveBrokersDataClientConfig {
             batch_quotes: false,
             instrument_provider: InteractiveBrokersInstrumentProviderConfig {
-                symbol_to_mic_venue: option_venues(options),
+                symbol_to_mic_venue: option_venues,
                 ..instrument_provider.clone()
             },
             ..data_client_config(gateway.clone())
@@ -244,18 +245,41 @@ fn glbx_exchange(series: &OptionSeries, product: &str) -> anyhow::Result<&'stati
 /// IB's adapter names an option chain's contracts after their exchange (COMEX, SMART) unless the
 /// map names their symbol's venue (`determine_venue_from_contract`). A future of a root's chain
 /// is written under it too.
-#[must_use]
-pub fn option_venues(options: &[OptionSeries]) -> HashMap<String, String> {
-    options
-        .iter()
-        .map(|series| {
-            let underlying = series.underlying();
-            let symbol = parse_futures_symbol(underlying.symbol.as_str())
-                .filter(|_| underlying.venue.as_str() == "GLBX")
-                .map_or(underlying.symbol.as_str(), |future| future.root);
-            (symbol.to_string(), underlying.venue.to_string())
-        })
-        .collect()
+///
+/// The adapter takes the venue of the first symbol of the map that a contract's symbol starts
+/// with, in the map's own order, which is no set one (`symbol_mic_venue`), so two series whose
+/// symbols start alike on different venues, GC under GLBX and G or GCI under OPRA, would put the
+/// one's contracts under the other's venue in some runs.
+///
+/// # Errors
+///
+/// Returns an error if one series' IB symbol starts with another's and their venues differ,
+/// naming both.
+pub fn option_venues(options: &[OptionSeries]) -> anyhow::Result<HashMap<String, String>> {
+    let mut venues: Vec<(String, Venue, &OptionSeries)> = Vec::new();
+
+    for series in options {
+        let underlying = series.underlying();
+        let symbol = parse_futures_symbol(underlying.symbol.as_str())
+            .filter(|_| underlying.venue.as_str() == "GLBX")
+            .map_or(underlying.symbol.as_str(), |future| future.root)
+            .to_string();
+
+        if let Some((other, venue, of)) = venues.iter().find(|(other, venue, _)| {
+            *venue != underlying.venue
+                && (symbol.starts_with(other.as_str()) || other.starts_with(symbol.as_str()))
+        }) {
+            anyhow::bail!(
+                "{series} and {of}: IB's client writes an option chain's contracts under the venue                  of the first IB symbol its config maps that their symbol starts with, in no set                  order, so {symbol}'s under {} and {other}'s under {venue} cannot be told apart:                  read the two in separate runs",
+                underlying.venue
+            );
+        }
+        venues.push((symbol, underlying.venue, series));
+    }
+    Ok(venues
+        .into_iter()
+        .map(|(symbol, venue, _)| (symbol, venue.to_string()))
+        .collect())
 }
 
 /// IB's book as Nautilus' IB data client streams it (`venues::book_format`).
@@ -384,7 +408,12 @@ pub(in crate::venues) fn offline_clients(instrument_ids: &[InstrumentId]) -> IbC
         port: 4002,
         client_id: 11,
     };
-    configs(&gateway, &"DU1234567".parse().unwrap(), instrument_ids, &[])
+    configs(
+        &gateway,
+        &"DU1234567".parse().unwrap(),
+        instrument_ids,
+        HashMap::new(),
+    )
 }
 
 #[cfg(test)]
@@ -418,7 +447,7 @@ mod tests {
     /// `Broker::oms_type` copies that setting.
     #[rstest]
     fn drift_the_execution_client_keeps_positions_as_the_broker_answers() {
-        let clients = configs(&gateway(), &paper(), &[sxr8()], &[]);
+        let clients = configs(&gateway(), &paper(), &[sxr8()], HashMap::new());
 
         let created = created_oms_type(clients.into_node_clients(&[]));
 
@@ -428,7 +457,7 @@ mod tests {
     /// Nautilus makes the first data client on no venue the default and refuses another after it.
     #[rstest]
     fn the_data_client_is_routed_its_venues_and_the_execution_client_takes_every_order() {
-        let ibis = || configs(&gateway(), &paper(), &[sxr8()], &[]);
+        let ibis = || configs(&gateway(), &paper(), &[sxr8()], HashMap::new());
 
         let routed = ibis().into_node_clients(&[Venue::new("IBIS")]);
         let none = ibis().into_node_clients(&[]);
@@ -451,7 +480,7 @@ mod tests {
 
     #[rstest]
     fn the_data_client_takes_the_full_session_and_tick_by_tick_quotes() {
-        let data = configs(&gateway(), &paper(), &[sxr8()], &[]).data;
+        let data = configs(&gateway(), &paper(), &[sxr8()], HashMap::new()).data;
         assert!(!data.batch_quotes);
         assert!(!data.use_regular_trading_hours);
         assert_eq!(
@@ -463,7 +492,7 @@ mod tests {
 
     #[rstest]
     fn the_exec_client_trades_the_account_on_the_same_connection() {
-        let exec = configs(&gateway(), &paper(), &[sxr8()], &[]).exec;
+        let exec = configs(&gateway(), &paper(), &[sxr8()], HashMap::new()).exec;
         assert_eq!(exec.account_id.as_deref(), Some("DU1234567"));
         assert_eq!(
             (exec.host.as_str(), exec.port, exec.client_id),

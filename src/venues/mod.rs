@@ -1117,6 +1117,7 @@ pub(crate) async fn live_clients(
     for series in &requirements.options {
         option_definitions(series)?;
     }
+    ib::option_venues(&requirements.options)?;
 
     for series in requirements.catalog_series() {
         streams(&series)?;
@@ -1634,6 +1635,59 @@ mod tests {
             err.contains(&es.to_string()) && err.contains("GC") && !err.contains("--account"),
             "{err}"
         );
+    }
+
+    fn options_on(underlying: &str, product: &str) -> OptionSeries {
+        OptionSeries::new(
+            NautilusDataType::TradeTick,
+            InstrumentId::from(underlying),
+            vec![OptionProduct::new(product).unwrap()],
+            NonZeroUsize::MIN,
+        )
+        .unwrap()
+    }
+
+    /// IB's adapter writes a contract under the venue of the first symbol of its config's map
+    /// that the contract's symbol starts with, in no set order (`symbol_mic_venue`), so two series
+    /// whose IB symbols start alike on different venues would put one's contracts on the other's
+    /// venue in some runs. The run is refused before anything connects, naming both; on one venue
+    /// they agree.
+    #[tokio::test]
+    async fn a_live_run_of_option_series_whose_ib_symbols_overlap_across_venues_is_refused() {
+        let gold = gold_options();
+
+        for other in [options_on("G.OPRA", "G"), options_on("GCI.OPRA", "GCI")] {
+            let requirements = DataRequirements {
+                options: vec![gold.clone(), other.clone()],
+                ..ticks(&[])
+            };
+
+            let Err(e) = live_clients(&requirements, &[], &live_args(), Path::new("catalog")).await
+            else {
+                panic!("set up the clients of a run reading {gold} and {other}");
+            };
+
+            let err = e.to_string();
+            assert!(
+                err.contains(&gold.to_string())
+                    && err.contains(&other.to_string())
+                    && !err.contains("--account"),
+                "{err}"
+            );
+        }
+        let one_venue = DataRequirements {
+            options: vec![
+                options_on("SPX.OPRA", "SPX"),
+                options_on("SPXW.OPRA", "SPXW"),
+            ],
+            ..ticks(&[])
+        };
+
+        let Err(e) = live_clients(&one_venue, &[], &live_args(), Path::new("catalog")).await else {
+            panic!("set up the clients of a run with no IB account");
+        };
+
+        assert!(e.to_string().contains("--account"), "{e}");
     }
 
     /// An option series streams from its venue's live data client, LSE's, told its underlying,
