@@ -419,7 +419,7 @@ pub(in crate::venues) fn offline_clients(instrument_ids: &[InstrumentId]) -> IbC
 mod tests {
     use jiff::Timestamp;
     use nautilus_databento::loader::DatabentoDataLoader;
-    use nautilus_model::instruments::{InstrumentAny, OptionContract};
+    use nautilus_model::instruments::{Instrument, InstrumentAny, OptionContract};
     use rstest::rstest;
 
     use super::*;
@@ -605,5 +605,39 @@ mod tests {
                 .duration_since(Timestamp::from(databento.expiration_ns)),
             later
         );
+    }
+
+    /// Pins that IB's expiry of a CME weekly option is the instant LSE's listing of it expires at,
+    /// so that LSE's listing of a member of a live set, found by the expiry IB's definition gives
+    /// (`lse::common::symbol::CmeOption::listing`), is the option's. IB's adapter takes a GLBX
+    /// option's expiry from IB's contract details (`expiry_timestring_to_unix_nanos`); helix relies
+    /// on it in the LSE client's lookup of every option it streams live. The definitions are of
+    /// the paper gateway's GC chain on 28 November 2026, OG1Z6 P3200 and OG2Z6 P2900 expiring at
+    /// 18:30 UTC on 4 and 11 December; LSE's listings its `cme_options` on GCG7 that day. Each of
+    /// the chain's 346 OG1, OG2 and OG3 options LSE listed expired at the same instant.
+    #[rstest]
+    #[case::og1_s_3200_put("OG1Z26 P3200.GLBX", 7_000_496_571)]
+    #[case::og2_s_2900_put("OG2Z26 P2900.GLBX", 7_026_674_491)]
+    fn drift_ib_s_expiry_of_a_cme_weekly_is_lse_s_listing_s(#[case] id: &str, #[case] pair: u64) {
+        let ib: Vec<InstrumentAny> = serde_json::from_str(include_str!(
+            "test_data/options_og1z26_p3200_og2z26_p2900.json"
+        ))
+        .unwrap();
+        let listings: lse::http::models::LsePairs =
+            serde_json::from_str(lse::testing::PAIRS_CME_OPTIONS_GCG7).unwrap();
+        let expiry = ib
+            .iter()
+            .find(|instrument| instrument.id() == InstrumentId::from(id))
+            .and_then(Instrument::expiration_ns)
+            .unwrap();
+
+        let listed =
+            lse::common::symbol::CmeOption::from_instrument_id(InstrumentId::from(id), 2026)
+                .unwrap()
+                .listing(&listings.pairs, Timestamp::from(expiry))
+                .unwrap()
+                .map(|listing| listing.pair_id);
+
+        assert_eq!(listed, Some(pair));
     }
 }

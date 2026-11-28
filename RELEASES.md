@@ -41,7 +41,7 @@ Released on TBD (UTC).
 - Changed `replayed_quotes` to document its batch read as Nautilus' own API rather than a `Temporary` workaround
 - Changed the Nautilus pin to `067cfa2`
 - Added gated live tests filling a day of a CME option's trades and of an option series from LSE, their definitions from Databento
-- Added drift tests of IB's and Databento's definitions of a GLBX and an OPRA option, and a gated test of IB loading GC's option chain under GLBX ids
+- Added drift tests of IB's and Databento's definitions of a GLBX and an OPRA option and of IB's weekly expiry against LSE's listing, and a gated IB chain test
 
 ### Documentation Updates
 
