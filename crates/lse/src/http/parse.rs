@@ -65,9 +65,9 @@ pub fn parse_trade_slice(
 
 /// Returns the trades of an exchange's trades export (`time, price, size, kind, aggressor`).
 ///
-/// A trade carries the aggressor side LSE records, the side that took the resting order as the
-/// exchange reports it: `buy`, `sell`, or `unknown` where the exchange gives none, which is no
-/// aggressor (LSE's docs, "Response schemas"). It has an id of its own (`trade_id`).
+/// A trade carries the aggressor side LSE records, `buy`, `sell`, or `unknown` where the exchange
+/// gives none, which is no aggressor (LSE's docs, "Response schemas"), and an id of its own
+/// (`trade_id`).
 ///
 /// # Errors
 ///
@@ -139,7 +139,6 @@ fn read_trades(
     Ok(trades)
 }
 
-// LSE's `aggressor` of a trade
 fn aggressor(side: &str) -> anyhow::Result<AggressorSide> {
     match side {
         "buy" => Ok(AggressorSide::Buy),
@@ -365,6 +364,7 @@ pub fn parse_orders(
         let times = times(&batch)?;
         let actions = cast_column(&batch, "action", &DataType::Utf8)?;
         let sides = cast_column(&batch, "side", &DataType::Utf8)?;
+
         // A repeated trade's id carries a `#` count, so the ids are read row by row
         let order_ids = cast_column(&batch, "order_id", &DataType::Utf8)?;
         let (actions, sides) = (actions.as_string::<i32>(), sides.as_string::<i32>());

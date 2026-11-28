@@ -138,8 +138,7 @@ fn node_client(config: LseDataClientConfig) -> NodeClient {
 /// - The Nasdaq key for `XNAS`.
 ///
 /// Each option series' underlying is one of the client's option underlyings, so that it streams
-/// the contracts of the series' sets as they are subscribed: an `OPRA` underlying's chain is one
-/// of the subscriptions `connect` counts, and a `GLBX` underlying opens LSE's CME stream.
+/// the contracts of the series' sets as they are subscribed.
 ///
 /// The client is on no venue, so it takes the routes of the instruments' and option series'
 /// venues (`RoutingConfig::venues`) and is not the default (see `live::node::Clients`). A run can
@@ -178,9 +177,8 @@ pub(super) fn live_clients(instrument_ids: &[InstrumentId], options: &[OptionSer
 
 /// Returns how many contracts LSE's CME stream carries at once at Level 1 for the CME key of
 /// `config`, or `LSE_CME_API_KEY`, as LSE names its plan (`/v3/usage`, `LseUsage::
-/// cme_level_1_contracts`): every contract counts, an option's and a future's alike, quotes and
-/// trades. LSE's stream names no cap of its own (its `hello` gives its dataset, encoding, epoch,
-/// level and protocol alone), and closes the connection with 1008 past the plan's.
+/// cme_level_1_contracts`), an option's and a future's alike. Past it, the stream closes the
+/// connection with 1008.
 ///
 /// # Errors
 ///
@@ -371,8 +369,8 @@ mod tests {
         )
     }
 
-    // With no Databento peer, Databento is never asked. An option series' slices come first, as
-    // in `venues::fill_history`
+    // With no Databento peer, Databento is never asked, and an option series' slices come first,
+    // as in `venues::fill_history`.
     fn fill_at(
         dir: &Path,
         lse: &MockLse,
@@ -1737,6 +1735,7 @@ mod tests {
     #[rstest]
     fn an_option_series_fill_of_a_member_lse_lists_no_listing_of_warns_once_and_fills_the_rest() {
         let name = "an_option_series_fill_of_a_member_lse_lists_no_listing_of_warns_once_and_fills_the_rest";
+
         // The fill's node logs through Nautilus' logger, which prints its records
         if let Some(printed) = crate::log_capture::run_alone(module_path!(), name) {
             let warned: Vec<&str> = printed

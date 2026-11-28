@@ -427,10 +427,9 @@ impl ModelHandle {
     /// answer to the option series' definitions starts the rest (`start_reading`), and every other
     /// is the warmup's (`Warmup::on_data_response`).
     ///
-    /// A start that fails here, after `on_start` returned, shuts the system down with its reason
-    /// (`shutdown_system`), as Nautilus only logs an error `on_data_response` returns and the
-    /// strategy would read nothing: a series' definitions not answered, or `start_reading`
-    /// failing.
+    /// A start failing here, a series' definitions not answered or `start_reading` failing, shuts
+    /// the system down with its reason (`shutdown_system`), as Nautilus only logs an error
+    /// `on_data_response` returns.
     ///
     /// # Errors
     ///

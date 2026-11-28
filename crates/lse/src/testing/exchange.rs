@@ -444,7 +444,7 @@ impl MockExchangeStream {
                         answered = true;
 
                         // A connection the client closed before this one subscribed may not have
-                        // read its close yet: its thread runs apart from this one
+                        // read its close yet, as its thread runs apart from this one.
                         let level = frame["level"].as_u64();
                         let (connections, signal) = &*open;
                         let mut connections = connections.lock().expect("not poisoned");

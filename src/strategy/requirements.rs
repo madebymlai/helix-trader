@@ -372,11 +372,9 @@ impl DataRequirements {
     /// Returns the slices of the contracts of each option series over `[start, end]`, in its data
     /// kind, from the option definitions `catalog` stores, then of the futures they sit on.
     ///
-    /// The set at each time comes from those definitions (`option_series::slices`), each contract
-    /// known from its earliest definition's `ts_init` (`OptionSeries::defined`), as a backtest's
-    /// cache then holds it. A series on a futures root reads the future each member sits on
-    /// (`OptionSeries::future_of`) over the member's slices, merged per future, so Nautilus' cache
-    /// holds its price whenever a member trades.
+    /// Each contract is known from its earliest definition (`OptionSeries::defined`). A series on
+    /// a futures root reads the future each member sits on (`OptionSeries::future_of`) over the
+    /// member's slices, merged per future.
     ///
     /// # Errors
     ///

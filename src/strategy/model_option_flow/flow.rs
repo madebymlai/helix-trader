@@ -31,9 +31,8 @@ use crate::{
 /// The delta-weighted signed premium of the trades of an option series' set over `window`, up to
 /// its latest trade.
 ///
-/// It reads the trades of the set's members, the only trades the series hands it. The futures
-/// they sit on, which the series reads too, reach only the cache, for the underlying's price. A trade Nautilus cannot value, its underlying unpriced in the cache or its
-/// volatility unsolved, counts nothing and is logged. It is initialized from its first valued trade.
+/// A trade Nautilus cannot value, its underlying unpriced in the cache or its volatility unsolved,
+/// counts nothing and is logged. It is initialized from its first valued trade.
 pub(super) struct OptionFlow {
     window: SignedDuration,
     signs: TickRule,

@@ -179,6 +179,7 @@ impl DataActor for Definitions {
 
     fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
         let venue = self.series.underlying().venue;
+
         // The data engine caches an answer's definitions before it hands it on
         let answered = match response.failure_reason() {
             Some(reason) => Err(reason.to_string()),
@@ -265,6 +266,7 @@ async fn ib_answers_an_option_series_definitions_with_its_contracts_and_their_fu
         answered.len()
     );
     assert!(unlisted.len() < series.products().len());
+
     // As the live rotator counts the contracts the start's answer lists, from the latest refresh
     let defined: Vec<OptionContract> = answered
         .iter()

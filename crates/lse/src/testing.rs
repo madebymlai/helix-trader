@@ -182,7 +182,7 @@ pub const PAIRS_CME_OPTIONS_GCG7: &str =
 pub const PAIRS_CME_OPTIONS_GCG27: &str =
     include_str!("../test_data/pairs_cme_options_underlying_gcg27.json");
 /// `PAIRS_CME_OPTIONS_GCG7` without OG3Z6 P3700, standing for a strike the exchange lists and
-/// LSE does not, as it listed none of 236 of OG1Z6's strikes IB listed on 28 November 2026.
+/// LSE does not.
 pub const PAIRS_CME_OPTIONS_GCG7_WITHOUT_OG3Z6_P3700: &str =
     include_str!("../test_data/pairs_cme_options_underlying_gcg7_without_og3z6_p3700.json");
 /// `PAIRS_CME_OPTIONS_GCG7` as two pages, its first five rows and its last four from offset 5.

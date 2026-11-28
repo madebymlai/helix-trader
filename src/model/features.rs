@@ -52,9 +52,8 @@
 //! series' set, each once, in delivery order with its other series. The set changes as the
 //! rotator says (`option_series::Rotator`): `rotate` moves the series' members and hands the change
 //! to the feature's reset hook (`OptionSetHandler`), with the cache, which holds each member's
-//! definition (strike, right, expiry, underlying, multiplier). The hook drops what the feature
-//! held of the contracts that left. A feature or event filter on an option series without the hook
-//! is refused at build. A trade carries the aggressor side its source gives. A feature signing
+//! definition. A feature or event filter on an option series without the hook is refused at
+//! build. A trade carries the aggressor side its source gives. A feature signing
 //! trades with none uses the tick rule (`TickRule`).
 //!
 //! A set may declare one event filter (`FeatureSetBuilder::event_filter`, an `EventFilter`), on a

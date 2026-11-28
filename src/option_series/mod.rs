@@ -69,11 +69,9 @@ impl Display for OptionProduct {
 /// `underlying`, at its `expiries` nearest expiries.
 ///
 /// In `[data] series` it is written `{ data = "trades", option_underlying = "GC.GLBX", products =
-/// ["OG", "OG1"], expiries = 2 }`. The underlying is named under its venue: a futures root of the
-/// roll calendar (`GC.GLBX`), whose options sit on its dated contracts, or any other underlying
-/// (`SPX.OPRA`), whose options sit on it. An option's underlying is the one its definition names,
-/// as Nautilus' decoder writes it: Databento's OPRA records name an OPRA root's own (SPXW's options
-/// are on `SPXW.OPRA`, not on SPX). It is built only through `new`.
+/// ["OG", "OG1"], expiries = 2 }`. The underlying is a futures root of the roll calendar
+/// (`GC.GLBX`), whose options sit on its dated contracts, or any other underlying (`SPX.OPRA`),
+/// as an option's definition names it (`README.md`). It is built only through `new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OptionSeries {
     data: NautilusDataType,
@@ -236,10 +234,8 @@ impl OptionSeries {
     /// Returns the contracts of the series among `defined`, the definitions a source holds.
     ///
     /// A contract defined more than once is returned once, as its earliest definition, whichever
-    /// order `defined` lists them in, so the set rule counts it from when it was first known. A
-    /// backtest's cache holds that one: Nautilus registers a catalog's definitions of a contract in
-    /// `ts_init` order and keeps the first of those alike but for their times
-    /// (`BacktestEngine::add_instrument`), so the run counts the contract from it as here.
+    /// order `defined` lists them in, the one a backtest's cache holds
+    /// (`BacktestEngine::add_instrument`).
     ///
     /// # Errors
     ///
@@ -324,10 +320,9 @@ impl OptionSet {
 ///
 /// It is the members of the `expiries` nearest option series expiring after `time`, across the
 /// series' products, of the contracts it reads (`OptionSeries::reads`), and the futures they sit
-/// on (`OptionSeries::future_of`). Option series expiring at
-/// one instant count as one expiry, whichever products and underlyings they are of. A contract
-/// counts from the first refresh at or after its definition is known (`REFRESH`), its `ts_init`.
-/// With fewer expiries known, the set holds them all.
+/// on (`OptionSeries::future_of`). Option series expiring at one instant count as one expiry. A
+/// contract counts from the first refresh at or after its `ts_init` (`REFRESH`). With fewer
+/// expiries known, the set holds them all.
 #[must_use]
 pub fn set_at(series: &OptionSeries, contracts: &[OptionContract], time: Timestamp) -> OptionSet {
     let at = UnixNanos::from(time);

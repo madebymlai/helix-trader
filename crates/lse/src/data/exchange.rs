@@ -213,7 +213,7 @@ impl ExchangeContract {
     }
 
     // A stock's ticker, which names it on the stream without LSE's catalogue, or none for a CME
-    // contract (see `name`)
+    // contract (see `name`).
     fn ticker(&self) -> Option<&str> {
         match self {
             Self::Cme(_) => None,

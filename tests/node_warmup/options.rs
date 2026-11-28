@@ -621,6 +621,7 @@ fn a_live_series_reads_the_contracts_its_definitions_client_lists_and_rotates_at
             "GCJ27.GLBX",
         ])
     );
+
     // The node's stop then drops the rest
     assert!(
         ran.asked.unsubscribed.starts_with(&ids(&[

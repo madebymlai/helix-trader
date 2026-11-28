@@ -168,31 +168,19 @@ impl DatabentoHistory {
         end_of(dataset, &available)
     }
 
-    /// Writes into `catalog` the first definition Databento gives over `[start, end]`, and before
-    /// it as `definitions_from` says, of each option contract of the products of `options`, unless
-    /// the catalog holds one as early.
-    ///
-    /// Each product is asked by its parent symbol in Databento's parent symbology (`OG.OPT` of
-    /// `GLBX.MDP3`, `SPXW.OPT` of `OPRA.PILLAR`), a UTC day an ask, within its dataset's end
-    /// (`within`). A venue's products are asked together of the days before the window, back to
-    /// the first a session defines contracts on or a week (`definitions_from`), then each over the
-    /// window's days to the end of the last, so a contract listed before the window is first
-    /// defined in that session's definitions, a strike listed mid-life at its listing. A day is
-    /// asked once, a day cut short by the dataset's end not at all, and a UTC day the catalog holds
-    /// a definition of the product stamped in is not asked again: a day that defines contracts but
-    /// none earlier than stored writes the first of them, stamped that day, as its record. A
-    /// definition earlier than every one the catalog holds of its contract is written beside them,
-    /// as when a later window was filled first: Nautilus' catalog keeps a contract's definitions
-    /// by `ts_init`, and the set counts the contract from its earliest (`OptionSeries::defined`).
-    /// Instruments of a product other than option contracts, such as its user-defined spreads,
+    /// Writes into `catalog` the first definition Databento gives, from `definitions_from` to the
+    /// end of `end`'s UTC day, of each option contract of the products of `options`, unless the
+    /// catalog holds one as early. A product's other instruments, such as its user-defined spreads,
     /// are not written.
     ///
+    /// Each product is asked by its parent symbol (`OG.OPT`, `SPXW.OPT`) a UTC day at a time,
+    /// within its dataset's end (`within`). A day is asked once, and not again while the catalog
+    /// holds a definition of the product stamped in it, so a day that defines contracts but none
+    /// earlier than stored writes its first as that record. `README.md` says why.
+    ///
     /// Temporary until Nautilus' Databento client answers an instrument request of a parent
-    /// symbol with its contracts, helix-trader#93: its `request_instrument` asks Databento by the
-    /// parent symbol, then keeps the instruments whose id is the one asked, none of a parent's,
-    /// failing with `Instrument not found` (`crates/adapters/databento/src/data.rs`,
-    /// `requested_instrument`). Each contract's own definition is then answered from the catalog
-    /// in the node fill, as every definition is.
+    /// symbol with its contracts, helix-trader#93: it keeps only the instrument whose id is asked
+    /// (`requested_instrument`).
     ///
     /// # Errors
     ///
@@ -299,8 +287,9 @@ impl DatabentoHistory {
             return Ok(defined);
         }
         let parent = request.data.instrument_id();
+
         // A day cut short by the dataset's end is asked once whole: written now, its definitions
-        // would mark it, and a contract first defined in it counts from the next midnight anyway
+        // would mark it, and a contract first defined in it counts from the next midnight anyway.
         if request.to.duration_since(request.from) != DAY - NANO {
             definitions.asked.push((request, false));
             return Ok(false);
@@ -343,6 +332,7 @@ impl DatabentoHistory {
             }
         }
         let defined = first.is_some();
+
         // A day defining nothing new is marked by one of its definitions, read as asked
         if earlier.is_empty()
             && let Some(first) = first
@@ -375,30 +365,16 @@ impl DatabentoHistory {
 }
 
 /// The weekdays before a window that a fill asks at most for a day Databento defines contracts on
-/// (`definitions_from`): a week, longer than the four weekdays US stock and option exchanges
-/// closed after 11 September 2001.
+/// (`definitions_from`), a week (`README.md` says why).
 const WEEKDAYS_BEFORE: usize = 5;
 
 /// Returns the start of the option definitions asked of `products` on `venue` for a window from
 /// `start`: midnight UTC of the last weekday before `start`'s UTC day on which Databento defines a
 /// contract of them, back to `WEEKDAYS_BEFORE` weekdays, else the earliest of those.
 ///
-/// `defines` asks Databento for the definitions of the products on a day, a midnight UTC, and
-/// tells whether it gave any. It is asked of the last weekday before `start`'s day, then of each
-/// weekday before it while it gives none, up to `WEEKDAYS_BEFORE` days.
-///
-/// Databento defines every listed contract each day its venue holds a session: GLBX.MDP3 in its
-/// snapshot at midnight UTC, OPRA.PILLAR as OPRA's session opens (06:30 UTC on 25 November 2026,
-/// its captured SPX and SPXW definitions). A contract counts from the first refresh at or after
-/// its definition (`option_series::REFRESH`, midnight UTC), so the window's own days would define
-/// a contract listed before it too late: on OPRA always, on GLBX from a start past midnight, and
-/// on both from a weekend or a holiday, which have no session. A session's definitions before the
-/// start's day count such a contract from the window's start. A day is told a session's by its
-/// definitions alone, helix keeping no calendar of holidays, and the products of a venue are asked
-/// together: one product may have no contract listed on a session's day, as OG5's fifth-Friday
-/// options between the months that have five Fridays. With no definition on any of the days, none
-/// of the products had a contract listed then that the window could miss, so the window's days
-/// follow as ever, the set holding none of them until one is defined.
+/// `defines` asks Databento for the products' definitions on a day, a midnight UTC, and tells
+/// whether it gave any. The products are asked together, as one may have no contract listed on a
+/// session's day. `README.md` says why the days before the window are asked.
 ///
 /// # Errors
 ///
@@ -511,17 +487,6 @@ fn end_of(dataset: &str, range: &DatasetRange) -> anyhow::Result<Timestamp> {
         .with_context(|| format!("reading the end of {dataset}, {}", range.end))
 }
 
-/// Limits `request` to end before `available_end`, which is exclusive.
-///
-/// Returns the request unchanged if it ends before `available_end`, else asks up to it and keeps at
-/// least the last whole UTC day before it.
-///
-/// Databento snapshots every active definition at each UTC midnight, Monday to Friday, for
-/// publishers that do not send them daily. Its docs say: "any request for definitions for a
-/// 24-hour period beginning at UTC midnight is guaranteed to include definitions for all
-/// instruments active during that time period" (Databento's docs, "Instrument definitions",
-/// "Snapshots"). A definition holds
-/// over its contract's life.
 /// The UTC days of `[start, end]`, each cut to it.
 fn days(start: Timestamp, end: Timestamp) -> Vec<(Timestamp, Timestamp)> {
     let mut days = Vec::new();
@@ -540,6 +505,17 @@ fn days(start: Timestamp, end: Timestamp) -> Vec<(Timestamp, Timestamp)> {
     days
 }
 
+/// Limits `request` to end before `available_end`, which is exclusive.
+///
+/// Returns the request unchanged if it ends before `available_end`, else asks up to it and keeps at
+/// least the last whole UTC day before it.
+///
+/// Databento snapshots every active definition at each UTC midnight, Monday to Friday, for
+/// publishers that do not send them daily. Its docs say: "any request for definitions for a
+/// 24-hour period beginning at UTC midnight is guaranteed to include definitions for all
+/// instruments active during that time period" (Databento's docs, "Instrument definitions",
+/// "Snapshots"). A definition holds
+/// over its contract's life.
 fn within(request: FillRequest, available_end: Timestamp) -> FillRequest {
     if request.to < available_end {
         return request;

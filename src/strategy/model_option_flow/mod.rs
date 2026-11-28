@@ -13,9 +13,8 @@
 //!
 //! The handle skips executable entries while a trade is outstanding. It decides only once its
 //! features and the target's ATR are initialized. They initialize from the replay in a backtest
-//! or dataset run, and live from the warmup of the series' first set, which starts once IB's client
-//! has listed its options.
-//! The data hooks are the handle's (`model_data_hooks!`).
+//! or dataset run, and live from the warmup of the series' first set, once IB's client has listed
+//! its options. The data hooks are the handle's (`model_data_hooks!`).
 //!
 //! In a dataset run (`Mode::Dataset`, see `model::ModelStrategy`) the strategy places no trade of
 //! its own. The handle opens the target of each decision through the same module and is handed

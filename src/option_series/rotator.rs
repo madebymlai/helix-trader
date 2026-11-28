@@ -1,15 +1,13 @@
 //! The rotator tells a strategy when the set of an option series it reads changes.
 //!
 //! It is the roller's counterpart (`rolls::Roller`), on the plain Nautilus clock: an alert before
-//! each change returns the change. It reads the contracts from the actor's cache (`Cache::
-//! instruments`, by the series' venue and underlying) and applies the set rule (`set_at`). It
-//! subscribes to nothing. The strategy hands each rotation to its subscriptions
+//! each change returns the change. It applies the set rule (`set_at`) to the contracts in the
+//! actor's cache and subscribes to nothing: the strategy hands each rotation to its subscriptions
 //! (`strategy::subscriptions`) and to its features (`model::features`).
 //!
-//! Live, it asks for the definitions itself (`Rotator::live`): each series' of the client its
-//! venue's row names (`venues::option_definitions`), at the start and `DEFINITIONS_LEAD` before
-//! each refresh, and a contract counts from the refresh it was first listed at, its own
-//! `ts_init` being when the client loaded it.
+//! Live, it asks for each series' definitions itself (`venues::option_definitions`), at the start
+//! and `DEFINITIONS_LEAD` before each refresh, and counts a contract from the refresh it was first
+//! listed at.
 
 use std::{
     cell::RefCell,
@@ -42,9 +40,8 @@ const ROTATION_ALERT: &str = "OPTION_SET@";
 const DEFINITIONS_ALERT: &str = "OPTION_DEFINITIONS@";
 
 /// How long before each refresh a live rotator asks for the definitions, so that the strikes the
-/// client lists by then join at the refresh. The answer of IB's client to GC's options of the
-/// next 45 days took 101 s on the paper gateway (28 November 2026). A contract the answer brings
-/// after the refresh joins at the next one.
+/// client lists by then join at the refresh. A contract the answer brings after the refresh joins
+/// at the next one.
 pub const DEFINITIONS_LEAD: SignedDuration = SignedDuration::from_mins(15);
 
 /// The window of expiries a live rotator first asks a series' definitions over, an expiry, and
@@ -67,12 +64,9 @@ pub fn first_window(series: &OptionSeries) -> SignedDuration {
 /// The strategy owns the rotator. It starts it in `on_start` and hands it time events in
 /// `on_time_event`, which returns the rotation made, if any.
 ///
-/// A replayed rotator, for a backtest or a dataset run, finds every contract registered up front:
-/// the run loads each contract the set holds over its window into the cache before the strategy
-/// starts (`backtest::Backtest`), each definition at the `ts_init` the set rule counts it from. It
-/// requests nothing.
-///
-/// A live rotator asks for its series' definitions before it starts (`request`), and the strategy
+/// A replayed rotator, for a backtest or a dataset run, requests nothing: the run registers each
+/// contract in the cache up front (`backtest::Backtest`), at the `ts_init` the set rule counts it
+/// from. A live rotator asks for its series' definitions first (`request`), and the strategy
 /// starts it once they are answered (`answered`).
 #[derive(Debug)]
 pub struct Rotator {
@@ -170,8 +164,7 @@ impl Rotator {
     /// Asks for each series' definitions, if the rotator is live and reads any, of the client its
     /// venue's row names (`venues::option_definitions`), and returns whether it asked.
     ///
-    /// The strategy then starts once they are answered (`answered`), so the set at the start and
-    /// the warmup of its members are those of the contracts the client lists. The data engine puts
+    /// The strategy then starts once they are answered (`answered`), the data engine having put
     /// an answer's definitions in the cache before it hands the answer on.
     ///
     /// # Errors
@@ -196,12 +189,10 @@ impl Rotator {
     /// Reads `response`, from the strategy's `on_data_response`, and returns whether it is the
     /// last answer to the start's requests (`request`).
     ///
-    /// An answer must list, within its window, the expiries the series' set reads and the next,
-    /// which joins as the front one ends, so the set is a backtest's at the start and at each
-    /// rotation: a product listing less often than monthly lists fewer within the first window.
-    /// The cache holding fewer, the series is asked again over twice the window, up to
-    /// `WIDEST_WINDOW`, past which the answer is read as it is, which is logged. A refresh's
-    /// failed answer is logged: its strikes join at a later refresh.
+    /// A series whose cache holds fewer expiries within the answer's window than its set reads
+    /// and the next is asked again over twice the window, up to `WIDEST_WINDOW`, past which the
+    /// answer is read as it is, which is logged. A refresh's failed answer is logged, its strikes
+    /// joining at a later refresh.
     ///
     /// # Errors
     ///
@@ -301,8 +292,7 @@ impl Rotator {
     /// change.
     ///
     /// `now` is where the subscriptions start (`Subscriptions::start`). Live, each contract in the
-    /// cache counts from the latest refresh, and the alert of the next refresh's request is set if
-    /// the rotator reads any series.
+    /// cache counts from the latest refresh, and the alert of the next refresh's request is set.
     ///
     /// # Errors
     ///
@@ -351,14 +341,11 @@ impl Rotator {
         Ok(())
     }
 
-    /// Handles `event` if it is a rotation alert.
+    /// Handles `event` if it is a rotation alert, returning the rotation at the time in its name
+    /// and setting the alert of the next change, or `None` for any other event.
     ///
-    /// It returns the rotation at the time in the alert's name, and sets the alert of the next
-    /// change. It returns `None` for any other event, which is the strategy's own.
-    ///
-    /// The alert is 1 ns before the change, as a roll's is (`rolls::Roller::on_time_event`): the
-    /// backtest engine delivers the data of a time before its alerts, so an alert at the change
-    /// would miss a joining contract's trade stamped there.
+    /// The alert is 1 ns before the change, as a roll's is (`rolls::Roller::on_time_event`), since
+    /// the backtest engine delivers a time's data before its alerts.
     ///
     /// # Errors
     ///

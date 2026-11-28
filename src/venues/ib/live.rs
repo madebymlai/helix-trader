@@ -80,9 +80,9 @@ pub(crate) async fn clients(
 
 // The data client is the one history uses (`data_client_config`), so its bars are those
 // `fill-catalog` stores, quotes come tick by tick (`batch_quotes: false`, and the adapter falls
-// back to `reqMktData` where IB refuses them), and data and exec share `gateway`'s client id, so
-// they use one connection. It writes the contracts of option series' chains under the venues of
-// `option_venues` (`option_venues`).
+// back to `reqMktData` where IB refuses them), data and exec share `gateway`'s client id, so
+// they use one connection, and data writes the contracts of option series' chains under the
+// venues of `option_venues`.
 fn configs(
     gateway: &IbGateway,
     account: &IbAccount,
@@ -141,27 +141,18 @@ impl IbClients {
 /// The IB exchange of each CME Group futures product whose options an option series on `GLBX` may
 /// read, by its product code, as IB lists the product: the exchange IB's adapter asks for the
 /// future's option chain on (`load_contract_spec`, `fetch_option_chain_by_range`), which a
-/// `GLBX` id does not give. GC's options loaded on COMEX on the paper gateway (28 November 2026).
+/// `GLBX` id does not give.
 const GLBX_EXCHANGES: [(&str, &str); 1] = [("GC", "COMEX")];
 
 /// Returns the params of the definitions request of `series`' contracts to Nautilus' IB data
-/// client (`request_instruments`): the series' underlying as the contract IB's adapter loads the
-/// option chain of (`ib_contracts`, `build_options_chain`), over the options expiring within
-/// `window`, in whole days, and `force_instrument_update`, so that the data engine asks the client
-/// rather than a catalog (`dispatch_instruments_request`).
+/// client (`request_instruments`): the option chain of the series' underlying (`ib_contracts`,
+/// `build_options_chain`) expiring within `window`, in whole days, and `force_instrument_update`,
+/// so that the data engine asks the client rather than a catalog (`dispatch_instruments_request`).
 ///
-/// A futures root (`GC.GLBX`) is IB's continuous future, whose chain IB's adapter loads on every
-/// dated contract of the root: each option sits on its own (`OGF27 C3700` on `GCG27`). The adapter
-/// answers that chain with its options alone, though it loads the futures they sit on
-/// (`load_contract_spec` lists a chain's futures only for `build_futures_chain`), so a second
-/// contract asks for the root's futures chain, unbounded, and the answer defines every future a
-/// member sits on, which the series reads too, before it is warmed or subscribed. A dated future
-/// (`GCG27.GLBX`) is that future, on its product's exchange (`GLBX_EXCHANGES`), which the answer
-/// holds with its options. An `OPRA` underlying is a stock on SMART.
-///
-/// The adapter answers with every option of the underlying's symbol it holds, each under the
-/// venue `option_venues` names, and caches what it loaded: asked again, it asks IB for each
-/// expiry anew and adds the strikes listed since (`fetch_option_chain_by_range`).
+/// A futures root (`GC.GLBX`) is IB's continuous future on its product's exchange
+/// (`GLBX_EXCHANGES`), with a second contract asking for the root's futures chain, unbounded, as
+/// the adapter answers an options chain without the futures its options sit on. A dated future
+/// (`GCG27.GLBX`) is that future, and an `OPRA` underlying a stock on SMART. See `README.md`.
 ///
 /// # Errors
 ///
@@ -239,19 +230,13 @@ fn glbx_exchange(series: &OptionSeries, product: &str) -> anyhow::Result<&'stati
 }
 
 /// The venue IB's adapter writes each option series' contracts under, by the IB symbol of their
-/// underlying (`symbol_to_mic_venue`): the series' own, as Databento's decoder writes them.
+/// underlying (`symbol_to_mic_venue`): the series' own, as Databento's decoder writes them, a root
+/// chain's futures too.
 ///
-/// IB's adapter names an option chain's contracts after their exchange (COMEX, SMART) unless the
-/// map names their symbol's venue (`determine_venue_from_contract`). A future of a root's chain
-/// is written under it too.
-///
-/// The adapter takes the venue of the first symbol of the map that a contract's symbol starts
-/// with, in the map's own order, which is no set one (`symbol_mic_venue`), for every instrument
-/// the data client loads. So two series whose symbols start alike on different venues, GC under
-/// GLBX and G or GCI under OPRA, would put the one's contracts under the other's venue in some
-/// runs, and an instrument of `loaded`, the data client's `load_ids`, whose IB symbol starts with
-/// a series' on another venue, GCI on NYSE beside GC's options, would be written under the
-/// series' venue.
+/// The adapter writes every instrument the data client loads under the venue of the first symbol
+/// of the map, in no set order, that its symbol starts with (`symbol_mic_venue`), so a symbol
+/// starting alike on another venue is refused, a series' or one of `loaded`, the data client's
+/// `load_ids` (see `README.md`).
 ///
 /// # Errors
 ///

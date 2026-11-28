@@ -925,7 +925,7 @@ pub async fn fill_history(
         .with_context(|| format!("opening the catalog {}", catalog_dir.display()))?;
 
     // A rolled root's series is filled contract by contract, each over its slice, and an option
-    // series contract by contract over its slices in the set
+    // series contract by contract over its slices in the set.
     let mut slices = requirements.slices(start, end);
     if !requirements.options.is_empty() {
         slices
@@ -1147,12 +1147,8 @@ impl LiveRoutes {
 }
 
 /// Returns the slices of the contracts of each option series of `requirements` over `[start,
-/// end]`, after writing their products' definitions into `catalog`
-/// (`DatabentoHistory::write_option_definitions`, the definitions source of GLBX's and OPRA's
-/// rows).
-///
-/// The definitions are asked from the last session before the window
-/// (`databento::definitions_from`), so a contract listed before it counts from its start.
+/// end]`, after writing their products' definitions into `catalog`, from the last session before
+/// the window (`DatabentoHistory::write_option_definitions`).
 ///
 /// # Errors
 ///
@@ -1198,7 +1194,8 @@ pub(crate) async fn option_slices(
 ///
 /// Returns an error if:
 /// - An option series' definitions cannot be asked of its venue's live definitions source
-///   (`option_definitions`), before anything connects.
+///   (`option_definitions`), or IB's client would write its contracts or an IB instrument under
+///   another's venue (`ib::option_venues`), before anything connects.
 /// - `requirements` reads a series that its venue's live data does not stream, or a custom series
 ///   that its type's does not (see `streams`, `streams_custom`). The error names it and comes
 ///   before anything connects.

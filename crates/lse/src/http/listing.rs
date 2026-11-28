@@ -103,14 +103,12 @@ impl CmeListings {
     ///
     /// Looks the option up among LSE's `cme_options` listings on the underlying, under each
     /// `CmeContract::exchange_names` name of it in order (`CmeOption::listing`). Missing, it asks
-    /// again for the listings under each name LSE lists options under, unless another lookup did
-    /// since this one's, for an option listed since; an option missing then asks again no more,
-    /// but is found in the listings another option's lookup asks for.
+    /// for them again, unless another lookup did since, for an option listed since. An option
+    /// missing then is warned of once a client, naming the listings of its name, and asks again
+    /// no more, though another option's lookup may still find it.
     ///
-    /// LSE lists only some of the options the exchange does (none of OG1Z6's 236 strikes from
-    /// 3305 to 4035 IB listed, nor of OG2F7's, on 28 November 2026), so an option it lists none
-    /// of has no trades from LSE, the caller reading none: the first lookup missing it warns,
-    /// naming it and the listings of its name, once a client.
+    /// LSE lists only some of the options the exchange does, so the caller reads no trades of
+    /// an option it lists none of.
     ///
     /// # Errors
     ///
@@ -161,6 +159,7 @@ impl CmeListings {
                     .map(ToString::to_string),
             );
         }
+
         // Warned of by the first lookup to miss it, of any at once
         if self.unlisted.lock().expect("not poisoned").insert(id) {
             log::warn!(

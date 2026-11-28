@@ -369,8 +369,7 @@ impl CmeContract {
 /// LSE's catalogue names it as CME does, by the year's last digit (`OGF7 C3700`), so its name, as
 /// a future's, comes round every ten years. It is asked by its listing's number, found among LSE's
 /// `cme_options` listings on its underlying future by its exchange name, its right and the instant
-/// it expires (`listing`). LSE's `cme` market lists options by product family alone, not by name (LSE's
-/// docs, "CME options").
+/// it expires (`listing`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmeOption {
     /// The product's code, month and year, named as a contract is.
