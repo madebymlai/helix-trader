@@ -234,11 +234,11 @@ mod tests {
             GCZ26_ORDERS, GCZ26_QUOTES, GCZ26_TRADES, GOLD_FUTURES, GOLD_SPOT, GOLD_SPOT_MINUTES,
             GOLD_TRADES, MockLse, NASDAQ_API_KEY, NVDA, NVDA_BOOK, NVDA_ORDERS, NVDA_QUOTES,
             NVDA_TRADES, OG3Z26_C3700, OG3Z26_C3700_TRADES, OG3Z26_P3700, OGF27_P3500,
-            OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_GCG7, PAIRS_GCG7, PAIRS_GCZ6, PLAN_REQUIRED,
-            REFERENCE_CATALOGUE, REFERENCE_DATA_UNAVAILABLE, ROWS_EXHAUSTED, RY_TRADES, Reply,
-            SPX_MINUTES, SPX_TICKS, SYMBOL_UNKNOWN, US_CORE_CPI_CALENDAR, US_CORE_CPI_RELEASES,
-            US10Y_BOND_YIELDS, USAGE_CME_LITEPLUS, VOD_TRADES, ZN_COT, gcz26, gold_futures,
-            gold_spot,
+            OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_GCG7, PAIRS_CME_OPTIONS_GCG7_WITHOUT_OG3Z6_P3700,
+            PAIRS_CME_OPTIONS_GCG27, PAIRS_GCG7, PAIRS_GCZ6, PLAN_REQUIRED, REFERENCE_CATALOGUE,
+            REFERENCE_DATA_UNAVAILABLE, ROWS_EXHAUSTED, RY_TRADES, Reply, SPX_MINUTES, SPX_TICKS,
+            SYMBOL_UNKNOWN, US_CORE_CPI_CALENDAR, US_CORE_CPI_RELEASES, US10Y_BOND_YIELDS,
+            USAGE_CME_LITEPLUS, VOD_TRADES, ZN_COT, gcz26, gold_futures, gold_spot,
         },
     };
     use jiff::Timestamp;
@@ -1725,6 +1725,186 @@ mod tests {
                 lse_call("cme", "4000000192"),
             ]
         );
+    }
+
+    /// LSE lists OG3Z6's call but not its put, which Databento defines and the set holds: the
+    /// fill stores the call's trades and none of the put's, whose listing LSE is asked again for
+    /// once and whose trades it is never asked, and goes on to GCG27, warning once, naming the put,
+    /// that its trades are absent, as a live run of the set does.
+    #[rstest]
+    fn an_option_series_fill_of_a_member_lse_lists_no_listing_of_warns_once_and_fills_the_rest() {
+        let name = "an_option_series_fill_of_a_member_lse_lists_no_listing_of_warns_once_and_fills_the_rest";
+        // The fill's node logs through Nautilus' logger, which prints its records
+        if let Some(printed) = crate::log_capture::run_alone(module_path!(), name) {
+            let warned: Vec<&str> = printed
+                .lines()
+                .filter(|line| line.contains("no listing"))
+                .collect();
+            let [warning] = <[&str; 1]>::try_from(warned).unwrap();
+            assert!(
+                warning.contains("[WARN]") && warning.contains(OG3Z26_P3700),
+                "{warning}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
+        let lse = MockLse::start(vec![
+            Reply::json(PAIRS_CME_OPTIONS_GCG7_WITHOUT_OG3Z6_P3700),
+            Reply::file(OG3Z26_C3700_TRADES),
+            Reply::json(PAIRS_CME_OPTIONS_GCG27),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7_WITHOUT_OG3Z6_P3700),
+            Reply::json(PAIRS_GCG7),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+
+        fill_gold_options(dir.path(), &lse, &databento).unwrap();
+
+        assert_eq!(option_trades(dir.path(), OG3Z26_C3700).len(), 3);
+        assert_eq!(option_trades(dir.path(), OG3Z26_P3700), []);
+        assert_eq!(
+            asked_of_lse(&lse),
+            [
+                lse_call("cme_options", "GCG7"),
+                lse_call("cme", "7026674522"),
+                lse_call("cme_options", "GCG27"),
+                lse_call("cme_options", "GCG7"),
+                lse_call("cme", "GCG7"),
+                lse_call("cme", "4000000192"),
+            ]
+        );
+    }
+
+    /// A live run's LSE client of GC's options streams the members LSE lists and none of one it
+    /// lists no listing of, OGF27's 3500 put moved to expire on 29 December, which stays defined:
+    /// its subscription asks GCG7's listings again once, warns once naming it, and streams
+    /// nothing; its drop as it leaves the set and its subscription as it joins again are no
+    /// error and ask LSE nothing more, as a fill of the set treats it.
+    #[rstest]
+    fn a_live_member_lse_lists_no_listing_of_warns_once_and_streams_nothing() {
+        use ::lse::testing::{
+            CME_ESZ6_DOCUMENTED, MockExchangeStream, dbn_frames, ogf27_p3500, sent,
+        };
+        use nautilus_common::{
+            cache::Cache,
+            factories::DataClientFactory,
+            live::runner::replace_data_event_sender,
+            messages::data::{SubscribeTrades, UnsubscribeTrades},
+            testing::wait_until_async,
+        };
+        use nautilus_core::UUID4;
+        use nautilus_model::{enums::OptionKind, identifiers::ClientId};
+
+        let name = "a_live_member_lse_lists_no_listing_of_warns_once_and_streams_nothing";
+        if !crate::log_capture::alone(module_path!(), name) {
+            return;
+        }
+        crate::log_capture::capture(log::LevelFilter::Warn);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let lse = MockLse::start(vec![
+                Reply::json(PAIRS_CME_OPTIONS_GCG7),
+                Reply::json(PAIRS_CME_OPTIONS_GCG27),
+                Reply::json(PAIRS_CME_OPTIONS_GCG7),
+            ]);
+            let stream = MockExchangeStream::cme(|_, _| {
+                sent(dbn_frames(
+                    &CME_ESZ6_DOCUMENTED.replace("ESZ6", "OGF7 C3500"),
+                ))
+            });
+            let InstrumentAny::OptionContract(mut unlisted) = ogf27_p3500() else {
+                unreachable!("an option")
+            };
+            let mut listed = unlisted.clone();
+            listed.id = InstrumentId::from("OGF27 C3500.GLBX");
+            listed.raw_symbol = "OGF7 C3500".into();
+            listed.option_kind = OptionKind::Call;
+            listed.expiration_ns = "2026-12-28T18:30:00Z".parse::<Timestamp>().unwrap().into();
+            unlisted.expiration_ns = "2026-12-29T18:30:00Z".parse::<Timestamp>().unwrap().into();
+            let mut cache = Cache::default();
+            for option in [&unlisted, &listed] {
+                cache
+                    .add_instrument(InstrumentAny::OptionContract(option.clone()))
+                    .unwrap();
+            }
+            let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+            replace_data_event_sender(tx);
+            let config = LseDataClientConfig::builder()
+                .base_url_http(lse.url().to_string())
+                .base_url_ws_cme(stream.url().to_string())
+                .cme_api_key(SecretString::from(CME_API_KEY))
+                .cme_calls_per_minute(NonZeroU32::new(6000).unwrap())
+                .option_underlyings(vec![InstrumentId::from("GC.GLBX")])
+                .build();
+            let factory = LseDataClientFactory::new();
+            let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+            let mut client = factory
+                .create(
+                    factory.name(),
+                    &config,
+                    Rc::new(RefCell::new(cache)).into(),
+                    clock,
+                )
+                .unwrap();
+            client.connect().await.unwrap();
+            let trades = |id: InstrumentId| {
+                SubscribeTrades::new(
+                    vec![id],
+                    Some(ClientId::from("LSE")),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                )
+            };
+            let warnings = || {
+                crate::log_capture::lines()
+                    .into_iter()
+                    .filter(|line| line.contains("no listing"))
+                    .collect::<Vec<_>>()
+            };
+
+            client.subscribe_trades(trades(unlisted.id)).unwrap();
+            wait_until_async(
+                || {
+                    let warned = !warnings().is_empty();
+                    async move { warned }
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+            let dropped = client.unsubscribe_trades(&UnsubscribeTrades::new(
+                vec![unlisted.id],
+                Some(ClientId::from("LSE")),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ));
+            client.subscribe_trades(trades(unlisted.id)).unwrap();
+            client.subscribe_trades(trades(listed.id)).unwrap();
+            stream.wait_until(|received| !received.is_empty()).await;
+            client.disconnect().await.unwrap();
+
+            dropped.unwrap();
+            let symbols: Vec<_> = stream
+                .received()
+                .into_iter()
+                .map(|(_, frame)| frame["symbols"].clone())
+                .collect();
+            assert_eq!(symbols, [serde_json::json!(["OGF7 C3500"])]);
+            assert_eq!(lse.calls().len(), 3);
+            let [warning] = <[String; 1]>::try_from(warnings()).unwrap();
+            assert!(
+                warning.starts_with("WARN") && warning.contains(OGF27_P3500),
+                "{warning}"
+            );
+        });
     }
 
     /// Databento defines no option of OG's or OG3's on the five weekdays before the window, 18 to

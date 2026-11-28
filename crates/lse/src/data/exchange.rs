@@ -259,7 +259,8 @@ impl ExchangeInstrument {
         }
     }
 
-    /// Returns the contract's name on its stream.
+    /// Returns the contract's name on its stream, or `None` for an option LSE lists none of, which
+    /// the stream cannot carry (`CmeListings::option_listing` warns of it).
     ///
     /// A CME contract is named by its listing's symbol, looked up in `listings` (LSE's WebSocket
     /// documentation, "Contracts": the names "the HTTP API downloads the same contracts by"). A
@@ -272,12 +273,16 @@ impl ExchangeInstrument {
     ///   would carry the later contract's records under its id. For example, `ESZ16.GLBX` was
     ///   delisted in 2016, and its symbol `ESZ6` names 2026's contract.
     /// - `CmeListings::listing` fails.
-    async fn name(&self, listings: &CmeListings, http: &LseHttpClient) -> anyhow::Result<String> {
+    async fn name(
+        &self,
+        listings: &CmeListings,
+        http: &LseHttpClient,
+    ) -> anyhow::Result<Option<String>> {
         match self {
             Self::CmeOption { option, defined } => Ok(listings
                 .option_listing(http, option, &defined.underlying, defined.expiry)
                 .await?
-                .symbol),
+                .map(|listing| listing.symbol)),
             Self::Cme(contract) => {
                 let listing = listings.listing(http, contract).await?;
                 if listing.delisted_date.is_some() {
@@ -289,9 +294,9 @@ impl ExchangeInstrument {
                         listing.symbol
                     );
                 }
-                Ok(listing.symbol)
+                Ok(Some(listing.symbol))
             }
-            Self::Nasdaq(stock) => Ok(stock.ticker().to_owned()),
+            Self::Nasdaq(stock) => Ok(Some(stock.ticker().to_owned())),
         }
     }
 }
@@ -432,7 +437,8 @@ impl ExchangeStreams {
             let name = instrument
                 .name(&self.listings, &access.http)
                 .await
-                .with_context(|| format!("streaming {instrument}"))?;
+                .with_context(|| format!("streaming {instrument}"))?
+                .with_context(|| format!("LSE lists no listing of {instrument} to stream"))?;
             self.names.insert(instrument.instrument_id(), name.clone());
             symbols.push(name);
         }
@@ -681,7 +687,9 @@ impl ExchangeStreams {
                 }
 
                 match named {
-                    Ok(symbol) => {
+                    // Warned of by the lookup: the stream carries none of it
+                    Ok(None) => {}
+                    Ok(Some(symbol)) => {
                         names.insert(id, symbol.clone());
                         take(&subscribed, &symbol, id, price_precision, kind);
                         if let Err(e) = subscriber.subscribe(&symbol, reopen) {
@@ -700,7 +708,9 @@ impl ExchangeStreams {
     ///
     /// Each level's connection that then takes no data stops carrying the contract from its next
     /// connection (see `ExchangeSubscriber::unsubscribe`). It carries the contract until then. A
-    /// subscription whose contract is still looked up ends there, so the stream never carries it.
+    /// subscription whose contract is still looked up ends there, so the stream never carries it,
+    /// and one of an option LSE lists no listing of, which it never carried, ends with nothing to
+    /// do.
     ///
     /// # Errors
     ///
@@ -711,6 +721,7 @@ impl ExchangeStreams {
             .lock()
             .expect("not poisoned")
             .remove(&(id, kind))
+            || self.listings.is_unlisted(&id)
         {
             return Ok(());
         }

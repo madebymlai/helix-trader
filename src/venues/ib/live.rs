@@ -73,7 +73,7 @@ pub(crate) async fn clients(
         client_id % 1000 != 0,
         "client id {client_id} is a multiple of 1000, which the IB execution client rejects"
     );
-    let venues = option_venues(options)?;
+    let venues = option_venues(options, instrument_ids)?;
     let gateway = IbGateway::of_account(account, client_id).await?;
     Ok(configs(&gateway, account, instrument_ids, venues))
 }
@@ -246,15 +246,21 @@ fn glbx_exchange(series: &OptionSeries, product: &str) -> anyhow::Result<&'stati
 /// is written under it too.
 ///
 /// The adapter takes the venue of the first symbol of the map that a contract's symbol starts
-/// with, in the map's own order, which is no set one (`symbol_mic_venue`), so two series whose
-/// symbols start alike on different venues, GC under GLBX and G or GCI under OPRA, would put the
-/// one's contracts under the other's venue in some runs.
+/// with, in the map's own order, which is no set one (`symbol_mic_venue`), for every instrument
+/// the data client loads. So two series whose symbols start alike on different venues, GC under
+/// GLBX and G or GCI under OPRA, would put the one's contracts under the other's venue in some
+/// runs, and an instrument of `loaded`, the data client's `load_ids`, whose IB symbol starts with
+/// a series' on another venue, GCI on NYSE beside GC's options, would be written under the
+/// series' venue.
 ///
 /// # Errors
 ///
-/// Returns an error if one series' IB symbol starts with another's and their venues differ,
-/// naming both.
-pub fn option_venues(options: &[OptionSeries]) -> anyhow::Result<HashMap<String, String>> {
+/// Returns an error if one series' IB symbol starts with another's and their venues differ, or an
+/// instrument of `loaded` has an IB symbol starting with a series' on another venue, naming both.
+pub fn option_venues(
+    options: &[OptionSeries],
+    loaded: &[InstrumentId],
+) -> anyhow::Result<HashMap<String, String>> {
     let mut venues: Vec<(String, Venue, &OptionSeries)> = Vec::new();
 
     for series in options {
@@ -269,16 +275,51 @@ pub fn option_venues(options: &[OptionSeries]) -> anyhow::Result<HashMap<String,
                 && (symbol.starts_with(other.as_str()) || other.starts_with(symbol.as_str()))
         }) {
             anyhow::bail!(
-                "{series} and {of}: IB's client writes an option chain's contracts under the venue                  of the first IB symbol its config maps that their symbol starts with, in no set                  order, so {symbol}'s under {} and {other}'s under {venue} cannot be told apart:                  read the two in separate runs",
+                "{series} and {of}: IB's client writes an option chain's contracts under the venue \
+                 of the first IB symbol its config maps that their symbol starts with, in no set \
+                 order, so {symbol}'s under {} and {other}'s under {venue} cannot be told apart: \
+                 read the two in separate runs",
                 underlying.venue
             );
         }
         venues.push((symbol, underlying.venue, series));
     }
+
+    for &id in loaded {
+        let symbol = ib_symbol(id)?;
+
+        if let Some((of, venue, series)) = venues
+            .iter()
+            .find(|(of, venue, _)| *venue != id.venue && symbol.starts_with(of.as_str()))
+        {
+            anyhow::bail!(
+                "{id} and {series}: IB's client writes every instrument it loads under the venue \
+                 of the first IB symbol its config maps that the instrument's starts with, so \
+                 {id}, IB's {symbol}, would be written under {venue}, as {of}'s options are: trade \
+                 or read the two in separate runs"
+            );
+        }
+    }
     Ok(venues
         .into_iter()
         .map(|(symbol, venue, _)| (symbol, venue.to_string()))
         .collect())
+}
+
+/// The IB symbol of the contract IB's adapter loads for `id` (`Symbology::contract`), which its
+/// `symbol_to_mic_venue` is matched against: a future's, which the contract names by its local
+/// symbol alone, is its root.
+fn ib_symbol(id: InstrumentId) -> anyhow::Result<String> {
+    let contract =
+        Symbology::new(InteractiveBrokersInstrumentProviderConfig::default().symbology_method)
+            .contract(id, None)?;
+    if !contract.symbol.as_str().is_empty() {
+        return Ok(contract.symbol.as_str().to_string());
+    }
+    let local = contract.local_symbol.as_str();
+    Ok(parse_futures_symbol(local)
+        .map_or(local, |future| future.root)
+        .to_string())
 }
 
 /// IB's book as Nautilus' IB data client streams it (`venues::book_format`).

@@ -1211,7 +1211,8 @@ pub(crate) async fn live_clients(
     for series in &requirements.options {
         option_definitions(series, option_series::first_window(series))?;
     }
-    ib::option_venues(&requirements.options)?;
+    let routes = LiveRoutes::of(instrument_ids, &requirements.custom, &requirements.options);
+    ib::option_venues(&routes.ib_options, &routes.ib)?;
 
     for series in requirements.catalog_series() {
         streams(&series)?;
@@ -1219,9 +1220,7 @@ pub(crate) async fn live_clients(
     for series in &requirements.custom {
         streams_custom(series)?;
     }
-    LiveRoutes::of(instrument_ids, &requirements.custom, &requirements.options)
-        .clients(venues, catalog)
-        .await
+    routes.clients(venues, catalog).await
 }
 
 #[cfg(test)]
@@ -1782,6 +1781,45 @@ mod tests {
         };
 
         assert!(e.to_string().contains("--account"), "{e}");
+    }
+
+    /// IB's data client loads every instrument the run trades or reads on IB under the venue its
+    /// config maps the first symbol it starts with to, so a stock whose IB symbol starts with an
+    /// option series' underlying's, GCI on NYSE beside GC.GLBX's options, would be written under
+    /// GLBX. The run is refused before anything connects, naming both; a stock that starts
+    /// otherwise, SXR8, is not.
+    #[tokio::test]
+    async fn a_live_run_of_an_ib_instrument_whose_symbol_starts_as_an_option_series_is_refused() {
+        let gold = gold_options();
+        let requirements = DataRequirements {
+            options: vec![gold.clone()],
+            ..ticks(&[])
+        };
+        let gci = InstrumentId::from("GCI.NYSE");
+
+        let Err(e) = live_clients(&requirements, &[gci], &live_args(), Path::new("catalog")).await
+        else {
+            panic!("set up the clients of a run trading {gci} beside {gold}");
+        };
+        let Err(other) = live_clients(
+            &requirements,
+            &[InstrumentId::from("SXR8.IBIS")],
+            &live_args(),
+            Path::new("catalog"),
+        )
+        .await
+        else {
+            panic!("set up the clients of a run with no IB account");
+        };
+
+        let err = e.to_string();
+        assert!(
+            err.contains(&gold.to_string())
+                && err.contains(&gci.to_string())
+                && !err.contains("--account"),
+            "{err}"
+        );
+        assert!(other.to_string().contains("--account"), "{other}");
     }
 
     /// An option series streams from its venue's live data client, LSE's, told its underlying,

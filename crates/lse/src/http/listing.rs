@@ -11,7 +11,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::collections::AtomicMap;
@@ -34,6 +34,9 @@ pub struct CmeListings {
     listed: AtomicMap<InstrumentId, LsePair>,
     /// The `cme_options` listings on each underlying looked up, by its exchange name.
     underlyings: Mutex<AHashMap<String, Arc<tokio::sync::Mutex<Option<Underlying>>>>>,
+    /// The options LSE listed none of when their underlying's listings were asked again for them,
+    /// which ask no more, and have been warned of.
+    unlisted: Mutex<AHashSet<InstrumentId>>,
 }
 
 /// The listings on one underlying, as the lookup numbered `generation` gave them.
@@ -95,40 +98,47 @@ impl CmeListings {
     }
 
     /// Returns the listing of `option`, which sits on `underlying` and expires at `expiry`, as its
-    /// definition gives them.
+    /// definition gives them, or `None` if LSE lists none.
     ///
     /// Looks the option up among LSE's `cme_options` listings on the underlying, under each
     /// `CmeContract::exchange_names` name of it in order (`CmeOption::listing`). Missing, it asks
     /// again for the listings under each name LSE lists options under, unless another lookup did
-    /// since this one's, for an option listed since.
+    /// since this one's, for an option listed since; an option missing then asks again no more,
+    /// but is found in the listings another option's lookup asks for.
+    ///
+    /// LSE lists only some of the options the exchange does (none of OG1Z6's 236 strikes from
+    /// 3305 to 4035 IB listed, nor of OG2F7's, on 28 November 2026), so an option it lists none
+    /// of has no trades from LSE, the caller reading none: the first lookup missing it warns,
+    /// naming it and the listings of its name, once a client.
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - LSE lists no option of its name and right expiring then on the underlying. The error
-    ///   names those of its name.
-    /// - LSE lists the option twice.
-    /// - A lookup fails.
+    /// Returns an error if LSE lists the option twice, or a lookup fails.
     pub async fn option_listing(
         &self,
         http: &LseHttpClient,
         option: &CmeOption,
         underlying: &CmeContract,
         expiry: Timestamp,
-    ) -> anyhow::Result<LsePair> {
+    ) -> anyhow::Result<Option<LsePair>> {
         let id = option.instrument_id();
         if let Some(listing) = self.listed.get_cloned(&id) {
-            return Ok(listing);
+            return Ok(Some(listing));
         }
+        let asked_again = self.unlisted.lock().expect("not poisoned").contains(&id);
         let names = underlying.exchange_names();
         let mut seen = Vec::new();
 
         for name in &names {
             let (generation, pairs) = self.on(http, name, None).await?;
             if let Some(listing) = self.found(option, &pairs, expiry)? {
-                return Ok(listing);
+                return Ok(Some(listing));
             }
             seen.push((name, generation, pairs));
+        }
+
+        if asked_again {
+            return Ok(None);
         }
         let mut named = Vec::new();
 
@@ -140,7 +150,7 @@ impl CmeListings {
             };
 
             if let Some(listing) = self.found(option, &pairs, expiry)? {
-                return Ok(listing);
+                return Ok(Some(listing));
             }
             let option_names = option.exchange_names();
             named.extend(
@@ -150,16 +160,26 @@ impl CmeListings {
                     .map(ToString::to_string),
             );
         }
-        anyhow::bail!(
+        self.unlisted.lock().expect("not poisoned").insert(id);
+        log::warn!(
             "LSE lists no listing of {option} expiring at {expiry} on {} in its \
-             {CME_OPTIONS_MARKET}: of its name it lists {}",
+             {CME_OPTIONS_MARKET}, so its trades are absent though it is defined: of its name it \
+             lists {}",
             names.join(" or "),
             if named.is_empty() {
                 "none".to_string()
             } else {
                 named.join(", ")
             }
-        )
+        );
+        Ok(None)
+    }
+
+    /// Returns whether LSE listed no listing of the option `id` when asked again for it
+    /// (`option_listing`), so that nothing streams it.
+    #[must_use]
+    pub fn is_unlisted(&self, id: &InstrumentId) -> bool {
+        self.unlisted.lock().expect("not poisoned").contains(id)
     }
 
     /// Returns the listings on the underlying named `name`, and the number of the lookup that gave

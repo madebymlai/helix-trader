@@ -469,17 +469,7 @@ impl ModelHandle {
         let now = strategy.clock().utc_now();
         self.roller.start(strategy, now)?;
         let rotation = self.rotator.start(strategy, now)?;
-        let streamed: Vec<(NautilusDataType, InstrumentId)> = rotation
-            .joined()
-            .iter()
-            .cloned()
-            .chain(
-                self.ticks
-                    .iter()
-                    .map(|tick| (tick.data.clone(), rolls::front(tick.instrument_id, now))),
-            )
-            .collect();
-        self.limits.refuse_past(&streamed)?;
+        self.limits.refuse_past(&self.streamed(strategy, now))?;
         let (read, fed) = self.option_ticks(&rotation);
         self.warmup.start_reading(strategy, now, &read, &fed)?;
         self.subscriptions.start(strategy, now);
@@ -498,6 +488,24 @@ impl ModelHandle {
             msgbus::subscribe_any(topic.into(), handler, None);
         }
         decide::start(strategy, self.rule, self.delay)
+    }
+
+    /// The data kinds and contracts the strategy streams at `time`: its option series' sets' and
+    /// the futures they sit on (`Rotator::reads`), and its tick series, on the contracts standing
+    /// for them.
+    fn streamed<S>(&self, strategy: &S, time: Timestamp) -> Vec<(NautilusDataType, InstrumentId)>
+    where
+        S: DataActor + DataActorNative,
+    {
+        self.rotator
+            .reads(strategy, time)
+            .into_iter()
+            .chain(
+                self.ticks
+                    .iter()
+                    .map(|tick| (tick.data.clone(), rolls::front(tick.instrument_id, time))),
+            )
+            .collect()
     }
 
     /// The tick series of what the option series read at the start's `rotation`, and of those the
@@ -604,9 +612,12 @@ impl ModelHandle {
     /// Hands `event` to the roller and the rotator.
     ///
     /// At a roll alert, the root's subscriptions and features move to the post contract
-    /// (`Subscriptions::roll`, `FeatureSet::roll`). At a rotation alert, the option series'
-    /// subscriptions and features move to their new sets (`Subscriptions::rotate`,
-    /// `FeatureSet::rotate`). A trade's time alert belongs to the strategy
+    /// (`Subscriptions::roll`, `FeatureSet::roll`). At a rotation alert, at an expiry or a
+    /// refresh, the option series' subscriptions and features move to their new sets
+    /// (`Subscriptions::rotate`, `FeatureSet::rotate`), unless the sets would stream more contracts
+    /// at once than the live data holds (`StreamLimits::refuse_past`): then the handle shuts the
+    /// system down naming the count and the limit, subscribing nothing more, before the source
+    /// would close the stream. A trade's time alert belongs to the strategy
     /// (`strategy::orders::on_time_event`).
     ///
     /// # Errors
@@ -623,6 +634,18 @@ impl ModelHandle {
         }
 
         if let Some(rotation) = self.rotator.on_time_event(strategy, event)? {
+            if let Err(e) = self
+                .limits
+                .refuse_past(&self.streamed(strategy, rotation.time))
+            {
+                let reason = format!("{e:#}");
+                log::error!(
+                    "the option series' sets at {} stop the run: {reason}",
+                    rotation.time
+                );
+                strategy.shutdown_system(Some(reason));
+                return Ok(());
+            }
             self.subscriptions.rotate(strategy, &rotation);
             self.features.rotate(&rotation);
         }
@@ -844,12 +867,16 @@ mod tests {
         actor::indicators::ActorIndicator,
         cache::Cache,
         clock::{Clock, VirtualClock},
-        messages::data::{
-            CustomDataResponse, DataCommand, QuotesResponse, RequestCommand, SubscribeCommand,
-            TradesResponse,
+        messages::{
+            data::{
+                CustomDataResponse, DataCommand, QuotesResponse, RequestCommand, SubscribeCommand,
+                TradesResponse,
+            },
+            system::ShutdownSystem,
         },
         msgbus::{
-            self, MessagingSwitchboard, TypedIntoHandler,
+            self, MessagingSwitchboard, ShareableMessageHandler, TypedIntoHandler,
+            stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
             switchboard::{get_custom_topic, get_quotes_topic, get_trades_topic},
         },
         timer::TimeEventCallback,
@@ -860,13 +887,13 @@ mod tests {
             Bar, BarType, BookOrder, DataType, NautilusDataType, OrderBookDelta, OrderBookDeltas,
             OrderBookDepth, QuoteTick, TradeTick, stubs::stub_depth10,
         },
-        enums::{AggressorSide, BookAction, RecordFlag},
+        enums::{AggressorSide, AssetClass, BookAction, OptionKind, RecordFlag},
         identifiers::{ClientId, InstrumentId, Symbol, TradeId, TraderId, Venue},
         instruments::{
-            Instrument, InstrumentAny,
+            Instrument, InstrumentAny, OptionContract,
             stubs::{audusd_sim, btcusd_bybit, default_fx_ccy},
         },
-        types::{Money, Price, Quantity},
+        types::{Currency, Money, Price, Quantity},
     };
     use nautilus_portfolio::portfolio::Portfolio;
     use nautilus_trading::{
@@ -3270,5 +3297,191 @@ mod tests {
         let subscribers =
             |symbol| msgbus::subscriptions_count_any(get_custom_topic(&yields(symbol))).unwrap();
         assert_eq!([subscribers("US10Y"), subscribers("US02Y")], [1, 1]);
+    }
+
+    /// A live handle of OG's options at their nearest expiry, OGF27's 3700 call and put on GCG27,
+    /// on a live data source holding three contracts at once at Level 1 of GLBX, started at noon
+    /// on 14 December with OG's January and February options in the cache, as IB's client answers.
+    /// The commands sent and the reasons of each shutdown asked are recorded.
+    struct LiveOptions {
+        probe: Decider,
+        clock: Rc<RefCell<VirtualClock>>,
+        handle: Rc<ModelHandle>,
+        sent: TypedIntoMessageSavingHandler<DataCommand>,
+        shutdowns: Rc<RefCell<Vec<String>>>,
+        _models: tempfile::TempDir,
+    }
+
+    fn og_option(id: &str, strike: &str, expiry: &str) -> InstrumentAny {
+        let id = InstrumentId::from(id);
+        InstrumentAny::OptionContract(
+            OptionContract::builder()
+                .instrument_id(id)
+                .raw_symbol(id.symbol)
+                .asset_class(AssetClass::Commodity)
+                .underlying("GCG27".into())
+                .option_kind(OptionKind::Call)
+                .strike_price(Price::from(strike))
+                .strike_currency(Currency::USD())
+                .quote_currency(Currency::USD())
+                .settlement_currency(Currency::USD())
+                .activation_ns(UnixNanos::default())
+                .expiration_ns(UnixNanos::from(at(expiry)))
+                .price_precision(1)
+                .price_increment(Price::from("0.1"))
+                .multiplier(Quantity::from(100))
+                .lot_size(Quantity::from(1))
+                .ts_event(UnixNanos::default())
+                .ts_init(UnixNanos::default())
+                .build()
+                .unwrap(),
+        )
+    }
+
+    impl LiveOptions {
+        fn started() -> Self {
+            let models = tempfile::tempdir().unwrap();
+            let (mut probe, clock) = registered(at("2026-12-14T12:00:00Z"));
+            let (handler, sent) = get_typed_into_message_saving_handler::<DataCommand>(None);
+            msgbus::register_data_command_endpoint(
+                MessagingSwitchboard::data_engine_queue_execute(),
+                handler,
+            );
+            let shutdowns = Rc::new(RefCell::new(Vec::new()));
+            let recorded = Rc::clone(&shutdowns);
+            msgbus::subscribe_any(
+                MessagingSwitchboard::shutdown_system_topic().into(),
+                ShareableMessageHandler::from_typed(move |command: &ShutdownSystem| {
+                    recorded
+                        .borrow_mut()
+                        .push(command.reason.clone().unwrap_or_default());
+                }),
+                None,
+            );
+            let gold = crate::option_series::OptionSeries::new(
+                NautilusDataType::TradeTick,
+                InstrumentId::from("GC.GLBX"),
+                vec![crate::option_series::OptionProduct::new("OG").unwrap()],
+                std::num::NonZeroUsize::MIN,
+            )
+            .unwrap();
+            let requirements = DataRequirements {
+                options: vec![gold],
+                ..requirements()
+            };
+            let limits = crate::venues::StreamLimits::new(vec![crate::venues::StreamLimit::new(
+                Venue::new("GLBX"),
+                vec![NautilusDataType::QuoteTick, NautilusDataType::TradeTick],
+                3,
+                "a plan of three",
+            )]);
+            let handle = ModelHandle::new(
+                &blueprint_of(&features(), &config(), requirements),
+                &Mode::Live {
+                    models: models.path().to_path_buf(),
+                    limits,
+                },
+            )
+            .unwrap();
+            probe.warmup = Some(handle.warmup());
+            handle.start(&mut probe).unwrap();
+            let mut options = Self {
+                probe,
+                clock,
+                handle,
+                sent,
+                shutdowns,
+                _models: models,
+            };
+            options.answer(&[
+                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+            ]);
+            options
+        }
+
+        /// Puts `contracts` in the cache and answers the last definitions request sent, as the
+        /// data engine hands IB's answer on.
+        fn answer(&mut self, contracts: &[InstrumentAny]) {
+            for contract in contracts {
+                self.probe
+                    .cache_rc()
+                    .borrow_mut()
+                    .add_instrument(contract.clone())
+                    .unwrap();
+            }
+            let id = self
+                .sent
+                .get_messages()
+                .into_iter()
+                .filter_map(|command| match command {
+                    DataCommand::Request(RequestCommand::Instruments(request)) => {
+                        Some(request.request_id)
+                    }
+                    _ => None,
+                })
+                .next_back()
+                .unwrap();
+            let answer = DataResponseEnvelope::terminal(id, None);
+            Rc::clone(&self.handle)
+                .on_data_response(&mut self.probe, &answer)
+                .unwrap();
+        }
+
+        fn run_to(&mut self, to: &str) {
+            run_to(&self.handle, &mut self.probe, &self.clock, to);
+        }
+
+        fn subscribed(&self) -> Vec<InstrumentId> {
+            self.sent
+                .get_messages()
+                .into_iter()
+                .filter_map(|command| match command {
+                    DataCommand::Subscribe(SubscribeCommand::Trades(subscribe)) => {
+                        Some(subscribe.instrument_ids[0])
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// The start's set is OGF27's call and put, three contracts with GCG27, which the plan holds.
+    /// A strike IB lists in answer to the request 15 minutes before midnight, OGF27's 3800 call,
+    /// joins the set at the refresh: four contracts, past the plan, so the handle shuts the run
+    /// down at the refresh naming the four and the three and the plan, and subscribes no strike
+    /// past it, before LSE would close Level 1.
+    #[rstest]
+    fn a_set_grown_past_its_live_data_s_contracts_at_once_at_a_refresh_shuts_the_run_down() {
+        let mut options = LiveOptions::started();
+        let started = options.subscribed();
+        options.run_to("2026-12-14T23:50:00Z");
+        options.answer(&[og_option(
+            "OGF27 C3800.GLBX",
+            "3800.0",
+            "2026-12-28T18:30:00Z",
+        )]);
+
+        options.run_to("2026-12-15T00:00:01Z");
+
+        assert_eq!(
+            started,
+            [
+                InstrumentId::from("OGF27 C3700.GLBX"),
+                InstrumentId::from("OGF27 P3700.GLBX"),
+                InstrumentId::from("GCG27.GLBX"),
+            ]
+        );
+        let [reason] = <[String; 1]>::try_from(options.shutdowns.take()).unwrap();
+        let numbers: Vec<&str> = reason
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .collect();
+        assert!(
+            numbers.contains(&"4") && numbers.contains(&"3") && reason.contains("a plan of three"),
+            "{reason}"
+        );
+        assert_eq!(options.subscribed(), started);
     }
 }

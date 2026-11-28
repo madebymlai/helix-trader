@@ -329,9 +329,12 @@ impl LseDataClient {
                 }
                 LseInstrument::CmeOption(option) => {
                     let defined = defined.expect("an option's definition, read above");
-                    let listing = listings
+                    let Some(listing) = listings
                         .option_listing(&lookup, &option, &defined.underlying, defined.expiry)
-                        .await?;
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
                     ExportQuery::listing(CME_MARKET, listing.pair_id, rows, start, to)
                 }
                 LseInstrument::Nasdaq(stock) => ExportQuery::stock(&stock, rows, start, to),
