@@ -44,10 +44,11 @@ pub struct LseRefusal {
     pub required_plan: Option<RequiredPlan>,
 }
 
-/// A page of LSE's catalogue (`/v3/pairs`).
+/// A page of LSE's catalogue (`/v3/pairs`), and how many listings the search holds.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct LsePairs {
     pub pairs: Vec<LsePair>,
+    pub total: u64,
 }
 
 /// A listing in LSE's catalogue, whose number names one instrument.

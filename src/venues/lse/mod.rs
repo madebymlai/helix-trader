@@ -185,8 +185,7 @@ mod tests {
             GCZ26_ORDERS, GCZ26_QUOTES, GCZ26_TRADES, GOLD_FUTURES, GOLD_SPOT, GOLD_SPOT_MINUTES,
             GOLD_TRADES, MockLse, NASDAQ_API_KEY, NVDA, NVDA_BOOK, NVDA_ORDERS, NVDA_QUOTES,
             NVDA_TRADES, OG3Z26_C3700, OG3Z26_C3700_TRADES, OG3Z26_P3700, OGF27_P3500,
-            OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_OG3Z6_C3700, PAIRS_CME_OPTIONS_OG3Z6_P3700,
-            PAIRS_CME_OPTIONS_OGF7_P3500, PAIRS_GCG7, PAIRS_GCZ6, PLAN_REQUIRED,
+            OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_GCG7, PAIRS_GCG7, PAIRS_GCZ6, PLAN_REQUIRED,
             REFERENCE_CATALOGUE, REFERENCE_DATA_UNAVAILABLE, ROWS_EXHAUSTED, RY_TRADES, Reply,
             SPX_MINUTES, SPX_TICKS, SYMBOL_UNKNOWN, US_CORE_CPI_CALENDAR, US_CORE_CPI_RELEASES,
             US10Y_BOND_YIELDS, VOD_TRADES, ZN_COT, gcz26, gold_futures, gold_spot,
@@ -1333,7 +1332,7 @@ mod tests {
     fn a_glbx_option_fill_takes_its_definition_from_databento_and_its_trades_from_lse_by_the_day() {
         let dir = tempfile::tempdir().unwrap();
         let lse = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OGF7_P3500),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::file(OGF27_P3500_TRADES),
             Reply::refusal(404, DATA_UNAVAILABLE),
         ]);
@@ -1422,6 +1421,7 @@ mod tests {
                     call.param("market").map(ToString::to_string),
                     call.param("pair_id")
                         .or(call.param("symbol"))
+                        .or(call.param("underlying"))
                         .map(ToString::to_string),
                     call.param("from").map(ToString::to_string),
                     call.param("to").map(ToString::to_string),
@@ -1439,7 +1439,7 @@ mod tests {
         assert_eq!(
             asked_of_lse,
             [
-                call("cme_options", "OGF7 P3500", None),
+                call("cme_options", "GCG7", None),
                 call(
                     "cme",
                     "7000498055",
@@ -1552,6 +1552,7 @@ mod tests {
                     call.param("market").unwrap().to_string(),
                     call.param("pair_id")
                         .or(call.param("symbol"))
+                        .or(call.param("underlying"))
                         .unwrap()
                         .to_string(),
                 )
@@ -1574,9 +1575,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
         let lse = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::file(OG3Z26_C3700_TRADES),
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
             Reply::refusal(404, DATA_UNAVAILABLE),
             Reply::json(PAIRS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),
@@ -1620,9 +1620,8 @@ mod tests {
         assert_eq!(
             asked_of_lse(&lse),
             [
-                lse_call("cme_options", "OG3Z6 C3700"),
+                lse_call("cme_options", "GCG7"),
                 lse_call("cme", "7026674522"),
-                lse_call("cme_options", "OG3Z6 P3700"),
                 lse_call("cme", "7026674562"),
                 lse_call("cme", "GCG7"),
                 lse_call("cme", "4000000192"),
@@ -1646,9 +1645,8 @@ mod tests {
         let databento =
             MockDatabento::start_defining_none_on(GLBX_RANGE_27_NOVEMBER, the_18th_to_the_24th);
         let lse = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::file(OG3Z26_C3700_TRADES),
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
             Reply::refusal(404, DATA_UNAVAILABLE),
             Reply::json(PAIRS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),
@@ -1695,9 +1693,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
         let lse = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::file(OG3Z26_C3700_TRADES),
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
             Reply::refusal(404, DATA_UNAVAILABLE),
             Reply::json(PAIRS_GCG7),
             Reply::file(OG3Z26_C3700_TRADES),
@@ -1861,19 +1858,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
         let stopped = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::file(OG3Z26_C3700_TRADES),
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
             Reply::refusal(429, ROWS_EXHAUSTED),
         ]);
         let resuming = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),
             Reply::json(PAIRS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),
         ]);
         let again = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),
             Reply::json(PAIRS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),
@@ -1891,7 +1887,7 @@ mod tests {
         assert_eq!(
             asked_of_lse(&resuming),
             [
-                lse_call("cme_options", "OG3Z6 P3700"),
+                lse_call("cme_options", "GCG7"),
                 lse_call("cme", "7026674562"),
                 lse_call("cme", "GCG7"),
                 lse_call("cme", "4000000192"),
@@ -1910,9 +1906,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
         let lse = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::file(OG3Z26_C3700_TRADES),
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
             Reply::refusal(404, DATA_UNAVAILABLE),
             Reply::json(PAIRS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),

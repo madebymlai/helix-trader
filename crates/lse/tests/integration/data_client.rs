@@ -25,14 +25,14 @@ use lse::{
         GCZ26_QUOTES, GCZ26_TRADES, GOLD_FACTORS, GOLD_FUTURES, GOLD_FUTURES_4H, GOLD_SPOT_MINUTES,
         GOLD_TRADES, HISTORY_LIMIT, LEVEL_REQUIRED_BOOK, LEVEL_REQUIRED_ORDERS, MockLse,
         MockLseSocket, NASDAQ_API_KEY, NVDA, NVDA_BOOK, NVDA_ORDERS, NVDA_QUOTES, NVDA_TRADES,
-        OGF27_P3500, OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_OGF7_P3500,
-        PAIRS_CME_OPTIONS_OGF27_P3500, PAIRS_GCZ6, PLAN_REQUIRED, PLAN_REQUIRED_NASDAQ,
-        REFERENCE_CATALOGUE, REFERENCE_DATA_UNAVAILABLE, Reply, SPX_TICKS, SYMBOL_UNKNOWN,
-        SocketAction, TEAM_INSIDER_TRADES, US_CORE_CPI_CALENDAR, US_CORE_CPI_RELEASES,
-        US10Y_BOND_YIELDS, US10Y_BOND_YIELDS_MINUTE, US10Y_YIELDS, WS_AUTHENTICATED_DATA,
-        WS_AUTHENTICATED_LONDON, WS_AUTHENTICATED_TSX, WS_TICKS_DATA, WS_TICKS_LONDON,
-        WS_TICKS_TSX, ZN_COT, aapl_call, aapl_put_2027, data_ws_answer, gcz26, gold_futures,
-        gold_spot, nvda, ogf27_p3500, socket_answer,
+        OGF27_P3500, OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_GCG7, PAIRS_CME_OPTIONS_GCG7_FIRST,
+        PAIRS_CME_OPTIONS_GCG7_REST, PAIRS_CME_OPTIONS_GCG27, PAIRS_GCZ6, PLAN_REQUIRED,
+        PLAN_REQUIRED_NASDAQ, REFERENCE_CATALOGUE, REFERENCE_DATA_UNAVAILABLE, Reply, SPX_TICKS,
+        SYMBOL_UNKNOWN, SocketAction, TEAM_INSIDER_TRADES, US_CORE_CPI_CALENDAR,
+        US_CORE_CPI_RELEASES, US10Y_BOND_YIELDS, US10Y_BOND_YIELDS_MINUTE, US10Y_YIELDS,
+        WS_AUTHENTICATED_DATA, WS_AUTHENTICATED_LONDON, WS_AUTHENTICATED_TSX, WS_TICKS_DATA,
+        WS_TICKS_LONDON, WS_TICKS_TSX, ZN_COT, aapl_call, aapl_put_2027, data_ws_answer, gcz26,
+        gold_futures, gold_spot, nvda, ogf27_p3500, socket_answer,
     },
 };
 use nautilus_common::{
@@ -2308,7 +2308,9 @@ fn asked(lse: &MockLse) -> Vec<Asked> {
             let param = |name| call.param(name).map(ToString::to_string);
             (
                 call.path.clone(),
-                param("pair_id").or_else(|| param("symbol")),
+                param("pair_id")
+                    .or_else(|| param("symbol"))
+                    .or_else(|| param("underlying")),
                 param("data").or_else(|| param("timeframe")),
                 call.api_key.clone(),
             )
@@ -2364,13 +2366,14 @@ async fn a_cme_contract_s_trades_are_asked_by_its_listing_with_the_cme_key() {
     );
 }
 
-/// The option's listing is found in LSE's `cme_options` by its name, right and expiry, and its
-/// trades exported by its number from `cme`, with the CME key, as a contract's are. LSE's capture
-/// of 25 November 2026, 14:00 to 16:00 UTC, records 21 trades, 15 bought and 6 sold.
+/// The option's listing is found among LSE's `cme_options` listings of its underlying, GCG27,
+/// named GCG7 there, by its name, right and expiry, and its trades exported by its number from
+/// `cme`, with the CME key, as a contract's are. LSE's capture of 25 November 2026, 14:00 to
+/// 16:00 UTC, records 21 trades, 15 bought and 6 sold.
 #[tokio::test]
 async fn a_cme_option_s_trades_are_asked_by_its_listing_and_carry_lse_s_aggressor_sides() {
     let lse = MockLse::start(vec![
-        Reply::json(PAIRS_CME_OPTIONS_OGF7_P3500),
+        Reply::json(PAIRS_CME_OPTIONS_GCG7),
         Reply::file(OGF27_P3500_TRADES),
     ]);
     let (client, mut events) = connected_at(
@@ -2434,7 +2437,7 @@ async fn a_cme_option_s_trades_are_asked_by_its_listing_and_carry_lse_s_aggresso
     assert_eq!(
         asked(&lse),
         [
-            call("/v3/pairs", "OGF7 P3500", None, CME_API_KEY),
+            call("/v3/pairs", "GCG7", None, CME_API_KEY),
             call("/v3/export", "7000498055", Some("trades"), CME_API_KEY),
         ]
     );
@@ -2449,12 +2452,15 @@ async fn a_cme_option_s_trades_are_asked_by_its_listing_and_carry_lse_s_aggresso
     );
 }
 
-/// LSE's listing is found by the instant the definition says the option expires.
+/// LSE's listing is found by the instant the definition says the option expires. Missing under
+/// either name of its underlying, GCG7 and GCG27, of which LSE lists options under the first, the
+/// listings under GCG7 are asked again once, for an option listed since.
 #[tokio::test]
 async fn a_cme_option_with_no_listing_expiring_as_its_definition_says_fails_naming_it() {
     let lse = MockLse::start(vec![
-        Reply::json(PAIRS_CME_OPTIONS_OGF7_P3500),
-        Reply::json(PAIRS_CME_OPTIONS_OGF27_P3500),
+        Reply::json(PAIRS_CME_OPTIONS_GCG7),
+        Reply::json(PAIRS_CME_OPTIONS_GCG27),
+        Reply::json(PAIRS_CME_OPTIONS_GCG7),
     ]);
     let InstrumentAny::OptionContract(mut moved) = ogf27_p3500() else {
         unreachable!("an option")
@@ -2485,8 +2491,59 @@ async fn a_cme_option_with_no_listing_expiring_as_its_definition_says_fails_nami
     for part in [OGF27_P3500, "2026-12-29T18:30:00Z", "7000498055"] {
         assert!(reason.contains(part), "{part}: {reason}");
     }
-    let paths: Vec<_> = asked(&lse).into_iter().map(|(path, ..)| path).collect();
-    assert_eq!(paths, ["/v3/pairs", "/v3/pairs"]);
+    let lookups: Vec<_> = asked(&lse)
+        .into_iter()
+        .map(|(path, of, ..)| (path, of))
+        .collect();
+    let on = |underlying: &str| ("/v3/pairs".to_string(), Some(underlying.to_string()));
+    assert_eq!(lookups, [on("GCG7"), on("GCG27"), on("GCG7")]);
+}
+
+/// An underlying's listings are read a page of 10,000 at a time, from the offset each page
+/// ends at, until the page's total: OGF7 P3500 is on the second page.
+#[tokio::test]
+async fn a_cme_option_s_listing_is_found_on_any_page_of_its_underlying_s_listings() {
+    let lse = MockLse::start(vec![
+        Reply::json(PAIRS_CME_OPTIONS_GCG7_FIRST),
+        Reply::json(PAIRS_CME_OPTIONS_GCG7_REST),
+        Reply::file(OGF27_P3500_TRADES),
+    ]);
+    let (client, mut events) = connected_at(
+        config(&lse),
+        vec![ogf27_p3500()],
+        at("2026-11-27T12:00:00Z"),
+    )
+    .await;
+
+    client
+        .request_trades(RequestTrades::new(
+            InstrumentId::from(OGF27_P3500),
+            Some(at("2026-11-25T14:00:00Z")),
+            Some(at("2026-11-25T15:59:59.999999999Z")),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let envelope = next_envelope(&mut events).await;
+    assert_eq!(envelope.failure_reason(), None);
+    assert_eq!(trades_of(&envelope).data.len(), 21);
+    let pages: Vec<_> = lse
+        .calls()
+        .iter()
+        .take(2)
+        .map(|call| {
+            ["underlying", "limit", "offset"].map(|name| call.param(name).map(ToString::to_string))
+        })
+        .collect();
+    let page = |offset: &str| {
+        [Some("GCG7"), Some("10000"), Some(offset)].map(|param| param.map(ToString::to_string))
+    };
+    assert_eq!(pages, [page("0"), page("5")]);
+    assert_eq!(lse.calls()[2].param("pair_id"), Some("7000498055"));
 }
 
 #[tokio::test]

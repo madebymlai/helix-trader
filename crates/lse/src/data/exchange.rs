@@ -66,9 +66,12 @@
 //! own sequence at 0. So a trade, depth or delta takes the stream's sequence for its record, one
 //! per contract and level. A gap in a contract's sequence is logged and left.
 
-use std::{fmt::Display, sync::Arc};
+use std::{
+    fmt::Display,
+    sync::{Arc, Mutex},
+};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use dbn::{MboMsg, Mbp1Msg, Mbp10Msg};
 use jiff::{Timestamp, tz::TimeZone};
@@ -86,7 +89,7 @@ use nautilus_model::{
     identifiers::{InstrumentId, TradeId},
 };
 
-use super::{TASK_FORCE, TASK_GRACE, expiry, precisions, send};
+use super::{OptionDefined, TASK_FORCE, TASK_GRACE, precisions, send};
 use crate::{
     common::{
         consts::LseExchange,
@@ -103,7 +106,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum StreamKind {
     Quotes,
     Trades,
@@ -175,13 +178,14 @@ pub(super) struct ExchangeAccess {
 /// A contract on an exchange stream.
 ///
 /// The stream names a CME Globex contract or option by its listing's symbol, and a Nasdaq
-/// TotalView stock by its ticker. An option is looked up by the instant it expires.
+/// TotalView stock by its ticker. An option is looked up by what its definition says, the future
+/// it sits on and the instant it expires.
 #[derive(Debug, Clone)]
 pub(super) enum ExchangeInstrument {
     Cme(CmeContract),
     CmeOption {
         option: CmeOption,
-        expiry: Timestamp,
+        defined: OptionDefined,
     },
     Nasdaq(NasdaqStock),
 }
@@ -206,8 +210,8 @@ impl ExchangeInstrument {
         }
     }
 
-    /// Returns the contract or option `id` stands for, at `kind`, an option's expiry read from
-    /// its definition in `cache`.
+    /// Returns the contract or option `id` stands for, at `kind`, an option's underlying and
+    /// expiry read from its definition in `cache`.
     ///
     /// # Errors
     ///
@@ -215,7 +219,7 @@ impl ExchangeInstrument {
     /// - `id` is neither a `GLBX` contract or option nor an `XNAS` stock.
     /// - `id` is a CME option and `kind` is book depth or deltas: Levels 2 and 3 carry the most
     ///   traded futures alone (LSE's WebSocket documentation, "Contracts").
-    /// - `id` is a CME option with no definition of an expiry in `cache`.
+    /// - `id` is a CME option with no option definition in `cache`, or one on no CME future.
     fn subscribed(
         id: InstrumentId,
         kind: StreamKind,
@@ -234,7 +238,7 @@ impl ExchangeInstrument {
         );
         Ok(Self::CmeOption {
             option,
-            expiry: expiry(cache, id)?,
+            defined: OptionDefined::of(cache, id, reference_year)?,
         })
     }
 
@@ -270,9 +274,10 @@ impl ExchangeInstrument {
     /// - `CmeListings::listing` fails.
     async fn name(&self, listings: &CmeListings, http: &LseHttpClient) -> anyhow::Result<String> {
         match self {
-            Self::CmeOption { option, expiry } => {
-                Ok(listings.option_listing(http, option, *expiry).await?.symbol)
-            }
+            Self::CmeOption { option, defined } => Ok(listings
+                .option_listing(http, option, &defined.underlying, defined.expiry)
+                .await?
+                .symbol),
             Self::Cme(contract) => {
                 let listing = listings.listing(http, contract).await?;
                 if listing.delisted_date.is_some() {
@@ -312,6 +317,9 @@ pub(super) struct ExchangeStreams {
     options: Vec<InstrumentId>,
     clients: AHashMap<ExchangeLevel, ExchangeStreamClient>,
     names: Arc<AtomicMap<InstrumentId, String>>,
+    /// The subscriptions whose contract's lookup has not answered yet, which an unsubscription
+    /// ends before it does.
+    looking_up: Arc<Mutex<AHashSet<(InstrumentId, StreamKind)>>>,
     subscribed: SubscribedByName,
     tasks: TaskGroup,
     data_sender: EventSender<DataEvent>,
@@ -355,6 +363,7 @@ impl ExchangeStreams {
             options: Vec::new(),
             clients: AHashMap::new(),
             names: Arc::default(),
+            looking_up: Arc::default(),
             subscribed: Arc::default(),
             tasks: TaskGroup::new(),
             data_sender,
@@ -660,9 +669,18 @@ impl ExchangeStreams {
         let http = Arc::clone(&self.access()?.http);
         let listings = Arc::clone(&self.listings);
         let (names, subscribed) = (Arc::clone(&self.names), Arc::clone(&self.subscribed));
+        let looking_up = Arc::clone(&self.looking_up);
+        looking_up.lock().expect("not poisoned").insert((id, kind));
         self.tasks
             .spawn(async move {
-                match instrument.name(&listings, &http).await {
+                let named = instrument.name(&listings, &http).await;
+
+                // Ended while it was looked up
+                if !looking_up.lock().expect("not poisoned").remove(&(id, kind)) {
+                    return;
+                }
+
+                match named {
                     Ok(symbol) => {
                         names.insert(id, symbol.clone());
                         take(&subscribed, &symbol, id, price_precision, kind);
@@ -681,12 +699,21 @@ impl ExchangeStreams {
     /// Ends `kind` of the contract `id`.
     ///
     /// Each level's connection that then takes no data stops carrying the contract from its next
-    /// connection (see `ExchangeSubscriber::unsubscribe`). It carries the contract until then.
+    /// connection (see `ExchangeSubscriber::unsubscribe`). It carries the contract until then. A
+    /// subscription whose contract is still looked up ends there, so the stream never carries it.
     ///
     /// # Errors
     ///
     /// Returns an error if `id` is not subscribed.
     pub(super) fn unsubscribe(&self, id: InstrumentId, kind: StreamKind) -> anyhow::Result<()> {
+        if self
+            .looking_up
+            .lock()
+            .expect("not poisoned")
+            .remove(&(id, kind))
+        {
+            return Ok(());
+        }
         let symbol = self
             .names
             .get_cloned(&id)

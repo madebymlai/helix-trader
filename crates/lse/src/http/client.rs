@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context;
 use bytes::Bytes;
 use jiff::Timestamp;
 use nautilus_core::time::get_atomic_clock_realtime;
@@ -167,6 +168,33 @@ impl LseHttpClient {
         self.json::<_, LsePairs>("catalogue", PAIRS_PATH, Some(query))
             .await
             .map(|page| page.pairs)
+    }
+
+    /// Returns every listing on `underlying` in LSE's `market`, asked a page at a time from the
+    /// offset the last page ended at, until the search's total.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a call fails, as with `export`, naming its page.
+    pub async fn underlying_pairs(
+        &self,
+        market: &str,
+        underlying: &str,
+    ) -> anyhow::Result<Vec<LsePair>> {
+        let mut pairs: Vec<LsePair> = Vec::new();
+        loop {
+            let query = PairsQuery::underlying(market, underlying, pairs.len() as u64);
+            let page: LsePairs = self
+                .json("catalogue", PAIRS_PATH, Some(&query))
+                .await
+                .with_context(|| format!("looking up {query}"))?;
+            let ended = page.pairs.is_empty();
+            pairs.extend(page.pairs);
+
+            if ended || pairs.len() as u64 >= page.total {
+                return Ok(pairs);
+            }
+        }
     }
 
     /// Returns the splits and dividends of the instrument in `query`.

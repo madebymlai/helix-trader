@@ -443,13 +443,27 @@ impl Display for FactorsQuery {
     }
 }
 
-/// A lookup of the listings of one symbol in one market (`/v3/pairs`).
+/// The most listings a page of LSE's catalogue holds (LSE's docs, "Symbol search": `limit`, 0 to
+/// 10000).
+pub const PAIRS_PAGE: u64 = 10_000;
+
+/// A lookup of listings in one market (`/v3/pairs`): those of one symbol, or a page of those of
+/// one underlying.
 ///
-/// The symbol matches exactly. A symbol names a few listings, so they fit on one page.
+/// A symbol matches exactly, and names a few listings, which fit on one page. An underlying
+/// (`underlying`, on `cme_options` a future by its exchange name, as `GCG7`) names every option on
+/// it, of every decade its name was used in, a page of `PAIRS_PAGE` at a time from `offset`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PairsQuery {
     market: String,
-    symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    underlying: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<u64>,
 }
 
 impl PairsQuery {
@@ -457,18 +471,37 @@ impl PairsQuery {
     pub fn new(market: &str, symbol: &str) -> Self {
         Self {
             market: market.to_owned(),
-            symbol: symbol.to_owned(),
+            symbol: Some(symbol.to_owned()),
+            underlying: None,
+            limit: None,
+            offset: None,
+        }
+    }
+
+    /// Returns the page from `offset` of the listings on `underlying` in LSE's `market`.
+    pub fn underlying(market: &str, underlying: &str, offset: u64) -> Self {
+        Self {
+            market: market.to_owned(),
+            symbol: None,
+            underlying: Some(underlying.to_owned()),
+            limit: Some(PAIRS_PAGE),
+            offset: Some(offset),
         }
     }
 }
 
 impl Display for PairsQuery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the listings of {} in LSE's {}",
-            self.symbol, self.market
-        )
+        match (&self.symbol, &self.underlying) {
+            (Some(symbol), _) => write!(f, "the listings of {symbol} in LSE's {}", self.market),
+            (None, Some(underlying)) => write!(
+                f,
+                "the listings on {underlying} in LSE's {} from {}",
+                self.market,
+                self.offset.unwrap_or_default()
+            ),
+            (None, None) => write!(f, "the listings in LSE's {}", self.market),
+        }
     }
 }
 

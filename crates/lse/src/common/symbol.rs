@@ -367,8 +367,8 @@ impl CmeContract {
 ///
 /// LSE's catalogue names it as CME does, by the year's last digit (`OGF7 C3700`), so its name, as
 /// a future's, comes round every ten years. It is asked by its listing's number, found among LSE's
-/// `cme_options` listings of its exchange names by its right and the instant it expires
-/// (`listing`). LSE's `cme` market lists options by product family alone, not by name (LSE's
+/// `cme_options` listings on its underlying future by its exchange name, its right and the instant
+/// it expires (`listing`). LSE's `cme` market lists options by product family alone, not by name (LSE's
 /// docs, "CME options").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmeOption {
@@ -441,9 +441,9 @@ impl CmeOption {
         format!("{} {right}{}", self.code.name(year_digits), self.strike)
     }
 
-    /// Returns the option's listing among `pairs`, LSE's `cme_options` listings of one of its
-    /// exchange names: the one of its right expiring at `expiry`, the instant its definition
-    /// gives.
+    /// Returns the option's listing among `pairs`, LSE's `cme_options` listings on its underlying:
+    /// the one under one of its exchange names, of its right, expiring at `expiry`, the instant its
+    /// definition gives, the expiry telling apart the decades a name comes round in.
     ///
     /// # Errors
     ///
@@ -457,9 +457,14 @@ impl CmeOption {
             OptionKind::Call => LseOptionType::Call,
             OptionKind::Put => LseOptionType::Put,
         };
+        let names = self.exchange_names();
         let listings: Vec<&LsePair> = pairs
             .iter()
-            .filter(|pair| pair.option_type == Some(right) && pair.expires_at == Some(expiry))
+            .filter(|pair| {
+                names.contains(&pair.symbol)
+                    && pair.option_type == Some(right)
+                    && pair.expires_at == Some(expiry)
+            })
             .collect();
 
         match listings[..] {
@@ -678,8 +683,9 @@ mod tests {
     use crate::{
         http::models::LsePairs,
         testing::{
-            OGF27_EXPIRY, OGF27_P3500, PAIRS_CME_OPTIONS_OGF7_P3500, PAIRS_ESZ6, PAIRS_ESZ26,
-            PAIRS_GCZ4, PAIRS_NASDAQ_BRK, PAIRS_NASDAQ_NVDA, PAIRS_NGZ6, PAIRS_NGZ26,
+            OGF27_EXPIRY, OGF27_P3500, PAIRS_CME_OPTIONS_GCG7, PAIRS_CME_OPTIONS_OGF7_P3500,
+            PAIRS_ESZ6, PAIRS_ESZ26, PAIRS_GCZ4, PAIRS_NASDAQ_BRK, PAIRS_NASDAQ_NVDA, PAIRS_NGZ6,
+            PAIRS_NGZ26,
         },
     };
 
@@ -978,6 +984,28 @@ mod tests {
         #[case] expiry: &str,
     ) {
         assert_eq!(option_listed(id, expiry), None);
+    }
+
+    /// Among LSE's listings on GCG7, an option is the one of its name, right and expiry: LSE lists
+    /// OGG7 C2100 of 2017 and of 2027 under one name, and of OGF7's puts expiring on 28 December
+    /// 2026 only the 3500, not the 3700's.
+    #[rstest]
+    #[case::of_2027("OGG27 C2100.GLBX", "2027-01-26T18:30:00Z", Some(7_026_563_275))]
+    #[case::of_2017("OGG17 C2100.GLBX", "2017-01-26T18:30:00Z", Some(7_021_932_716))]
+    #[case::the_call_beside_the_put("OGF27 C3500.GLBX", OGF27_EXPIRY, Some(7_000_497_425))]
+    #[case::another_strike_s_name("OGF27 P3700.GLBX", OGF27_EXPIRY, None)]
+    fn an_option_on_an_underlying_is_the_listing_of_its_name_right_and_expiry(
+        #[case] id: &str,
+        #[case] expiry: &str,
+        #[case] listed: Option<u64>,
+    ) {
+        let found = cme_option(id)
+            .unwrap()
+            .listing(&pairs(PAIRS_CME_OPTIONS_GCG7), expiring(expiry))
+            .unwrap()
+            .map(|pair| pair.pair_id);
+
+        assert_eq!(found, listed);
     }
 
     #[rstest]
