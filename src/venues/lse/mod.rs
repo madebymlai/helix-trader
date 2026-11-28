@@ -1521,9 +1521,9 @@ mod tests {
         (market.to_string(), instrument.to_string())
     }
 
-    /// Each product is asked of Databento by its parent symbol a day at a time from the last
-    /// weekday before the window, Tuesday the 24th, Databento's end exclusive, and every contract
-    /// it defines is stored. The set's contracts are filled from LSE alone, their definitions
+    /// Each product is asked of Databento by its parent symbol a day at a time, Databento's end
+    /// exclusive: both of GLBX's products on the last weekday before the window, Tuesday the 24th,
+    /// which defines contracts, then each over the window. Every contract it defines is stored. The set's contracts are filled from LSE alone, their definitions
     /// answered from the catalog, and OG's put, out of the set, is not asked.
     #[rstest]
     fn an_option_series_fill_stores_its_products_definitions_and_fills_its_set_alone() {
@@ -1569,8 +1569,8 @@ mod tests {
             definitions,
             [
                 parent("OG.OPT", the_24th),
-                parent("OG.OPT", the_25th),
                 parent("OG3.OPT", the_24th),
+                parent("OG.OPT", the_25th),
                 parent("OG3.OPT", the_25th),
             ]
         );
@@ -1583,6 +1583,60 @@ mod tests {
                 lse_call("cme", "7026674562"),
             ]
         );
+    }
+
+    /// Databento defines no option of OG's or OG3's on the five weekdays before the window, 18 to
+    /// 24 November, so nothing listed then could be missed: the fill goes on to the window's day,
+    /// whose definitions it stores, and fills the set of that day.
+    #[rstest]
+    fn an_option_series_fill_with_no_definition_a_week_before_its_window_fills_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let the_18th_to_the_24th = &[
+            "1795478400000000000",
+            "1795392000000000000",
+            "1795132800000000000",
+            "1795046400000000000",
+            "1794960000000000000",
+        ];
+        let databento =
+            MockDatabento::start_defining_none_on(GLBX_RANGE_27_NOVEMBER, the_18th_to_the_24th);
+        let lse = MockLse::start(vec![
+            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::file(OG3Z26_C3700_TRADES),
+            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+
+        fill_gold_options(dir.path(), &lse, &databento).unwrap();
+
+        let asked: Vec<(String, String)> = databento
+            .calls()
+            .iter()
+            .filter(|call| call.param("schema") == Some("definition"))
+            .map(|call| {
+                (
+                    call.param("symbols").unwrap().to_string(),
+                    call.param("start").unwrap().to_string(),
+                )
+            })
+            .collect();
+        let mut expected = Vec::new();
+
+        for day in the_18th_to_the_24th {
+            for parent in ["OG.OPT", "OG3.OPT"] {
+                expected.push((parent.to_string(), (*day).to_string()));
+            }
+        }
+
+        for parent in ["OG.OPT", "OG3.OPT"] {
+            expected.push((parent.to_string(), "1795564800000000000".to_string()));
+        }
+        assert_eq!(asked, expected);
+        assert_eq!(
+            option_definitions(dir.path()),
+            [OG3Z26_C3700, OG3Z26_P3700, OGF27_P3500]
+        );
+        assert_eq!(option_trades(dir.path(), OG3Z26_C3700).len(), 3);
     }
 
     /// LSE's quota stops the fill at the put. The next run asks LSE for the put alone, and a third
