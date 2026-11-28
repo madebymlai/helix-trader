@@ -87,6 +87,8 @@ use nautilus_trading::{
 };
 use rstest::rstest;
 
+mod options;
+
 const GCZ26: &str = "GCZ26.GLBX";
 
 /// The CME E-mini S&P 500 future for December 2026, whose history source is IB, which serves its

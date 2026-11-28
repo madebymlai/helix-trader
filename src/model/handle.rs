@@ -64,8 +64,10 @@
 //! An `option_series::Rotator` covers the option series of the features and the requirements. At
 //! the start and at each change of a series' set, its subscriptions and its features move to the
 //! new set (`Subscriptions::rotate`, `FeatureSet::rotate`). A backtest and a dataset run find each
-//! contract in the cache, registered up front. A live run reads no option series yet, and refuses
-//! one before it connects (`venues::live_clients`).
+//! contract in the cache, registered up front. Live, `start` first asks for the series'
+//! definitions (`Rotator::request`) and starts the rest once they are answered
+//! (`on_data_response`), so the first set and the warmup of its contracts are of the contracts the
+//! venue lists; decisions wait for it, as for any warmup.
 //!
 //! A `rolls::Roller` covers the instruments of the ticks and the roots of the custom series
 //! (`Roller::custom_roots`). `start` subscribes each series once, on the contract standing for its
@@ -108,11 +110,12 @@ use std::{cell::RefCell, fmt::Debug, path::PathBuf, rc::Rc};
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{
     actor::{DataActor, DataActorNative},
+    messages::data::DataResponseEnvelope,
     msgbus::{self, ShareableMessageHandler, switchboard::get_custom_topic},
     timer::TimeEvent,
 };
 use nautilus_model::{
-    data::CustomData,
+    data::{CustomData, NautilusDataType},
     enums::OrderSide,
     events::{OrderCanceled, OrderDenied, OrderRejected, PositionClosed},
     identifiers::{InstrumentId, StrategyId},
@@ -127,11 +130,11 @@ use super::{
     targets::{NoTarget, TargetRow, TargetSetter, Targets},
 };
 use crate::{
-    option_series::Rotator,
+    option_series::{Rotation, Rotator},
     rolls::Roller,
     strategy::{
         orders::{self, Trade},
-        requirements::CustomSeries,
+        requirements::{CustomSeries, TickSeries},
         risk::R,
         subscriptions::Subscriptions,
         warmup::{self, Warmup},
@@ -292,13 +295,15 @@ impl ModelHandle {
             Mode::Backtest { .. } | Mode::Dataset { .. } => Roller::replayed(instrument_ids),
         }
         .custom_roots(requirements.custom.iter().filter_map(CustomSeries::root));
-        let rotator = Rotator::replayed(
-            features
-                .options()
-                .into_iter()
-                .chain(requirements.options.iter().cloned())
-                .collect(),
-        );
+        let options = features
+            .options()
+            .into_iter()
+            .chain(requirements.options.iter().cloned())
+            .collect();
+        let rotator = match mode {
+            Mode::Live { .. } => Rotator::live(options),
+            Mode::Backtest { .. } | Mode::Dataset { .. } => Rotator::replayed(options),
+        };
         let delay = warmup::bar_build_delay(&requirements.bar_types);
         let serving = match mode {
             Mode::Backtest { models } | Mode::Live { models } => {
@@ -365,9 +370,12 @@ impl ModelHandle {
     /// It does these steps in order:
     /// - Refuses an inverse traded instrument (`orders::refuse_inverse`).
     /// - Registers the features.
-    /// - Starts the warmup (`Warmup::start`), then the subscriptions (`Subscriptions::start`) from
-    ///   where the warmup ends, the roller and the rotator, whose first sets the subscriptions and
-    ///   the features take (`Subscriptions::rotate`, `FeatureSet::rotate`).
+    /// - Live with option series, asks for their definitions (`Rotator::request`) and goes on once
+    ///   they are answered (`on_data_response`).
+    /// - Starts the roller and the rotator, whose first sets the subscriptions and the features
+    ///   take (`Subscriptions::rotate`, `FeatureSet::rotate`), the warmup with the history of the
+    ///   contracts they read (`Warmup::start_reading`), then the subscriptions
+    ///   (`Subscriptions::start`) from where the warmup ends.
     /// - Starts the target's ATR, or in a dataset run the targets.
     /// - Starts the decision cadence.
     ///
@@ -375,9 +383,8 @@ impl ModelHandle {
     ///
     /// Returns an error if:
     /// - The traded instrument is inverse.
-    /// - The warmup fails to start.
-    /// - Nautilus refuses a roll or rotation alert or the cadence's timer.
-    /// - In a dataset run, the targets refuse to start (`Targets::start`).
+    /// - A series' definitions cannot be asked for.
+    /// - The rest of the start fails (see `start_reading`).
     pub fn start<S>(&self, strategy: &mut S) -> anyhow::Result<()>
     where
         S: Strategy + StrategyNative + DataActor + DataActorNative + Debug + 'static,
@@ -387,10 +394,54 @@ impl ModelHandle {
         // Registered first, because it sets the contract each feature reads, and the warmup's
         // responses are read against that contract.
         self.features.register(strategy);
-        let now = self.warmup.start(strategy)?;
-        self.subscriptions.start(strategy, now);
+        if self.rotator.request(strategy)? {
+            return Ok(());
+        }
+        self.start_reading(strategy)
+    }
+
+    /// Reads `response`, from the strategy's `on_data_response` (`model_data_hooks!`): the last
+    /// answer to the option series' definitions starts the rest (`start_reading`), and every other
+    /// is the warmup's (`Warmup::on_data_response`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a series' definitions were not answered, if `start_reading` fails, or
+    /// if the warmup fails to read `response`.
+    pub fn on_data_response<S>(
+        &self,
+        strategy: &mut S,
+        response: &DataResponseEnvelope,
+    ) -> anyhow::Result<()>
+    where
+        S: Strategy + StrategyNative + DataActor + DataActorNative + Debug + 'static,
+    {
+        if self.rotator.answered(response)? {
+            return self.start_reading(strategy);
+        }
+        self.warmup.on_data_response(strategy, response)
+    }
+
+    /// Starts what reads the data: the rotator, the warmup, the subscriptions, the roller, the
+    /// target's ATR or the targets, and the decision cadence (see `start`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The rotator refuses a series it reads no definition of (`Rotator::start`).
+    /// - The warmup fails to start.
+    /// - Nautilus refuses a roll or rotation alert or the cadence's timer.
+    /// - In a dataset run, the targets refuse to start (`Targets::start`).
+    fn start_reading<S>(&self, strategy: &mut S) -> anyhow::Result<()>
+    where
+        S: Strategy + StrategyNative + DataActor + DataActorNative + Debug + 'static,
+    {
+        let now = strategy.clock().utc_now();
         self.roller.start(strategy, now)?;
         let rotation = self.rotator.start(strategy, now)?;
+        let (read, fed) = self.option_ticks(&rotation);
+        self.warmup.start_reading(strategy, now, &read, &fed)?;
+        self.subscriptions.start(strategy, now);
         self.subscriptions.rotate(strategy, &rotation);
         self.features.rotate(&rotation);
 
@@ -406,6 +457,33 @@ impl ModelHandle {
             msgbus::subscribe_any(topic.into(), handler, None);
         }
         decide::start(strategy, self.rule, self.delay)
+    }
+
+    /// The tick series of what the option series read at the start's `rotation`, and of those the
+    /// members of the series the features read.
+    fn option_ticks(&self, rotation: &Rotation) -> (Vec<TickSeries>, Vec<TickSeries>) {
+        let tick = |(data, instrument_id): &(NautilusDataType, InstrumentId)| TickSeries {
+            data: data.clone(),
+            instrument_id: *instrument_id,
+        };
+        let read = rotation.joined().iter().map(tick).collect();
+        let options = self.features.options();
+        let fed = rotation
+            .changes
+            .iter()
+            .filter(|change| options.contains(&change.series))
+            .flat_map(|change| {
+                change
+                    .set
+                    .members()
+                    .iter()
+                    .map(|&instrument_id| TickSeries {
+                        data: change.series.data().clone(),
+                        instrument_id,
+                    })
+            })
+            .collect();
+        (read, fed)
     }
 
     /// Returns the strategy's warmup.
@@ -559,9 +637,10 @@ impl ModelHandle {
 /// Writes the data hooks of a model strategy.
 ///
 /// Expand it in the strategy's `DataActor` impl as `model_data_hooks!(model);`, where `model` is
-/// the field holding its `Rc<ModelHandle>`. The hooks hand the warmup (`ModelHandle::warmup`) the
-/// responses and historical data of each request, and the live data. The warmup holds the live
-/// data while pending (`strategy::warmup`).
+/// the field holding its `Rc<ModelHandle>`. The hooks hand the handle the responses
+/// (`ModelHandle::on_data_response`), and the warmup (`ModelHandle::warmup`) the historical data of
+/// each request and the live data. The warmup holds the live data while pending
+/// (`strategy::warmup`).
 ///
 /// Temporary: the live hooks, each marked, stand in until Nautilus holds live data for an actor
 /// while its requests are pending and hands history in time order across data types:
@@ -576,7 +655,7 @@ macro_rules! model_data_hooks {
             &mut self,
             response: &::nautilus_common::messages::data::DataResponseEnvelope,
         ) -> ::anyhow::Result<()> {
-            self.$model.warmup().on_data_response(self, response)
+            ::std::rc::Rc::clone(&self.$model).on_data_response(self, response)
         }
 
         // nautilus-import-ok

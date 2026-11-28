@@ -399,6 +399,28 @@ impl Warmup {
         A: DataActor + DataActorNative + Debug + 'static,
     {
         let now = actor.clock().utc_now();
+        self.start_reading(actor, now, &[], &[])?;
+        Ok(now)
+    }
+
+    /// Starts the warmup of `actor` up to `now`, as `start` does, with the history of the option
+    /// series' contracts read at `now` beside its own series: `read`, each a contract and its data
+    /// kind, the members of the sets and the futures they sit on, and `fed`, those of them a fed
+    /// indicator reads, which the merge orders with its other series.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a live request fails (see `start`).
+    pub fn start_reading<A>(
+        &self,
+        actor: &mut A,
+        now: Timestamp,
+        read: &[TickSeries],
+        fed: &[TickSeries],
+    ) -> anyhow::Result<()>
+    where
+        A: DataActor + DataActorNative + Debug + 'static,
+    {
         if self.start == Start::Request {
             self.end.set(UnixNanos::from(now));
             self.group.set(UUID4::new());
@@ -407,9 +429,15 @@ impl Warmup {
             // Temporary: the hold of live data, helix-trader#16
             self.hold.hold();
 
+            let mut ticks = self.ticks.clone();
+            for tick in read {
+                if !ticks.contains(tick) {
+                    ticks.push(tick.clone());
+                }
+            }
             let requirements = DataRequirements {
                 bar_types: self.built(),
-                ticks: self.ticks.clone(),
+                ticks,
                 custom: self.custom.clone(),
                 options: vec![],
                 warmup: self.length,
@@ -431,7 +459,7 @@ impl Warmup {
             };
             let fed = DataRequirements {
                 bar_types: self.fed_bars.clone(),
-                ticks: self.fed_ticks.clone(),
+                ticks: self.fed_ticks.iter().chain(fed).cloned().collect(),
                 custom: self.fed_custom.clone(),
                 options: vec![],
                 warmup: self.length,
@@ -443,7 +471,7 @@ impl Warmup {
                 self.end()?;
             }
         }
-        Ok(now)
+        Ok(())
     }
 
     /// Reads `response`, from the actor's `on_data_response`.

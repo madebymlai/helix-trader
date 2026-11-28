@@ -20,7 +20,7 @@ use nautilus_model::{
     identifiers::{InstrumentId, OptionSeriesId, Symbol},
     instruments::{InstrumentAny, OptionContract},
 };
-pub use rotator::{Rotation, Rotator, SetChange};
+pub use rotator::{DEFINITIONS_LEAD, Rotation, Rotator, SetChange};
 use ustr::Ustr;
 
 use crate::{rolls, venues};
@@ -182,6 +182,57 @@ impl OptionSeries {
             .then(|| self.underlying.symbol.inner())
     }
 
+    /// Returns the products of the series of which `defined`, the definitions a source holds,
+    /// holds no contract on the venue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a product's options are on another underlying, naming both and the
+    /// series.
+    pub fn unlisted(&self, defined: &[InstrumentAny]) -> anyhow::Result<Vec<OptionProduct>> {
+        let on_venue = self.on_venue(defined);
+        let mut unlisted = Vec::new();
+        for product in &self.products {
+            let of_product: Vec<&&OptionContract> = on_venue
+                .iter()
+                .filter(|contract| venues::option_product(contract) == Some(*product))
+                .collect();
+
+            if of_product.is_empty() {
+                unlisted.push(*product);
+                continue;
+            }
+
+            if let Some(other) = of_product
+                .iter()
+                .find(|contract| !self.on_underlying(contract))
+            {
+                anyhow::bail!(
+                    "{self}: the product {product} is an option on {}, as its contract {} is, not \
+                     on {}",
+                    underlying_of(other),
+                    other.id,
+                    self.underlying
+                );
+            }
+        }
+        Ok(unlisted)
+    }
+
+    fn on_venue<'a>(&self, defined: &'a [InstrumentAny]) -> Vec<&'a OptionContract> {
+        defined
+            .iter()
+            .filter_map(|instrument| match instrument {
+                InstrumentAny::OptionContract(contract)
+                    if contract.id.venue == self.underlying.venue =>
+                {
+                    Some(contract)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Returns the contracts of the series among `defined`, the definitions a source holds.
     ///
     /// A contract defined more than once is returned once, as its earliest definition, whichever
@@ -198,43 +249,14 @@ impl OptionSeries {
     ///
     /// The error names the series.
     pub fn defined(&self, defined: &[InstrumentAny]) -> anyhow::Result<Vec<OptionContract>> {
-        let on_venue: Vec<&OptionContract> = defined
-            .iter()
-            .filter_map(|instrument| match instrument {
-                InstrumentAny::OptionContract(contract)
-                    if contract.id.venue == self.underlying.venue =>
-                {
-                    Some(contract)
-                }
-                _ => None,
-            })
-            .collect();
-
-        for product in &self.products {
-            let of_product: Vec<&&OptionContract> = on_venue
-                .iter()
-                .filter(|contract| venues::option_product(contract) == Some(*product))
-                .collect();
-            anyhow::ensure!(
-                !of_product.is_empty(),
+        if let Some(product) = self.unlisted(defined)?.first() {
+            anyhow::bail!(
                 "{self}: no definition of the product {product} is known on {}, so it names no \
                  option product there",
                 self.underlying.venue
             );
-
-            if let Some(other) = of_product
-                .iter()
-                .find(|contract| !self.on_underlying(contract))
-            {
-                anyhow::bail!(
-                    "{self}: the product {product} is an option on {}, as its contract {} is, not \
-                     on {}",
-                    underlying_of(other),
-                    other.id,
-                    self.underlying
-                );
-            }
         }
+        let on_venue = self.on_venue(defined);
         let mut read: Vec<OptionContract> = Vec::new();
         for contract in on_venue.into_iter().filter(|contract| self.reads(contract)) {
             match read.iter_mut().find(|of| of.id == contract.id) {

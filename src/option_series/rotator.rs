@@ -5,24 +5,47 @@
 //! instruments`, by the series' venue and underlying) and applies the set rule (`set_at`). It
 //! subscribes to nothing. The strategy hands each rotation to its subscriptions
 //! (`strategy::subscriptions`) and to its features (`model::features`).
+//!
+//! Live, it asks for the definitions itself (`Rotator::live`): each series' of the client its
+//! venue's row names (`venues::option_definitions`), at the start and `DEFINITIONS_LEAD` before
+//! each refresh, and a contract counts from the refresh it was first listed at, its own
+//! `ts_init` being when the client loaded it.
 
-use std::{collections::BTreeSet, fmt::Debug};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+    fmt::Debug,
+};
 
+use anyhow::Context;
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{
     actor::{DataActor, DataActorNative},
+    messages::data::DataResponseEnvelope,
     timer::TimeEvent,
 };
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     data::NautilusDataType,
     identifiers::InstrumentId,
     instruments::{InstrumentAny, OptionContract},
 };
 
-use super::{OptionSeries, OptionSet, next_change, set_at};
+use super::{OptionSeries, OptionSet, first_refresh, latest_refresh, next_change, set_at};
+use crate::venues;
 
 /// The prefix of a rotation alert's name. `@` and the change's time follow it.
 const ROTATION_ALERT: &str = "OPTION_SET@";
+
+/// The prefix of a live rotator's alert to ask for the definitions before a refresh. `@` and the
+/// refresh follow it.
+const DEFINITIONS_ALERT: &str = "OPTION_DEFINITIONS@";
+
+/// How long before each refresh a live rotator asks for the definitions, so that the strikes the
+/// client lists by then join at the refresh. The answer of IB's client to GC's options of the
+/// next 45 days took 101 s on the paper gateway (28 November 2026). A contract the answer brings
+/// after the refresh joins at the next one.
+pub const DEFINITIONS_LEAD: SignedDuration = SignedDuration::from_mins(15);
 
 /// Rotates the option series of a strategy through their sets (see `set_at`).
 ///
@@ -33,9 +56,33 @@ const ROTATION_ALERT: &str = "OPTION_SET@";
 /// the run loads each contract the set holds over its window into the cache before the strategy
 /// starts (`backtest::Backtest`), each definition at the `ts_init` the set rule counts it from. It
 /// requests nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A live rotator asks for its series' definitions before it starts (`request`), and the strategy
+/// starts it once they are answered (`answered`).
+#[derive(Debug)]
 pub struct Rotator {
     series: Vec<OptionSeries>,
+    loading: Loading,
+}
+
+#[derive(Debug)]
+enum Loading {
+    /// Every contract is in the cache from the start, at the `ts_init` the set rule counts it from.
+    Registered,
+    /// The contracts are asked of the venue's live definitions client.
+    Requested(Listing),
+}
+
+/// What a live rotator knows of its contracts' listing and of its definitions requests.
+#[derive(Debug, Default)]
+struct Listing {
+    /// The refresh each contract counts from: the latest at the start for those the start's
+    /// answers bring, else the first after the alert that finds it in the cache.
+    listed: RefCell<HashMap<InstrumentId, UnixNanos>>,
+    /// The start's requests not answered yet, with the series each asks for.
+    starting: RefCell<Vec<(UUID4, OptionSeries)>>,
+    /// The refreshes' requests not answered yet, with the series each asks for.
+    refreshing: RefCell<Vec<(UUID4, OptionSeries)>>,
 }
 
 /// A change of the sets of a strategy's option series, at one time.
@@ -79,31 +126,140 @@ impl Rotator {
     /// Returns a rotator for a backtest or a dataset run, of `series`, each once.
     #[must_use]
     pub fn replayed(series: Vec<OptionSeries>) -> Self {
-        let mut unique: Vec<OptionSeries> = Vec::new();
-        for series in series {
-            if !unique.contains(&series) {
-                unique.push(series);
-            }
+        Self {
+            series: unique(series),
+            loading: Loading::Registered,
         }
-        Self { series: unique }
+    }
+
+    /// Returns a rotator for a live run, of `series`, each once, that asks for their definitions
+    /// (see `request`).
+    #[must_use]
+    pub fn live(series: Vec<OptionSeries>) -> Self {
+        Self {
+            series: unique(series),
+            loading: Loading::Requested(Listing::default()),
+        }
+    }
+
+    /// Asks for each series' definitions, if the rotator is live and reads any, of the client its
+    /// venue's row names (`venues::option_definitions`), and returns whether it asked.
+    ///
+    /// The strategy then starts once they are answered (`answered`), so the set at the start and
+    /// the warmup of its members are those of the contracts the client lists. The data engine puts
+    /// an answer's definitions in the cache before it hands the answer on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a series' venue's row names no live definitions source of options, or
+    /// a request fails.
+    pub fn request<A>(&self, actor: &mut A) -> anyhow::Result<bool>
+    where
+        A: DataActor + DataActorNative + Debug + 'static,
+    {
+        let Loading::Requested(listing) = &self.loading else {
+            return Ok(false);
+        };
+
+        for series in &self.series {
+            let id = request_definitions(actor, series)?;
+            listing.starting.borrow_mut().push((id, series.clone()));
+        }
+        Ok(!self.series.is_empty())
+    }
+
+    /// Reads `response`, from the strategy's `on_data_response`, and returns whether it is the
+    /// last answer to the start's requests (`request`).
+    ///
+    /// A refresh's failed answer is logged: its strikes join at a later refresh.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `response` answers a request of the start with a failure, naming the
+    /// series and the failure.
+    pub fn answered(&self, response: &DataResponseEnvelope) -> anyhow::Result<bool> {
+        let Loading::Requested(listing) = &self.loading else {
+            return Ok(false);
+        };
+        let id = *response.correlation_id();
+        let mut refreshing = listing.refreshing.borrow_mut();
+        if let Some(at) = refreshing.iter().position(|(of, _)| *of == id) {
+            let (_, series) = refreshing.remove(at);
+
+            if let Some(reason) = response.failure_reason() {
+                log::warn!(
+                    "the definitions of {series} were not refreshed, so strikes listed since \
+                     join at a later refresh: {reason}"
+                );
+            }
+            return Ok(false);
+        }
+        let mut starting = listing.starting.borrow_mut();
+        let Some(at) = starting.iter().position(|(of, _)| *of == id) else {
+            return Ok(false);
+        };
+        let (_, series) = starting.remove(at);
+
+        if let Some(reason) = response.failure_reason() {
+            anyhow::bail!(
+                "the definitions of {series} were not answered, so the strategy reads nothing: \
+                 {reason}"
+            );
+        }
+        Ok(starting.is_empty())
     }
 
     /// Returns the sets at `now`, each a change from an empty set, and sets the alert of the next
     /// change.
     ///
-    /// `now` is where the subscriptions start (`Subscriptions::start`).
+    /// `now` is where the subscriptions start (`Subscriptions::start`). Live, each contract in the
+    /// cache counts from the latest refresh, and the alert of the next refresh's request is set.
     ///
     /// # Errors
     ///
-    /// Returns an error if the clock refuses the alert.
+    /// Returns an error if:
+    /// - Live, a series names a product whose options in the cache are on another underlying, or
+    ///   the cache holds no contract of any of its products (`OptionSeries::unlisted`).
+    /// - The clock refuses an alert.
     pub fn start<A>(&self, actor: &mut A, now: Timestamp) -> anyhow::Result<Rotation>
     where
         A: DataActor + DataActorNative + Debug + 'static,
     {
+        if let Loading::Requested(listing) = &self.loading {
+            self.refuse_undefined(actor)?;
+            listing.list(&self.cached(actor), UnixNanos::from(latest_refresh(now)));
+            arm_definitions(actor, now)?;
+        }
         let contracts = self.contracts(actor);
         let rotation = self.rotation(&contracts, None, now);
         self.arm(actor, &contracts, now)?;
         Ok(rotation)
+    }
+
+    /// Refuses a series whose products' contracts in the cache are on another underlying, or that
+    /// the cache holds no contract of at all, which would read nothing; logs each product the
+    /// cache holds no contract of, as a weekly listed only some weeks, which joins once listed.
+    fn refuse_undefined<A: DataActor + DataActorNative>(&self, actor: &A) -> anyhow::Result<()> {
+        let cache = actor.cache();
+
+        for series in &self.series {
+            let unlisted = series
+                .unlisted(&cache.instruments(&series.underlying().venue, None))
+                .context("the definitions the live definitions client answered")?;
+            anyhow::ensure!(
+                unlisted.len() < series.products().len(),
+                "{series}: the live definitions client lists no contract of its products, so it \
+                 would read nothing"
+            );
+
+            for product in unlisted {
+                log::warn!(
+                    "{series}: the live definitions client lists no contract of {product} now; \
+                     its contracts join the set from the refresh after they are listed"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Handles `event` if it is a rotation alert.
@@ -126,22 +282,57 @@ impl Rotator {
     where
         A: DataActor + DataActorNative + Debug + 'static,
     {
-        let Some(time) = event
-            .name
-            .as_str()
-            .strip_prefix(ROTATION_ALERT)
-            .and_then(|time| time.parse::<Timestamp>().ok())
-        else {
+        let name = event.name.as_str();
+        if let Some(refresh) = alert_time(name, DEFINITIONS_ALERT) {
+            if let Loading::Requested(listing) = &self.loading {
+                for series in &self.series {
+                    let id = request_definitions(actor, series)?;
+                    listing.refreshing.borrow_mut().push((id, series.clone()));
+                }
+                arm_definitions(actor, refresh)?;
+            }
+            return Ok(None);
+        }
+        let Some(time) = alert_time(name, ROTATION_ALERT) else {
             return Ok(None);
         };
+
+        if let Loading::Requested(listing) = &self.loading {
+            listing.list(&self.cached(actor), UnixNanos::from(first_refresh(time)));
+        }
         let contracts = self.contracts(actor);
         let rotation = self.rotation(&contracts, Some(time - SignedDuration::from_nanos(1)), time);
         self.arm(actor, &contracts, time)?;
         Ok(Some(rotation))
     }
 
-    /// The contracts of each series in the actor's cache.
+    /// The contracts of each series in the actor's cache, as the set rule counts them: live, those
+    /// listed, each at the refresh it counts from, as its `ts_init`.
     fn contracts<A: DataActor + DataActorNative>(&self, actor: &A) -> Vec<Vec<OptionContract>> {
+        let cached = self.cached(actor);
+        let Loading::Requested(listing) = &self.loading else {
+            return cached;
+        };
+        let listed = listing.listed.borrow();
+        cached
+            .into_iter()
+            .map(|contracts| {
+                contracts
+                    .into_iter()
+                    .filter_map(|contract| {
+                        let ts_init = *listed.get(&contract.id)?;
+                        Some(OptionContract {
+                            ts_init,
+                            ..contract
+                        })
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The contracts of each series in the actor's cache, as their definitions stand.
+    fn cached<A: DataActor + DataActorNative>(&self, actor: &A) -> Vec<Vec<OptionContract>> {
         let cache = actor.cache();
         self.series
             .iter()
@@ -229,7 +420,8 @@ impl Rotator {
         reads
     }
 
-    /// Sets the alert of the first change of any series after `after`, if any.
+    /// Sets the alert of the first change of any series after `after`, if any, and live of the
+    /// first refresh after it, whose strikes the client lists then.
     fn arm<A>(
         &self,
         actor: &A,
@@ -239,11 +431,16 @@ impl Rotator {
     where
         A: DataActor + DataActorNative + Debug + 'static,
     {
+        let refresh = match self.loading {
+            Loading::Registered => None,
+            Loading::Requested(_) => Some(first_refresh(after + SignedDuration::from_nanos(1))),
+        };
         let next = self
             .series
             .iter()
             .zip(contracts)
             .filter_map(|(series, contracts)| next_change(series, contracts, after))
+            .chain(refresh.filter(|_| !self.series.is_empty()))
             .min();
         let Some(next) = next else {
             return Ok(());
@@ -255,6 +452,64 @@ impl Rotator {
             None,
         )
     }
+}
+
+impl Listing {
+    /// Lists each contract of `contracts` not listed yet as counting from `refresh`.
+    fn list(&self, contracts: &[Vec<OptionContract>], refresh: UnixNanos) {
+        let mut listed = self.listed.borrow_mut();
+        for contract in contracts.iter().flatten() {
+            listed.entry(contract.id).or_insert(refresh);
+        }
+    }
+}
+
+fn unique(series: Vec<OptionSeries>) -> Vec<OptionSeries> {
+    let mut unique: Vec<OptionSeries> = Vec::new();
+    for series in series {
+        if !unique.contains(&series) {
+            unique.push(series);
+        }
+    }
+    unique
+}
+
+/// Asks for the definitions of `series`' contracts, of the client its venue's row names.
+fn request_definitions<A>(actor: &mut A, series: &OptionSeries) -> anyhow::Result<UUID4>
+where
+    A: DataActor + DataActorNative + Debug + 'static,
+{
+    let (client, params) = venues::option_definitions(series)?;
+    actor.request_instruments(
+        Some(series.underlying().venue),
+        None,
+        None,
+        Some(client),
+        Some(params),
+    )
+}
+
+/// Sets the alert of the definitions' request `DEFINITIONS_LEAD` before the first refresh after
+/// `after` whose request is still to come.
+fn arm_definitions<A>(actor: &A, after: Timestamp) -> anyhow::Result<()>
+where
+    A: DataActor + DataActorNative + Debug + 'static,
+{
+    let mut refresh = first_refresh(after + SignedDuration::from_nanos(1));
+    if refresh - DEFINITIONS_LEAD <= actor.clock().utc_now() {
+        refresh += SignedDuration::from_hours(24);
+    }
+    actor.clock().set_time_alert(
+        &format!("{DEFINITIONS_ALERT}{refresh}"),
+        refresh - DEFINITIONS_LEAD,
+        None,
+        None,
+    )
+}
+
+/// The time in the name of an alert of `prefix`, if `name` is one.
+fn alert_time(name: &str, prefix: &str) -> Option<Timestamp> {
+    name.strip_prefix(prefix)?.parse().ok()
 }
 
 /// What `series` reads of `set`, in its data kind: the members, then the futures they sit on.

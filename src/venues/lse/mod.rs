@@ -43,6 +43,7 @@ use super::{BookFormat, DefinitionsSource, Row, databento::DatabentoHistory};
 use crate::{
     catalog::{FillData, NodeClient, NodeFill, missing, missing_custom},
     live::node::Clients,
+    option_series::OptionSeries,
     strategy::requirements::{CustomSlice, SeriesSlice},
 };
 
@@ -116,22 +117,34 @@ fn node_client(config: LseDataClientConfig) -> NodeClient {
     }
 }
 
-/// Returns the live node's clients for `instrument_ids`.
+/// Returns the live node's clients for `instrument_ids` and the option series `options`.
 ///
 /// This is the adapter's data client and no execution client, because LSE trades nothing.
 ///
-/// The client reads its keys when the node creates it:
-/// - The LSE key for `LSEDGE` and `OPRA`.
-/// - The CME key for `GLBX`.
+/// The client reads its keys when the node creates it, before anything connects, and its creation
+/// fails naming the key missing:
+/// - The LSE key for `LSEDGE` and `OPRA`, an `OPRA` option series' chain among them.
+/// - The CME key for `GLBX`, a `GLBX` option series' options among them.
 /// - The Nasdaq key for `XNAS`.
 ///
-/// The client is on no venue, so it takes the routes of the instruments' venues
-/// (`RoutingConfig::venues`) and is not the default (see `live::node::Clients`). A run can read
-/// only custom LSE rows and have no instrument. Then the client takes no route, and the series'
-/// subscription names it by client id (`venues::custom_data_client`).
-pub(super) fn live_clients(instrument_ids: &[InstrumentId]) -> Clients {
+/// Each option series' underlying is one of the client's option underlyings, so that it streams
+/// the contracts of the series' sets as they are subscribed: an `OPRA` underlying's chain is one
+/// of the subscriptions `connect` counts, and a `GLBX` underlying opens LSE's CME stream.
+///
+/// The client is on no venue, so it takes the routes of the instruments' and option series'
+/// venues (`RoutingConfig::venues`) and is not the default (see `live::node::Clients`). A run can
+/// read only custom LSE rows and have no instrument. Then the client takes no route, and the
+/// series' subscription names it by client id (`venues::custom_data_client`).
+pub(super) fn live_clients(instrument_ids: &[InstrumentId], options: &[OptionSeries]) -> Clients {
     let mut venues: Vec<String> = Vec::new();
-    for id in instrument_ids {
+    let mut underlyings: Vec<InstrumentId> = Vec::new();
+    for series in options {
+        if !underlyings.contains(&series.underlying()) {
+            underlyings.push(series.underlying());
+        }
+    }
+
+    for id in instrument_ids.iter().chain(&underlyings) {
         let venue = id.venue.to_string();
         if !venues.contains(&venue) {
             venues.push(venue);
@@ -142,6 +155,7 @@ pub(super) fn live_clients(instrument_ids: &[InstrumentId]) -> Clients {
         data_config: Box::new(
             LseDataClientConfig::builder()
                 .stream_ids(instrument_ids.to_vec())
+                .option_underlyings(underlyings)
                 .build(),
         ),
         data_routing: RoutingConfig {

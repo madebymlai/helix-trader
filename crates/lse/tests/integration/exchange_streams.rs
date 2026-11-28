@@ -40,8 +40,9 @@ use lse::{
         CME_API_KEY, CME_ESZ6_DOCUMENTED, CME_GCZ6_GCG7, CME_GCZ6_L2_DOCUMENTED,
         CME_GCZ6_L3_DOCUMENTED, CME_LEVEL_REQUIRED, CME_SYMBOL_UNAVAILABLE, ESZ26, GCZ26,
         MockExchangeStream, MockLse, NASDAQ_API_KEY, NASDAQ_NVDA_L1_DOCUMENTED,
-        NASDAQ_NVDA_L2_DOCUMENTED, NASDAQ_NVDA_L3_DOCUMENTED, NVDA, PAIRS_ESZ6, PAIRS_GCG7,
-        PAIRS_GCZ6, Reply, StreamAction, dbn_frames, esz26, frames, gcz26, held, nvda, sent,
+        NASDAQ_NVDA_L2_DOCUMENTED, NASDAQ_NVDA_L3_DOCUMENTED, NVDA, OGF27_P3500,
+        PAIRS_CME_OPTIONS_OGF7_P3500, PAIRS_ESZ6, PAIRS_GCG7, PAIRS_GCZ6, Reply, StreamAction,
+        StreamFrame, dbn_frames, esz26, frames, gcz26, held, nvda, ogf27_p3500, sent,
     },
 };
 use nautilus_common::{
@@ -531,6 +532,129 @@ async fn lse_s_refusal_of_the_subscription_fails_the_connect_with_its_reason() {
 
     let err = format!("{:#}", connected.unwrap_err());
     assert!(err.contains("1008 symbol unavailable: NGZ6"), "{err}");
+}
+
+fn gold_options_on_cme(lse: &MockLse, stream: &MockExchangeStream) -> LseDataClientConfig {
+    LseDataClientConfig::builder()
+        .cme_api_key(SecretString::from(CME_API_KEY))
+        .base_url_http(lse.url().to_string())
+        .base_url_ws_cme(stream.url().to_string())
+        .cme_calls_per_minute(NonZeroU32::new(6000).unwrap())
+        .option_underlyings(ids(&["GC.GLBX"]))
+        .build()
+}
+
+/// Synthetic: LSE's documented ESZ6 session under OGF7 P3500's name, LSE's documentation saying
+/// that Level 1 carries every CME option as it carries a future ("Contracts"), with the same
+/// records. Its prices fit the option's tick of 0.10 at two decimals.
+fn ogf7_p3500_session() -> Vec<StreamFrame> {
+    dbn_frames(&CME_ESZ6_DOCUMENTED.replace("ESZ6", "OGF7 P3500"))
+}
+
+/// An option of an underlying the config streams opens LSE's CME stream with no contract named at
+/// the start, is looked up in LSE's `cme_options` by its name and the expiry its definition gives,
+/// and is carried at Level 1 from its first subscription: its trade carries the record's aggressor
+/// side, a seller who took the bid, as its history's trades carry LSE's export's side.
+#[tokio::test]
+async fn an_option_of_an_underlying_streamed_is_looked_up_and_its_trades_carry_their_side() {
+    let lse = MockLse::start(vec![Reply::json(PAIRS_CME_OPTIONS_OGF7_P3500)]);
+    let stream = MockExchangeStream::cme(|_, _| sent(ogf7_p3500_session()));
+    let (mut client, connected, mut events) =
+        streaming_with(&gold_options_on_cme(&lse, &stream), vec![ogf27_p3500()]).await;
+    connected.unwrap();
+    assert_eq!(stream.received(), []);
+
+    client.subscribe_trades(trades_of(&[OGF27_P3500])).unwrap();
+
+    let Data::Trade(trade) = next(&mut events).await else {
+        panic!("not the trade")
+    };
+    assert_eq!(
+        made_at_nought(Data::Trade(trade)),
+        Data::Trade(TradeTick::new(
+            InstrumentId::from(OGF27_P3500),
+            Price::from("7012.75"),
+            Quantity::from(1),
+            AggressorSide::Sell,
+            TradeId::new("20542"),
+            UnixNanos::from(1_795_388_645_203_315_115),
+            UnixNanos::default(),
+        ))
+    );
+    assert_eq!(
+        stream.received(),
+        [(
+            0,
+            json!({"op": "subscribe", "symbols": ["OGF7 P3500"], "level": 1, "encoding": "dbn"})
+        )]
+    );
+    let lookups: Vec<_> = lse
+        .calls()
+        .iter()
+        .map(|call| {
+            (
+                call.param("market").map(ToString::to_string),
+                call.param("symbol").map(ToString::to_string),
+                call.api_key.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lookups,
+        [(
+            Some("cme_options".to_string()),
+            Some("OGF7 P3500".to_string()),
+            Some(CME_API_KEY.to_string())
+        )]
+    );
+}
+
+#[tokio::test]
+async fn an_option_s_book_is_refused_naming_level_1_unasked() {
+    let lse = MockLse::start(vec![]);
+    let stream = MockExchangeStream::cme(|_, _| sent(ogf7_p3500_session()));
+    let (mut client, connected, _events) =
+        streaming_with(&gold_options_on_cme(&lse, &stream), vec![ogf27_p3500()]).await;
+    connected.unwrap();
+
+    let err = client
+        .subscribe_book_depth(depth_of(&[OGF27_P3500], 10))
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        err.contains(OGF27_P3500) && err.contains("Level 1"),
+        "{err}"
+    );
+    assert!(lse.calls().is_empty());
+    assert_eq!(stream.received(), []);
+}
+
+#[rstest]
+fn the_options_of_an_underlying_on_cme_need_the_cme_key_from_the_client_s_creation() {
+    let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let config = LseDataClientConfig::builder()
+        .api_key(SecretString::from("lse-test-key-0123456789"))
+        .option_underlyings(ids(&["GC.GLBX"]))
+        .build();
+    let factory = LseDataClientFactory::new();
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+
+    let Err(e) = factory.create(
+        factory.name(),
+        &config,
+        Rc::new(RefCell::new(Cache::default())).into(),
+        clock,
+    ) else {
+        panic!("created");
+    };
+
+    let err = format!("{e:#}");
+    assert!(
+        err.contains("GC.GLBX") && err.contains("LSE_CME_API_KEY"),
+        "{err}"
+    );
 }
 
 /// ESZ6 of 2016 was delisted on 16 December 2016 (`PAIRS_ESZ6`). LSE's CME stream takes a contract
