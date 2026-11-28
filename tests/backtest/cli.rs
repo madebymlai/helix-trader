@@ -405,7 +405,6 @@ fn option_flow_reading(products: &str) -> String {
 [data]
 series = [
   {{ data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = {{ step = 1, aggregation = "HOUR", price_type = "MID" }} }},
-  {{ data = "trades", instrument_id = "GC.GLBX" }},
   {{ data = "trades", option_underlying = "GC.GLBX", products = {products}, expiries = 2 }},
 ]
 warmup = "48h"

@@ -9,6 +9,7 @@ Released on TBD (UTC).
 - Added `EventTimes`, the times an edge event filter records, so live keeps an event that a later one read before a late decision callback would replace
 - Added the example strategy `model_cross`: `model_ema` with an event filter, a cross of the simple averages of Nautilus' MACD (`config/model_cross.toml`)
 - Added option series to `[data] series`, `{ data, option_underlying, products, expiries }`, replayed by a backtest and a dataset run on GLBX and OPRA
+- Added the dated futures an option series on a futures root sits on to what it reads, so Nautilus' cache holds each underlying's price
 - Added `OptionSetHandler`, a feature's reset hook at each change of an option series' set, and `TickRule`, signing trades that carry no aggressor side
 - Added CME Globex options to LSE's history: a `GLBX` option (`OGF27 P3500.GLBX`) is found in LSE's `cme_options` by name, right and expiry
 - Added LSE's aggressor side to the trades of `GLBX` options; trades LSE gives no side keep none
@@ -21,6 +22,7 @@ Released on TBD (UTC).
 - Changed `ModelHandle::decide` to take the decision timer's `TimeEvent` and decide at its scheduled time; pass it the event `on_time_event` gets
 - Changed a model target ATR without `bar_interval` to be refused on a decision interval under one minute; set its `bar_interval`
 - Changed `Backtest` and `DataRequirements` to take `options` and `Series` to have `Options`; set `options: vec![]` where no option series is read
+- Changed `Subscriptions::roll` to take what the option series read, kept on the pre contract; pass `Rotator::reads`, or `&[]` with no option series
 
 ### Fixes
 

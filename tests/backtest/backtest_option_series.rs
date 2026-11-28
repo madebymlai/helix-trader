@@ -43,13 +43,14 @@ use nautilus_indicators::indicator::Indicator;
 use nautilus_model::{
     data::{NautilusDataType, TradeTick},
     enums::{AggressorSide, AssetClass, OptionKind},
-    identifiers::{InstrumentId, TradeId},
-    instruments::{Instrument, InstrumentAny, OptionContract},
+    identifiers::{InstrumentId, Symbol, TradeId},
+    instruments::{Instrument, InstrumentAny, OptionContract, stubs::futures_contract_es},
     types::{Currency, Price, Quantity},
 };
 use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 use rstest::rstest;
 use serde::{Deserialize, Serialize};
+use ustr::Ustr;
 
 use crate::common::{
     dataset::{self, probe_reading},
@@ -64,6 +65,8 @@ const OG1F27_LATE: &str = "OG1F27 C3800.GLBX";
 const OGG27_C: &str = "OGG27 C3700.GLBX";
 const SPXW: &str = "SPXW  261229C06000000.OPRA";
 const SPXW_JAN: &str = "SPXW  270115C06000000.OPRA";
+const GCG27: &str = "GCG27.GLBX";
+const GCJ27: &str = "GCJ27.GLBX";
 
 const OGF27: &str = "2026-12-28T18:30:00Z";
 const OG1F27: &str = "2026-12-30T18:30:00Z";
@@ -116,8 +119,22 @@ fn option(id: &str, underlying: &str, strike: &str, expiry: &str, known: &str) -
     )
 }
 
+/// A dated future of GC, as the option series reads the futures its members sit on.
+fn future(id: &str, expiry: &str) -> InstrumentAny {
+    let mut future = futures_contract_es(
+        Some(UnixNanos::from(ts("2025-02-27T00:00:00Z"))),
+        Some(UnixNanos::from(ts(expiry))),
+    );
+    future.id = InstrumentId::from(id);
+    future.raw_symbol = Symbol::from(id.split('.').next().unwrap());
+    future.underlying = Ustr::from("GC");
+    InstrumentAny::FuturesContract(future)
+}
+
 fn definitions() -> Vec<InstrumentAny> {
     vec![
+        future(GCG27, "2027-02-24T19:30:00Z"),
+        future(GCJ27, "2027-04-28T17:30:00Z"),
         option(OGF27_C, "GCG27", "3700.0", OGF27, LISTED),
         option(OGF27_P, "GCG27", "3700.0", OGF27, LISTED),
         option(OG1F27_C, "GCG27", "3700.0", OG1F27, LISTED),

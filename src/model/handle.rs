@@ -498,7 +498,8 @@ impl ModelHandle {
         S: DataActor + DataActorNative + Debug + 'static,
     {
         if let Some(roll) = self.roller.on_time_event(strategy, event)? {
-            self.subscriptions.roll(strategy, &roll);
+            let options = self.rotator.reads(strategy, roll.time);
+            self.subscriptions.roll(strategy, &roll, &options);
             self.features.roll(&roll);
         }
 

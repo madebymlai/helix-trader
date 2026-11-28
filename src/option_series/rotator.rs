@@ -41,7 +41,8 @@ pub struct Rotator {
 /// A change of the sets of a strategy's option series, at one time.
 ///
 /// It holds each series whose set changed, and the contracts to subscribe to and to drop across
-/// every series: a contract leaving one series' set while another's holds it stays read.
+/// every series, the futures the members sit on among them: a contract leaving one series' set
+/// while another's holds it stays read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rotation {
     /// The time the sets are those of.
@@ -177,8 +178,8 @@ impl Rotator {
                 set_at(series, contracts, before)
             });
             let set = set_at(series, contracts, time);
-            read_before.extend(was.members().iter().map(|&id| (series.data().clone(), id)));
-            read_now.extend(set.members().iter().map(|&id| (series.data().clone(), id)));
+            read_before.extend(read(series, &was));
+            read_now.extend(read(series, &set));
             if set == was {
                 continue;
             }
@@ -207,6 +208,27 @@ impl Rotator {
         }
     }
 
+    /// The data kinds and contracts the series read at `time`: their sets' members and the
+    /// futures those sit on.
+    ///
+    /// A roll keeps a contract subscribed that these hold (`Subscriptions::roll`).
+    pub fn reads<A>(&self, actor: &A, time: Timestamp) -> Vec<(NautilusDataType, InstrumentId)>
+    where
+        A: DataActor + DataActorNative,
+    {
+        let contracts = self.contracts(actor);
+        let mut reads = Vec::new();
+
+        for (series, contracts) in self.series.iter().zip(&contracts) {
+            for read in read(series, &set_at(series, contracts, time)) {
+                if !reads.contains(&read) {
+                    reads.push(read);
+                }
+            }
+        }
+        reads
+    }
+
     /// Sets the alert of the first change of any series after `after`, if any.
     fn arm<A>(
         &self,
@@ -233,4 +255,13 @@ impl Rotator {
             None,
         )
     }
+}
+
+/// What `series` reads of `set`, in its data kind: the members, then the futures they sit on.
+fn read(series: &OptionSeries, set: &OptionSet) -> Vec<(NautilusDataType, InstrumentId)> {
+    set.members()
+        .iter()
+        .chain(set.underlyings())
+        .map(|&id| (series.data().clone(), id))
+        .collect()
 }
