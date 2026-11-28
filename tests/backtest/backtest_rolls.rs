@@ -183,6 +183,7 @@ impl DataActor for RollProbe {
             InstrumentId::from(id),
             data.data.ts_init(),
         ));
+
         if let Subscribe::Featured(_, _, features) = &self.subscribe {
             self.record(Got::Read(features.values()));
         }

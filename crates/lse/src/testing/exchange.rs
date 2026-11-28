@@ -371,8 +371,10 @@ impl MockExchangeStream {
         );
         let (open_log, beside_log) = (Arc::clone(&open), Arc::clone(&open_beside));
         let script = Arc::new(Mutex::new(script));
+
         std::thread::spawn(move || {
             let mut connection = 0;
+
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let (log, key_log, script, release) = (
@@ -395,6 +397,7 @@ impl MockExchangeStream {
                             .map(ToString::to_string);
                         let known = key.as_deref() == Some(api_key);
                         key_log.lock().expect("not poisoned").push(key);
+
                         if known {
                             Ok(response)
                         } else {
@@ -434,6 +437,7 @@ impl MockExchangeStream {
                         log.lock()
                             .expect("not poisoned")
                             .push((this, frame.clone()));
+
                         if answered {
                             continue;
                         }
