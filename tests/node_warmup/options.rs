@@ -708,3 +708,47 @@ fn a_set_past_the_contracts_its_live_data_streams_at_once_stops_the_node_unread(
     );
     assert!(ran.asked.trades.is_empty() && ran.asked.subscribed.is_empty());
 }
+
+/// The front expiry's call and put and GCG27 are three contracts at Level 1, which a plan of
+/// three holds at the start; the next expiry's three strikes and GCJ27 are four, so at the front
+/// expiry's rotation the handle stops the node naming the four and the three and the plan, and
+/// subscribes none of the next expiry's contracts.
+#[rstest]
+fn a_set_grown_past_the_contracts_its_live_data_streams_at_once_stops_the_node_at_the_rotation() {
+    let limits = StreamLimits::new(vec![StreamLimit::new(
+        Venue::new("GLBX"),
+        vec![NautilusDataType::QuoteTick, NautilusDataType::TradeTick],
+        3,
+        "a plan of three",
+    )]);
+
+    let ran = run_answering(
+        |front, next| {
+            vec![
+                option("OGF27 C3700.GLBX", "GCG27", front),
+                option("OGF27 P3700.GLBX", "GCG27", front),
+                option("OGG27 C3700.GLBX", "GCJ27", next),
+                option("OGG27 P3700.GLBX", "GCJ27", next),
+                option("OGG27 C3800.GLBX", "GCJ27", next),
+                future("GCG27.GLBX", next),
+                future("GCJ27.GLBX", UnixNanos::from(next.as_u64() + DAY_NS)),
+            ]
+        },
+        None,
+        limits,
+    );
+
+    let failure = ran.shutdowns.first().expect("a shutdown");
+    let numbers: Vec<&str> = failure
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .collect();
+    assert!(
+        numbers.contains(&"4") && numbers.contains(&"3") && failure.contains("a plan of three"),
+        "{failure}"
+    );
+    assert_eq!(
+        ran.asked.subscribed,
+        ids(&["OGF27 C3700.GLBX", "OGF27 P3700.GLBX", "GCG27.GLBX"])
+    );
+}
