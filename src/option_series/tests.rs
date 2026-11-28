@@ -757,6 +757,24 @@ mod live {
         assert_eq!(run.requests().len(), 15, "a request before each midnight");
     }
 
+    /// A model strategy reading no option series has a live rotator of none, which asks for no
+    /// definitions and sets no alert, of a refresh or of a change.
+    #[rstest]
+    fn a_live_rotator_of_no_series_asks_nothing_and_sets_no_alert() {
+        let rotator = Rotator::live(vec![]);
+        let mut run = Run::at("2026-12-14T12:00:00Z");
+
+        let requested = rotator.request(&mut run.probe).unwrap();
+        let rotation = rotator
+            .start(&mut run.probe, at("2026-12-14T12:00:00Z"))
+            .unwrap();
+
+        assert!(!requested);
+        assert!(rotation.changes.is_empty() && rotation.joined().is_empty());
+        assert_eq!(run.probe.clock().timer_names(), Vec::<&str>::new());
+        assert!(run.requests().is_empty());
+    }
+
     /// A weekly is listed only some weeks: a product the client lists no contract of now is
     /// passed over until it is, but a series of which it lists none reads nothing and is refused.
     #[rstest]

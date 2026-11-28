@@ -213,7 +213,8 @@ impl Rotator {
     /// change.
     ///
     /// `now` is where the subscriptions start (`Subscriptions::start`). Live, each contract in the
-    /// cache counts from the latest refresh, and the alert of the next refresh's request is set.
+    /// cache counts from the latest refresh, and the alert of the next refresh's request is set if
+    /// the rotator reads any series.
     ///
     /// # Errors
     ///
@@ -225,7 +226,9 @@ impl Rotator {
     where
         A: DataActor + DataActorNative + Debug + 'static,
     {
-        if let Loading::Requested(listing) = &self.loading {
+        if let Loading::Requested(listing) = &self.loading
+            && !self.series.is_empty()
+        {
             self.refuse_undefined(actor)?;
             listing.list(&self.cached(actor), UnixNanos::from(latest_refresh(now)));
             arm_definitions(actor, now)?;
