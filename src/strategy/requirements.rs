@@ -371,8 +371,9 @@ impl DataRequirements {
     /// Returns the slices of the contracts of each option series over `[start, end]`, in its data
     /// kind, from the option definitions `catalog` stores.
     ///
-    /// The set at each time comes from those definitions (`option_series::slices`), each known
-    /// from its `ts_init`, as a backtest's cache then holds it.
+    /// The set at each time comes from those definitions (`option_series::slices`), each contract
+    /// known from its earliest definition's `ts_init` (`OptionSeries::defined`), as a backtest's
+    /// cache then holds it.
     ///
     /// # Errors
     ///

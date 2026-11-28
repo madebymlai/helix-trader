@@ -405,32 +405,56 @@ fn traded(id: &str, side: AggressorSide) -> Seen {
 /// call's trade stamped at OGF27's expiry comes after the change at that instant.
 #[rstest]
 fn a_feature_reads_each_trade_of_the_sets_once_told_of_each_change() {
-    use AggressorSide::{Buy, NoAggressor, Sell};
-
     let (_, seen) = run(&[gold(), spxw()], definitions()).unwrap();
 
-    assert_eq!(
-        seen,
-        [
-            set("GC.GLBX", &[(OGF27_C, "3700.0"), (OGF27_P, "3700.0")], &[]),
-            set("SPXW.OPRA", &[(SPXW, "6000.00")], &[]),
-            traded(OGF27_C, Buy),
-            traded(OGF27_P, Sell),
-            traded(SPXW, NoAggressor),
-            traded(SPXW, NoAggressor),
-            set("GC.GLBX", &[(OG1F27_C, "3700.0")], &[OGF27_C, OGF27_P]),
-            traded(OG1F27_C, Sell),
-            set("GC.GLBX", &[(OG1F27_LATE, "3800.0")], &[]),
-            traded(OG1F27_LATE, Buy),
-            traded(SPXW, NoAggressor),
-            set("SPXW.OPRA", &[(SPXW_JAN, "6000.00")], &[SPXW]),
-            traded(OG1F27_C, Sell),
-            traded(SPXW_JAN, NoAggressor),
-            traded(SPXW_JAN, NoAggressor),
-            set("GC.GLBX", &[(OGG27_C, "3700.0")], &[OG1F27_C, OG1F27_LATE]),
-            traded(OGG27_C, Buy),
-        ]
+    assert_eq!(seen, seen_of_gold_and_spxw());
+}
+
+/// A contract stored with a later definition beside its first, as a fill of a later window then
+/// of an earlier one stores it, counts from its first: OG1F27's 3800 call still joins at the
+/// midnight after its listing, with its trade at 03:00 on the 29th.
+#[rstest]
+fn a_contract_defined_again_later_counts_from_its_first_definition() {
+    let defined_again = option(
+        OG1F27_LATE,
+        "GCG27",
+        "3800.0",
+        OG1F27,
+        "2026-12-29T06:30:00Z",
     );
+
+    let (_, seen) = run(
+        &[gold(), spxw()],
+        [definitions(), vec![defined_again]].concat(),
+    )
+    .unwrap();
+
+    assert_eq!(seen, seen_of_gold_and_spxw());
+}
+
+/// What the feature on gold's and SPXW's series sees of the catalog of `definitions`.
+fn seen_of_gold_and_spxw() -> Vec<Seen> {
+    use AggressorSide::{Buy, NoAggressor, Sell};
+
+    vec![
+        set("GC.GLBX", &[(OGF27_C, "3700.0"), (OGF27_P, "3700.0")], &[]),
+        set("SPXW.OPRA", &[(SPXW, "6000.00")], &[]),
+        traded(OGF27_C, Buy),
+        traded(OGF27_P, Sell),
+        traded(SPXW, NoAggressor),
+        traded(SPXW, NoAggressor),
+        set("GC.GLBX", &[(OG1F27_C, "3700.0")], &[OGF27_C, OGF27_P]),
+        traded(OG1F27_C, Sell),
+        set("GC.GLBX", &[(OG1F27_LATE, "3800.0")], &[]),
+        traded(OG1F27_LATE, Buy),
+        traded(SPXW, NoAggressor),
+        set("SPXW.OPRA", &[(SPXW_JAN, "6000.00")], &[SPXW]),
+        traded(OG1F27_C, Sell),
+        traded(SPXW_JAN, NoAggressor),
+        traded(SPXW_JAN, NoAggressor),
+        set("GC.GLBX", &[(OGG27_C, "3700.0")], &[OG1F27_C, OG1F27_LATE]),
+        traded(OGG27_C, Buy),
+    ]
 }
 
 /// The flow is GLBX's volume by its sides and OPRA's by the tick rule: SPXW's second trade is up,

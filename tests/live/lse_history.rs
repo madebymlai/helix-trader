@@ -28,7 +28,8 @@
 //! environment or `.env`. The free LSE key serves the derived series, the bond yield and the
 //! option. It counts exports against its rows a day. CME Group Lite+ serves Level 1 of the CME
 //! contract and options. Databento charges about $0.000001 for the CME definition, $0.000001 for
-//! the CME option's, $0.00014 for OG3's options of a day and $0.000002 for the US option's.
+//! the CME option's, $0.00014 for each day of OG3's options, the day before the window among
+//! them, and $0.000002 for the US option's.
 //!
 //! The test is gated like `okx_demo.rs`, by `NAUTILUS_LSE_RUN=1` in the shell. Run it with:
 //!
@@ -408,16 +409,10 @@ async fn a_day_of_a_gc_contract_s_trades_and_quotes_fills_from_lse_its_definitio
     assert!(!trades.is_empty() && !quotes.is_empty());
     assert!(
         trades.iter().all(|t| (from..=to).contains(&t.ts_event)
+            && t.aggressor_side == AggressorSide::NoAggressor
             && t.price.precision == definition.price_precision),
-        "a trade outside the day or off the definition's precision"
+        "a trade outside the day, with a side or off the definition's precision"
     );
-
-    for side in [AggressorSide::Buy, AggressorSide::Sell] {
-        assert!(
-            trades.iter().any(|t| t.aggressor_side == side),
-            "no trade of LSE's side {side}"
-        );
-    }
     assert!(
         quotes
             .iter()

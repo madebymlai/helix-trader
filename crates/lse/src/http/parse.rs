@@ -38,9 +38,11 @@ use crate::types::LseRow;
 
 const TRADE: &str = "trade";
 
-/// Returns the trades of a tick slice (`time, price, size, kind`).
+/// Returns the trades of a tick slice or of a trades export (`time, price, size, kind`), with no
+/// aggressor side.
 ///
-/// A trade has no aggressor side, because a tick slice records none. It has an id of its own
+/// A tick slice records no side. A CME contract's or a Nasdaq stock's trades export records one,
+/// which is not read, as LSE's CME and Nasdaq streams give none live. A trade has an id of its own
 /// (`trade_id`).
 ///
 /// # Errors
@@ -63,7 +65,8 @@ pub fn parse_trade_slice(
     )
 }
 
-/// Returns the trades of an exchange's trades export (`time, price, size, kind, aggressor`).
+/// Returns the trades of an exchange's trades export (`time, price, size, kind, aggressor`), as a
+/// CME option's are read.
 ///
 /// A trade carries the aggressor side LSE records, the side that took the resting order as the
 /// exchange reports it: `buy`, `sell`, or `unknown` where the exchange gives none, which is no
@@ -1625,10 +1628,9 @@ mod tests {
         assert_eq!(quotes[0].bid_price.precision, 2);
     }
 
-    /// LSE's capture records 24 trades bought and 14 sold, the first sold, the last bought.
     #[rstest]
-    fn a_cme_contract_s_trades_carry_the_aggressor_side_lse_records() {
-        let trades = parse_trades(Bytes::from_static(GCZ26_TRADES), gcz26(), 2, 0).unwrap();
+    fn a_cme_contract_s_trades_are_read_as_a_tick_slice_is() {
+        let trades = parse_trade_slice(Bytes::from_static(GCZ26_TRADES), gcz26(), 2, 0).unwrap();
 
         assert_eq!(trades.len(), 38);
         let row = |t: &TradeTick| (t.ts_event, t.price, t.size, t.aggressor_side);
@@ -1638,7 +1640,7 @@ mod tests {
                 on_the_12th(1_794_493_800_001_418_191),
                 Price::from("3908.10"),
                 Quantity::from(1),
-                AggressorSide::Sell
+                AggressorSide::NoAggressor
             )
         );
         assert_eq!(
@@ -1647,20 +1649,15 @@ mod tests {
                 on_the_12th(1_794_493_800_985_967_727),
                 Price::from("3909.00"),
                 Quantity::from(1),
-                AggressorSide::Buy
+                AggressorSide::NoAggressor
             )
-        );
-        let sides = |side| trades.iter().filter(|t| t.aggressor_side == side).count();
-        assert_eq!(
-            (sides(AggressorSide::Buy), sides(AggressorSide::Sell)),
-            (24, 14)
         );
         let ids: HashSet<_> = trades.iter().map(|t| t.trade_id).collect();
         assert_eq!(ids.len(), 38);
     }
 
     /// LSE's docs give an exchange's trades three sides: buy, sell, or unknown where the exchange
-    /// gives none (`NVDA_TRADES`, built so).
+    /// gives none. `NVDA_TRADES` is built with all three, so it stands in for an option's export.
     #[rstest]
     fn an_exchange_trade_of_unknown_side_has_no_aggressor() {
         let trades = parse_trades(Bytes::from_static(NVDA_TRADES), nvda(), 2, 0).unwrap();

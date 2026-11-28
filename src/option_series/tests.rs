@@ -383,9 +383,11 @@ fn a_product_code_with_whitespace_is_refused() {
     assert!(OptionProduct::new("").is_err());
 }
 
-/// A backtest's cache holds a contract's latest definition, so the set counts it from that one.
+/// A contract counts from its earliest definition, whichever a source stored first. A backtest's
+/// cache holds that one: Nautilus registers a contract's definitions in `ts_init` order and keeps
+/// the first of those alike but for their times (`BacktestEngine::add_instrument`).
 #[rstest]
-fn a_contract_defined_twice_is_read_once_as_its_latest_definition() {
+fn a_contract_defined_twice_is_read_once_as_its_earliest_definition() {
     let earlier = option("OGG27 C3800.GLBX", "GCJ27", OGG27, LISTED);
     let later = option("OGG27 C3800.GLBX", "GCJ27", OGG27, LATE);
 
@@ -401,7 +403,7 @@ fn a_contract_defined_twice_is_read_once_as_its_latest_definition() {
         read,
         [(
             InstrumentId::from("OGG27 C3800.GLBX"),
-            UnixNanos::from(at(LATE))
+            UnixNanos::from(at(LISTED))
         )]
     );
 }
