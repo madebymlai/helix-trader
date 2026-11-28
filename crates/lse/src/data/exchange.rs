@@ -710,19 +710,20 @@ impl ExchangeStreams {
     /// connection (see `ExchangeSubscriber::unsubscribe`). It carries the contract until then. A
     /// subscription whose contract is still looked up ends there, so the stream never carries it,
     /// and one of an option LSE lists no listing of, which it never carried, ends with nothing to
-    /// do.
+    /// do, as does one of a contract not named yet while another kind of it is looked up: its
+    /// lookup missed, and the other's, which found it, names it for that kind alone.
     ///
     /// # Errors
     ///
     /// Returns an error if `id` is not subscribed.
     pub(super) fn unsubscribe(&self, id: InstrumentId, kind: StreamKind) -> anyhow::Result<()> {
-        if self
-            .looking_up
-            .lock()
-            .expect("not poisoned")
-            .remove(&(id, kind))
-            || self.listings.is_unlisted(&id)
-        {
+        let pending = {
+            let mut looking_up = self.looking_up.lock().expect("not poisoned");
+            looking_up.remove(&(id, kind))
+                || (!self.names.contains_key(&id) && looking_up.iter().any(|(of, _)| *of == id))
+        };
+
+        if pending || self.listings.is_unlisted(&id) {
             return Ok(());
         }
         let symbol = self
