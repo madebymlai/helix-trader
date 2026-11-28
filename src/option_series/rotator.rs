@@ -47,6 +47,21 @@ const DEFINITIONS_ALERT: &str = "OPTION_DEFINITIONS@";
 /// after the refresh joins at the next one.
 pub const DEFINITIONS_LEAD: SignedDuration = SignedDuration::from_mins(15);
 
+/// The window of expiries a live rotator first asks a series' definitions over, an expiry, and
+/// the next, `EXPIRY_SPACING` each: a monthly product lists one within it.
+const EXPIRY_SPACING: SignedDuration = SignedDuration::from_hours(35 * 24);
+
+/// The widest window of expiries a live rotator asks a series' definitions over (`answered`).
+const WIDEST_WINDOW: SignedDuration = SignedDuration::from_hours(366 * 24);
+
+/// Returns the window of expiries a live rotator first asks `series`' definitions over: one
+/// `EXPIRY_SPACING` for each expiry the set reads and one for the next, which joins as the front
+/// one ends.
+#[must_use]
+pub fn first_window(series: &OptionSeries) -> SignedDuration {
+    EXPIRY_SPACING * i32::try_from(series.expiries().get() + 1).unwrap_or(i32::MAX)
+}
+
 /// Rotates the option series of a strategy through their sets (see `set_at`).
 ///
 /// The strategy owns the rotator. It starts it in `on_start` and hands it time events in
@@ -79,10 +94,18 @@ struct Listing {
     /// The refresh each contract counts from: the latest at the start for those the start's
     /// answers bring, else the first after the alert that finds it in the cache.
     listed: RefCell<HashMap<InstrumentId, UnixNanos>>,
-    /// The start's requests not answered yet, with the series each asks for.
-    starting: RefCell<Vec<(UUID4, OptionSeries)>>,
-    /// The refreshes' requests not answered yet, with the series each asks for.
-    refreshing: RefCell<Vec<(UUID4, OptionSeries)>>,
+    /// The start's requests not answered yet.
+    starting: RefCell<Vec<Pending>>,
+    /// The refreshes' requests not answered yet.
+    refreshing: RefCell<Vec<Pending>>,
+}
+
+/// A definitions request not answered yet: the series it asks for, over the window of expiries.
+#[derive(Debug)]
+struct Pending {
+    id: UUID4,
+    series: OptionSeries,
+    window: SignedDuration,
 }
 
 /// A change of the sets of a strategy's option series, at one time.
@@ -162,8 +185,8 @@ impl Rotator {
         };
 
         for series in &self.series {
-            let id = request_definitions(actor, series)?;
-            listing.starting.borrow_mut().push((id, series.clone()));
+            let pending = request_definitions(actor, series, first_window(series))?;
+            listing.starting.borrow_mut().push(pending);
         }
         Ok(!self.series.is_empty())
     }
@@ -171,49 +194,113 @@ impl Rotator {
     /// Reads `response`, from the strategy's `on_data_response`, and returns whether it is the
     /// last answer to the start's requests (`request`).
     ///
-    /// A refresh's failed answer is logged: its strikes join at a later refresh.
+    /// An answer must list, within its window, the expiries the series' set reads and the next,
+    /// which joins as the front one ends, so the set is a backtest's at the start and at each
+    /// rotation: a product listing less often than monthly lists fewer within the first window.
+    /// The cache holding fewer, the series is asked again over twice the window, up to
+    /// `WIDEST_WINDOW`, past which the answer is read as it is, which is logged. A refresh's
+    /// failed answer is logged: its strikes join at a later refresh.
     ///
     /// # Errors
     ///
     /// Returns an error if `response` answers a request of the start with a failure, naming the
-    /// series and the failure.
-    pub fn answered(&self, response: &DataResponseEnvelope) -> anyhow::Result<bool> {
+    /// series and the failure, or a request over a wider window fails.
+    pub fn answered<A>(
+        &self,
+        actor: &mut A,
+        response: &DataResponseEnvelope,
+    ) -> anyhow::Result<bool>
+    where
+        A: DataActor + DataActorNative + Debug + 'static,
+    {
         let Loading::Requested(listing) = &self.loading else {
             return Ok(false);
         };
         let id = *response.correlation_id();
-        let mut refreshing = listing.refreshing.borrow_mut();
-        if let Some(at) = refreshing.iter().position(|(of, _)| *of == id) {
-            let (_, series) = refreshing.remove(at);
+        let refreshed = {
+            let mut refreshing = listing.refreshing.borrow_mut();
+            let at = refreshing.iter().position(|pending| pending.id == id);
+            at.map(|at| refreshing.remove(at))
+        };
 
+        if let Some(pending) = refreshed {
             if let Some(reason) = response.failure_reason() {
                 log::warn!(
-                    "the definitions of {series} were not refreshed, so strikes listed since \
-                     join at a later refresh: {reason}"
+                    "the definitions of {} were not refreshed, so strikes listed since join at a \
+                     later refresh: {reason}",
+                    pending.series
                 );
+            } else if let Some(window) = self.wider(actor, &pending) {
+                let pending = request_definitions(actor, &pending.series, window)?;
+                listing.refreshing.borrow_mut().push(pending);
             }
             return Ok(false);
         }
-        let mut starting = listing.starting.borrow_mut();
-        let Some(at) = starting.iter().position(|(of, _)| *of == id) else {
+        let started = {
+            let mut starting = listing.starting.borrow_mut();
+            let at = starting.iter().position(|pending| pending.id == id);
+            at.map(|at| starting.remove(at))
+        };
+        let Some(pending) = started else {
             return Ok(false);
         };
-        let (_, series) = starting.remove(at);
 
         if let Some(reason) = response.failure_reason() {
             anyhow::bail!(
-                "the definitions of {series} were not answered, so the strategy reads nothing: \
-                 {reason}"
+                "the definitions of {} were not answered, so the strategy reads nothing: {reason}",
+                pending.series
             );
         }
-        Ok(starting.is_empty())
+
+        if let Some(window) = self.wider(actor, &pending) {
+            let pending = request_definitions(actor, &pending.series, window)?;
+            listing.starting.borrow_mut().push(pending);
+            return Ok(false);
+        }
+        Ok(listing.starting.borrow().is_empty())
+    }
+
+    /// Returns the window to ask `pending`'s series again over, twice its own up to
+    /// `WIDEST_WINDOW`, if the cache holds fewer of the series' expiries within it than the set
+    /// reads and the next; logs a series reading fewer within `WIDEST_WINDOW`.
+    fn wider<A: DataActor + DataActorNative>(
+        &self,
+        actor: &A,
+        pending: &Pending,
+    ) -> Option<SignedDuration> {
+        let series = &pending.series;
+        let now = UnixNanos::from(actor.clock().utc_now());
+        let end = UnixNanos::from(actor.clock().utc_now() + pending.window);
+        let expiries: BTreeSet<UnixNanos> = self
+            .cached_of(actor, series)
+            .into_iter()
+            .map(|contract| contract.expiration_ns)
+            .filter(|&expiry| now < expiry && expiry <= end)
+            .collect();
+        let wanted = series.expiries().get() + 1;
+
+        if expiries.len() >= wanted {
+            return None;
+        }
+
+        if pending.window >= WIDEST_WINDOW {
+            log::warn!(
+                "{series}: the live definitions client lists {} expiries within {:#}, fewer than \
+                 the {wanted} its set reads with the next, so it reads fewer than a backtest",
+                expiries.len(),
+                pending.window
+            );
+            return None;
+        }
+        Some((pending.window * 2).min(WIDEST_WINDOW))
     }
 
     /// Returns the sets at `now`, each a change from an empty set, and sets the alert of the next
     /// change.
     ///
     /// `now` is where the subscriptions start (`Subscriptions::start`). Live, each contract in the
-    /// cache counts from the latest refresh, and the alert of the next refresh's request is set.
+    /// cache counts from the latest refresh, and the alert of the next refresh's request is set if
+    /// the rotator reads any series.
     ///
     /// # Errors
     ///
@@ -225,7 +312,9 @@ impl Rotator {
     where
         A: DataActor + DataActorNative + Debug + 'static,
     {
-        if let Loading::Requested(listing) = &self.loading {
+        if let Loading::Requested(listing) = &self.loading
+            && !self.series.is_empty()
+        {
             self.refuse_undefined(actor)?;
             listing.list(&self.cached(actor), UnixNanos::from(latest_refresh(now)));
             arm_definitions(actor, now)?;
@@ -286,8 +375,8 @@ impl Rotator {
         if let Some(refresh) = alert_time(name, DEFINITIONS_ALERT) {
             if let Loading::Requested(listing) = &self.loading {
                 for series in &self.series {
-                    let id = request_definitions(actor, series)?;
-                    listing.refreshing.borrow_mut().push((id, series.clone()));
+                    let pending = request_definitions(actor, series, first_window(series))?;
+                    listing.refreshing.borrow_mut().push(pending);
                 }
                 arm_definitions(actor, refresh)?;
             }
@@ -333,23 +422,30 @@ impl Rotator {
 
     /// The contracts of each series in the actor's cache, as their definitions stand.
     fn cached<A: DataActor + DataActorNative>(&self, actor: &A) -> Vec<Vec<OptionContract>> {
-        let cache = actor.cache();
         self.series
             .iter()
-            .map(|series| {
-                cache
-                    .instruments(
-                        &series.underlying().venue,
-                        series.cache_underlying().as_ref(),
-                    )
-                    .into_iter()
-                    .filter_map(|instrument| match instrument {
-                        InstrumentAny::OptionContract(contract) if series.reads(&contract) => {
-                            Some(contract)
-                        }
-                        _ => None,
-                    })
-                    .collect()
+            .map(|series| self.cached_of(actor, series))
+            .collect()
+    }
+
+    /// The contracts of `series` in the actor's cache, as their definitions stand.
+    fn cached_of<A: DataActor + DataActorNative>(
+        &self,
+        actor: &A,
+        series: &OptionSeries,
+    ) -> Vec<OptionContract> {
+        actor
+            .cache()
+            .instruments(
+                &series.underlying().venue,
+                series.cache_underlying().as_ref(),
+            )
+            .into_iter()
+            .filter_map(|instrument| match instrument {
+                InstrumentAny::OptionContract(contract) if series.reads(&contract) => {
+                    Some(contract)
+                }
+                _ => None,
             })
             .collect()
     }
@@ -474,19 +570,29 @@ fn unique(series: Vec<OptionSeries>) -> Vec<OptionSeries> {
     unique
 }
 
-/// Asks for the definitions of `series`' contracts, of the client its venue's row names.
-fn request_definitions<A>(actor: &mut A, series: &OptionSeries) -> anyhow::Result<UUID4>
+/// Asks for the definitions of `series`' contracts expiring within `window`, of the client its
+/// venue's row names.
+fn request_definitions<A>(
+    actor: &mut A,
+    series: &OptionSeries,
+    window: SignedDuration,
+) -> anyhow::Result<Pending>
 where
     A: DataActor + DataActorNative + Debug + 'static,
 {
-    let (client, params) = venues::option_definitions(series)?;
-    actor.request_instruments(
+    let (client, params) = venues::option_definitions(series, window)?;
+    let id = actor.request_instruments(
         Some(series.underlying().venue),
         None,
         None,
         Some(client),
         Some(params),
-    )
+    )?;
+    Ok(Pending {
+        id,
+        series: series.clone(),
+        window,
+    })
 }
 
 /// Sets the alert of the definitions' request `DEFINITIONS_LEAD` before the first refresh after

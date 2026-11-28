@@ -41,7 +41,7 @@ use lse::{
         CME_GCZ6_L3_DOCUMENTED, CME_LEVEL_REQUIRED, CME_SYMBOL_UNAVAILABLE, ESZ26, GCZ26,
         MockExchangeStream, MockLse, NASDAQ_API_KEY, NASDAQ_NVDA_L1_DOCUMENTED,
         NASDAQ_NVDA_L2_DOCUMENTED, NASDAQ_NVDA_L3_DOCUMENTED, NVDA, OGF27_P3500,
-        PAIRS_CME_OPTIONS_OGF7_P3500, PAIRS_ESZ6, PAIRS_GCG7, PAIRS_GCZ6, Reply, StreamAction,
+        PAIRS_CME_OPTIONS_GCG7, PAIRS_ESZ6, PAIRS_GCG7, PAIRS_GCZ6, Reply, StreamAction,
         StreamFrame, dbn_frames, esz26, frames, gcz26, held, nvda, ogf27_p3500, sent,
     },
 };
@@ -55,7 +55,7 @@ use nautilus_common::{
         DataEvent,
         data::{
             SubscribeBookDeltas, SubscribeBookDepth, SubscribeQuotes, SubscribeTrades,
-            UnsubscribeBookDepth, UnsubscribeQuotes,
+            UnsubscribeBookDepth, UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
     testing::wait_until_async,
@@ -63,7 +63,7 @@ use nautilus_common::{
 use nautilus_core::{UUID4, UnixNanos, string::secret::SecretString};
 use nautilus_model::{
     data::{BookOrder, Data, OrderBookDelta, QuoteTick, TradeTick},
-    enums::{AggressorSide, BookAction, BookType, OrderSide, RecordFlag},
+    enums::{AggressorSide, BookAction, BookType, OptionKind, OrderSide, RecordFlag},
     identifiers::{ClientId, InstrumentId, Symbol, TradeId},
     instruments::{Instrument, InstrumentAny},
     types::{Price, Quantity},
@@ -552,12 +552,13 @@ fn ogf7_p3500_session() -> Vec<StreamFrame> {
 }
 
 /// An option of an underlying the config streams opens LSE's CME stream with no contract named at
-/// the start, is looked up in LSE's `cme_options` by its name and the expiry its definition gives,
-/// and is carried at Level 1 from its first subscription: its trade carries the record's aggressor
-/// side, a seller who took the bid, as its history's trades carry LSE's export's side.
+/// the start, is looked up among LSE's `cme_options` listings of the future its definition says
+/// it sits on, GCG27, named GCG7 there, by its name and the expiry its definition gives, and is
+/// carried at Level 1 from its first subscription: its trade carries the record's aggressor side,
+/// a seller who took the bid, as its history's trades carry LSE's export's side.
 #[tokio::test]
 async fn an_option_of_an_underlying_streamed_is_looked_up_and_its_trades_carry_their_side() {
-    let lse = MockLse::start(vec![Reply::json(PAIRS_CME_OPTIONS_OGF7_P3500)]);
+    let lse = MockLse::start(vec![Reply::json(PAIRS_CME_OPTIONS_GCG7)]);
     let stream = MockExchangeStream::cme(|_, _| sent(ogf7_p3500_session()));
     let (mut client, connected, mut events) =
         streaming_with(&gold_options_on_cme(&lse, &stream), vec![ogf27_p3500()]).await;
@@ -594,7 +595,7 @@ async fn an_option_of_an_underlying_streamed_is_looked_up_and_its_trades_carry_t
         .map(|call| {
             (
                 call.param("market").map(ToString::to_string),
-                call.param("symbol").map(ToString::to_string),
+                call.param("underlying").map(ToString::to_string),
                 call.api_key.clone(),
             )
         })
@@ -603,10 +604,94 @@ async fn an_option_of_an_underlying_streamed_is_looked_up_and_its_trades_carry_t
         lookups,
         [(
             Some("cme_options".to_string()),
-            Some("OGF7 P3500".to_string()),
+            Some("GCG7".to_string()),
             Some(CME_API_KEY.to_string())
         )]
     );
+}
+
+/// OGF7's 3500 put and call, both on GCG7.
+fn ogf27_3500s() -> Vec<InstrumentAny> {
+    let InstrumentAny::OptionContract(put) = ogf27_p3500() else {
+        unreachable!("an option")
+    };
+    let mut call = put.clone();
+    call.id = InstrumentId::from(OGF27_C3500);
+    call.raw_symbol = Symbol::from("OGF7 C3500");
+    call.option_kind = OptionKind::Call;
+    vec![
+        InstrumentAny::OptionContract(put),
+        InstrumentAny::OptionContract(call),
+    ]
+}
+
+const OGF27_C3500: &str = "OGF27 C3500.GLBX";
+
+/// The symbols each subscription of the stream named.
+fn subscribed_symbols(stream: &MockExchangeStream) -> Vec<Value> {
+    stream
+        .received()
+        .into_iter()
+        .map(|(_, frame)| frame["symbols"].clone())
+        .collect()
+}
+
+/// The options of one underlying are found in one listing of it, however many are subscribed:
+/// the second waits for the first's lookup rather than asking LSE again.
+#[tokio::test]
+async fn the_options_of_one_underlying_are_found_in_one_lookup_of_its_listings() {
+    let lse = MockLse::start(vec![Reply::json(PAIRS_CME_OPTIONS_GCG7)]);
+    let stream = MockExchangeStream::cme(|_, _| sent(ogf7_p3500_session()));
+    let (mut client, connected, _events) =
+        streaming_with(&gold_options_on_cme(&lse, &stream), ogf27_3500s()).await;
+    connected.unwrap();
+
+    client
+        .subscribe_trades(trades_of(&[OGF27_P3500, OGF27_C3500]))
+        .unwrap();
+
+    stream
+        .wait_until(|received| {
+            received
+                .iter()
+                .any(|(_, frame)| frame["symbols"] == json!(["OGF7 C3500", "OGF7 P3500"]))
+        })
+        .await;
+    let underlyings: Vec<_> = lse
+        .calls()
+        .iter()
+        .map(|call| call.param("underlying").map(ToString::to_string))
+        .collect();
+    assert_eq!(underlyings, [Some("GCG7".to_string())]);
+}
+
+/// An option dropped while its lookup is pending is never streamed, its drop no error: the
+/// dropped put's lookup answers after its call is subscribed, and only the call is streamed.
+#[tokio::test]
+async fn an_option_dropped_while_its_lookup_is_pending_is_never_streamed() {
+    let lse = MockLse::start(vec![
+        Reply::json(PAIRS_CME_OPTIONS_GCG7).after(Duration::from_millis(300)),
+    ]);
+    let stream = MockExchangeStream::cme(|_, _| sent(ogf7_p3500_session()));
+    let (mut client, connected, _events) =
+        streaming_with(&gold_options_on_cme(&lse, &stream), ogf27_3500s()).await;
+    connected.unwrap();
+    client.subscribe_trades(trades_of(&[OGF27_P3500])).unwrap();
+
+    let dropped = client.unsubscribe_trades(&UnsubscribeTrades::new(
+        ids(&[OGF27_P3500]),
+        Some(ClientId::from("LSE")),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    ));
+    client.subscribe_trades(trades_of(&[OGF27_C3500])).unwrap();
+
+    dropped.unwrap();
+    stream.wait_until(|received| !received.is_empty()).await;
+    assert_eq!(subscribed_symbols(&stream), [json!(["OGF7 C3500"])]);
 }
 
 #[tokio::test]

@@ -33,13 +33,22 @@
 
 use std::num::NonZeroUsize;
 
-use ::lse::{LseDataClientConfig, LseDataClientFactory};
+use ::lse::{
+    LseDataClientConfig, LseDataClientFactory,
+    common::credential::{LseCredential, LseProduct},
+    http::client::LseHttpClient,
+};
+use anyhow::Context;
 use jiff::SignedDuration;
 use nautilus_live::config::RoutingConfig;
-use nautilus_model::{data::DEPTH10_LEN, enums::BookType, identifiers::InstrumentId};
+use nautilus_model::{
+    data::{DEPTH10_LEN, NautilusDataType},
+    enums::BookType,
+    identifiers::{InstrumentId, Venue},
+};
 use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 
-use super::{BookFormat, DefinitionsSource, Row, databento::DatabentoHistory};
+use super::{BookFormat, DefinitionsSource, Row, StreamLimit, databento::DatabentoHistory};
 use crate::{
     catalog::{FillData, NodeClient, NodeFill, missing, missing_custom},
     live::node::Clients,
@@ -166,6 +175,46 @@ pub(super) fn live_clients(instrument_ids: &[InstrumentId], options: &[OptionSer
     }
 }
 
+/// Returns how many contracts LSE's CME stream carries at once at Level 1 for the CME key of
+/// `config`, or `LSE_CME_API_KEY`, as LSE names its plan (`/v3/usage`, `LseUsage::
+/// cme_level_1_contracts`): every contract counts, an option's and a future's alike, quotes and
+/// trades. LSE's stream names no cap of its own (its `hello` gives its dataset, encoding, epoch,
+/// level and protocol alone), and closes the connection with 1008 past the plan's.
+///
+/// # Errors
+///
+/// Returns an error if the CME key is missing, LSE does not answer, or its plan has no cap LSE
+/// documents.
+pub(super) async fn stream_limit(config: LseDataClientConfig) -> anyhow::Result<StreamLimit> {
+    let credential = LseCredential::resolve(LseProduct::Cme, config.cme_api_key.clone(), |var| {
+        std::env::var(var).ok()
+    })
+    .with_context(|| {
+        format!(
+            "streaming an option series on GLBX needs the CME key: set {}",
+            LseProduct::Cme.api_key_var()
+        )
+    })?;
+    let http = LseHttpClient::new(
+        config.http_base_url().to_string(),
+        &credential,
+        config.cme_calls_per_minute,
+    )?;
+    let usage = http
+        .usage()
+        .await
+        .context("asking LSE for the CME key's plan")?;
+    Ok(StreamLimit::new(
+        Venue::GLBX(),
+        vec![NautilusDataType::QuoteTick, NautilusDataType::TradeTick],
+        usage.cme_level_1_contracts()? as usize,
+        format!(
+            "LSE's CME stream at Level 1 on the CME key's plan, {}",
+            usage.plan
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -185,11 +234,11 @@ mod tests {
             GCZ26_ORDERS, GCZ26_QUOTES, GCZ26_TRADES, GOLD_FUTURES, GOLD_SPOT, GOLD_SPOT_MINUTES,
             GOLD_TRADES, MockLse, NASDAQ_API_KEY, NVDA, NVDA_BOOK, NVDA_ORDERS, NVDA_QUOTES,
             NVDA_TRADES, OG3Z26_C3700, OG3Z26_C3700_TRADES, OG3Z26_P3700, OGF27_P3500,
-            OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_OG3Z6_C3700, PAIRS_CME_OPTIONS_OG3Z6_P3700,
-            PAIRS_CME_OPTIONS_OGF7_P3500, PAIRS_GCG7, PAIRS_GCZ6, PLAN_REQUIRED,
+            OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_GCG7, PAIRS_GCG7, PAIRS_GCZ6, PLAN_REQUIRED,
             REFERENCE_CATALOGUE, REFERENCE_DATA_UNAVAILABLE, ROWS_EXHAUSTED, RY_TRADES, Reply,
             SPX_MINUTES, SPX_TICKS, SYMBOL_UNKNOWN, US_CORE_CPI_CALENDAR, US_CORE_CPI_RELEASES,
-            US10Y_BOND_YIELDS, VOD_TRADES, ZN_COT, gcz26, gold_futures, gold_spot,
+            US10Y_BOND_YIELDS, USAGE_CME_LITEPLUS, VOD_TRADES, ZN_COT, gcz26, gold_futures,
+            gold_spot,
         },
     };
     use jiff::Timestamp;
@@ -216,8 +265,11 @@ mod tests {
             Part, Series, StandardConfig,
             requirements::{CustomSeries, DataRequirements, TickSeries},
         },
-        venues::databento::testing::{
-            GLBX_RANGE_26_NOVEMBER_NOON, GLBX_RANGE_27_NOVEMBER, MockDatabento,
+        venues::{
+            StreamLimits,
+            databento::testing::{
+                GLBX_RANGE_26_NOVEMBER_NOON, GLBX_RANGE_27_NOVEMBER, MockDatabento,
+            },
         },
     };
 
@@ -1333,7 +1385,7 @@ mod tests {
     fn a_glbx_option_fill_takes_its_definition_from_databento_and_its_trades_from_lse_by_the_day() {
         let dir = tempfile::tempdir().unwrap();
         let lse = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OGF7_P3500),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::file(OGF27_P3500_TRADES),
             Reply::refusal(404, DATA_UNAVAILABLE),
         ]);
@@ -1422,6 +1474,7 @@ mod tests {
                     call.param("market").map(ToString::to_string),
                     call.param("pair_id")
                         .or(call.param("symbol"))
+                        .or(call.param("underlying"))
                         .map(ToString::to_string),
                     call.param("from").map(ToString::to_string),
                     call.param("to").map(ToString::to_string),
@@ -1439,7 +1492,7 @@ mod tests {
         assert_eq!(
             asked_of_lse,
             [
-                call("cme_options", "OGF7 P3500", None),
+                call("cme_options", "GCG7", None),
                 call(
                     "cme",
                     "7000498055",
@@ -1552,6 +1605,7 @@ mod tests {
                     call.param("market").unwrap().to_string(),
                     call.param("pair_id")
                         .or(call.param("symbol"))
+                        .or(call.param("underlying"))
                         .unwrap()
                         .to_string(),
                 )
@@ -1561,6 +1615,51 @@ mod tests {
 
     fn lse_call(market: &str, instrument: &str) -> (String, String) {
         (market.to_string(), instrument.to_string())
+    }
+
+    /// LSE's CME stream carries as many contracts at once at Level 1 as LSE's WebSocket
+    /// documentation gives the CME key's plan, `cme:liteplus` in its captured usage: 10,000,
+    /// quotes and trades of any GLBX contract counting.
+    #[tokio::test]
+    async fn the_cme_key_s_plan_sets_the_contracts_lse_streams_at_once_at_level_1() {
+        let lse = MockLse::start(vec![Reply::json(USAGE_CME_LITEPLUS)]);
+        let config = LseDataClientConfig::builder()
+            .base_url_http(lse.url().to_string())
+            .cme_api_key(SecretString::from(CME_API_KEY))
+            .build();
+
+        let limits = StreamLimits::new(vec![stream_limit(config).await.unwrap()]);
+
+        // Each contract's quotes and trades, and a depth, which Level 1 does not carry
+        let streamed = |count: usize| -> Vec<(NautilusDataType, InstrumentId)> {
+            (0..count)
+                .flat_map(|strike| {
+                    let id = InstrumentId::from(format!("OGF27 C{strike}.GLBX").as_str());
+                    [
+                        (NautilusDataType::QuoteTick, id),
+                        (NautilusDataType::TradeTick, id),
+                    ]
+                })
+                .chain([(
+                    NautilusDataType::OrderBookDepth,
+                    InstrumentId::from("GCG27.GLBX"),
+                )])
+                .collect()
+        };
+        limits.refuse_past(&streamed(10_000)).unwrap();
+        let err = limits
+            .refuse_past(&streamed(10_001))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("10001") && err.contains("cme:liteplus"),
+            "{err}"
+        );
+        let [call] = <[_; 1]>::try_from(lse.calls()).unwrap();
+        assert_eq!(
+            (call.path.as_str(), call.api_key.as_deref()),
+            ("/v3/usage", Some(CME_API_KEY))
+        );
     }
 
     /// Each product is asked of Databento by its parent symbol a day at a time, Databento's end
@@ -1574,9 +1673,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
         let lse = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::file(OG3Z26_C3700_TRADES),
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
             Reply::refusal(404, DATA_UNAVAILABLE),
             Reply::json(PAIRS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),
@@ -1620,9 +1718,8 @@ mod tests {
         assert_eq!(
             asked_of_lse(&lse),
             [
-                lse_call("cme_options", "OG3Z6 C3700"),
+                lse_call("cme_options", "GCG7"),
                 lse_call("cme", "7026674522"),
-                lse_call("cme_options", "OG3Z6 P3700"),
                 lse_call("cme", "7026674562"),
                 lse_call("cme", "GCG7"),
                 lse_call("cme", "4000000192"),
@@ -1646,9 +1743,8 @@ mod tests {
         let databento =
             MockDatabento::start_defining_none_on(GLBX_RANGE_27_NOVEMBER, the_18th_to_the_24th);
         let lse = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::file(OG3Z26_C3700_TRADES),
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
             Reply::refusal(404, DATA_UNAVAILABLE),
             Reply::json(PAIRS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),
@@ -1695,9 +1791,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
         let lse = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::file(OG3Z26_C3700_TRADES),
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
             Reply::refusal(404, DATA_UNAVAILABLE),
             Reply::json(PAIRS_GCG7),
             Reply::file(OG3Z26_C3700_TRADES),
@@ -1861,19 +1956,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
         let stopped = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::file(OG3Z26_C3700_TRADES),
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
             Reply::refusal(429, ROWS_EXHAUSTED),
         ]);
         let resuming = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),
             Reply::json(PAIRS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),
         ]);
         let again = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),
             Reply::json(PAIRS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),
@@ -1891,7 +1985,7 @@ mod tests {
         assert_eq!(
             asked_of_lse(&resuming),
             [
-                lse_call("cme_options", "OG3Z6 P3700"),
+                lse_call("cme_options", "GCG7"),
                 lse_call("cme", "7026674562"),
                 lse_call("cme", "GCG7"),
                 lse_call("cme", "4000000192"),
@@ -1910,9 +2004,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
         let lse = MockLse::start(vec![
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::json(PAIRS_CME_OPTIONS_GCG7),
             Reply::file(OG3Z26_C3700_TRADES),
-            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
             Reply::refusal(404, DATA_UNAVAILABLE),
             Reply::json(PAIRS_GCG7),
             Reply::refusal(404, DATA_UNAVAILABLE),

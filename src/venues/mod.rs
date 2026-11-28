@@ -43,7 +43,7 @@ use ctrader::{
     CTraderAccountVars, CTraderConnection, CTraderDataClientConfig, CTraderDataClientFactory,
     CTraderExecutionClientConfig, CTraderExecutionClientFactory,
 };
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{factories::DataClientFactory, live::clock::LiveClock};
 use nautilus_core::{Params, time::get_atomic_clock_realtime};
 use nautilus_databento::types::register_databento_custom_data;
@@ -62,7 +62,7 @@ use self::{databento::DatabentoHistory, ib::IbHistory, okx::OkxHistory};
 use crate::{
     catalog::{NodeClient, NodeFill, missing},
     live::node::{Clients, ExecClient},
-    option_series::{OptionProduct, OptionSeries},
+    option_series::{self, OptionProduct, OptionSeries},
     strategy::{
         Series,
         requirements::{
@@ -666,21 +666,115 @@ pub fn live_definitions_client(venue: Venue) -> ClientId {
         .map_or_else(|| row.live_data.client(), Broker::data_client)
 }
 
-/// Returns the client a live run asks the definitions of `series`' contracts of, and the params of
-/// its request (`request_instruments`), as `live_definitions_client` names it for the series'
-/// venue: IB's for `GLBX` and `OPRA`, the brokers of the rows serving options (`ib::
-/// option_definitions`).
+/// How many contracts a live data source streams of a venue at once, in some data kinds: LSE's
+/// CME stream, at Level 1, as many as the CME key's plan holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamLimit {
+    venue: Venue,
+    kinds: Vec<NautilusDataType>,
+    contracts: usize,
+    /// What sets the limit, as an error names it.
+    source: String,
+}
+
+impl StreamLimit {
+    /// Returns the limit of `contracts` at once of `venue` in `kinds`, set by `source`.
+    #[must_use]
+    pub fn new(
+        venue: Venue,
+        kinds: Vec<NautilusDataType>,
+        contracts: usize,
+        source: impl Into<String>,
+    ) -> Self {
+        Self {
+            venue,
+            kinds,
+            contracts,
+            source: source.into(),
+        }
+    }
+}
+
+/// The limits of the contracts a live run's data sources stream at once (`stream_limits`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamLimits(Vec<StreamLimit>);
+
+impl StreamLimits {
+    #[must_use]
+    pub fn new(limits: Vec<StreamLimit>) -> Self {
+        Self(limits)
+    }
+
+    /// Refuses `streamed`, the data kinds and contracts a run is to stream at once, if it holds
+    /// more contracts than a limit allows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a limit counts more contracts than it holds, naming the count, the
+    /// limit and what sets it.
+    pub fn refuse_past(&self, streamed: &[(NautilusDataType, InstrumentId)]) -> anyhow::Result<()> {
+        for limit in &self.0 {
+            let mut counted: Vec<InstrumentId> = Vec::new();
+            for (kind, id) in streamed {
+                if id.venue == limit.venue && limit.kinds.contains(kind) && !counted.contains(id) {
+                    counted.push(*id);
+                }
+            }
+            anyhow::ensure!(
+                counted.len() <= limit.contracts,
+                "the run would stream {} contracts of {} at once, past the {} that {} holds, which \
+                 refuses one more by closing the stream, the other contracts' data with it: read \
+                 fewer expiries or products, or a plan holding more",
+                counted.len(),
+                limit.venue,
+                limit.contracts,
+                limit.source
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Returns the limits of the contracts a live run reading `requirements` streams at once, read
+/// before anything connects: for an option series on `GLBX`, whose live data is LSE's CME stream,
+/// the Level 1 contracts the CME key's plan holds (`lse::stream_limit`), its sets' size known only
+/// once the definitions client answers at the start.
+///
+/// # Errors
+///
+/// Returns an error if the CME key is missing or LSE does not answer its plan, or its plan has no
+/// cap LSE documents.
+pub async fn stream_limits(requirements: &DataRequirements) -> anyhow::Result<StreamLimits> {
+    let lse_cme = requirements.options.iter().any(|series| {
+        let venue = series.underlying().venue;
+        venue == Venue::GLBX() && Row::of(venue).live_data == LiveDataSource::Lse
+    });
+    let mut limits = Vec::new();
+
+    if lse_cme {
+        limits.push(lse::stream_limit(LseDataClientConfig::default()).await?);
+    }
+    Ok(StreamLimits::new(limits))
+}
+
+/// Returns the client a live run asks the definitions of `series`' contracts expiring within
+/// `window` of, and the params of its request (`request_instruments`), as
+/// `live_definitions_client` names it for the series' venue: IB's for `GLBX` and `OPRA`, the
+/// brokers of the rows serving options (`ib::option_definitions`).
 ///
 /// # Errors
 ///
 /// Returns an error if the venue's live definitions source loads no options, or cannot load the
 /// series' (`ib::option_definitions`).
-pub fn option_definitions(series: &OptionSeries) -> anyhow::Result<(ClientId, Params)> {
+pub fn option_definitions(
+    series: &OptionSeries,
+    window: SignedDuration,
+) -> anyhow::Result<(ClientId, Params)> {
     let venue = series.underlying().venue;
     match Row::of(venue).broker {
         Some(Broker::Ib) => Ok((
             live_definitions_client(venue),
-            ib::option_definitions(series)?,
+            ib::option_definitions(series, window)?,
         )),
         _ => anyhow::bail!(
             "{series}: the live definitions source of {venue} loads no options, so a live run \
@@ -1115,8 +1209,9 @@ pub(crate) async fn live_clients(
     catalog: &Path,
 ) -> anyhow::Result<Vec<Clients>> {
     for series in &requirements.options {
-        option_definitions(series)?;
+        option_definitions(series, option_series::first_window(series))?;
     }
+    ib::option_venues(&requirements.options)?;
 
     for series in requirements.catalog_series() {
         streams(&series)?;
@@ -1634,6 +1729,59 @@ mod tests {
             err.contains(&es.to_string()) && err.contains("GC") && !err.contains("--account"),
             "{err}"
         );
+    }
+
+    fn options_on(underlying: &str, product: &str) -> OptionSeries {
+        OptionSeries::new(
+            NautilusDataType::TradeTick,
+            InstrumentId::from(underlying),
+            vec![OptionProduct::new(product).unwrap()],
+            NonZeroUsize::MIN,
+        )
+        .unwrap()
+    }
+
+    /// IB's adapter writes a contract under the venue of the first symbol of its config's map
+    /// that the contract's symbol starts with, in no set order (`symbol_mic_venue`), so two series
+    /// whose IB symbols start alike on different venues would put one's contracts on the other's
+    /// venue in some runs. The run is refused before anything connects, naming both; on one venue
+    /// they agree.
+    #[tokio::test]
+    async fn a_live_run_of_option_series_whose_ib_symbols_overlap_across_venues_is_refused() {
+        let gold = gold_options();
+
+        for other in [options_on("G.OPRA", "G"), options_on("GCI.OPRA", "GCI")] {
+            let requirements = DataRequirements {
+                options: vec![gold.clone(), other.clone()],
+                ..ticks(&[])
+            };
+
+            let Err(e) = live_clients(&requirements, &[], &live_args(), Path::new("catalog")).await
+            else {
+                panic!("set up the clients of a run reading {gold} and {other}");
+            };
+
+            let err = e.to_string();
+            assert!(
+                err.contains(&gold.to_string())
+                    && err.contains(&other.to_string())
+                    && !err.contains("--account"),
+                "{err}"
+            );
+        }
+        let one_venue = DataRequirements {
+            options: vec![
+                options_on("SPX.OPRA", "SPX"),
+                options_on("SPXW.OPRA", "SPXW"),
+            ],
+            ..ticks(&[])
+        };
+
+        let Err(e) = live_clients(&one_venue, &[], &live_args(), Path::new("catalog")).await else {
+            panic!("set up the clients of a run with no IB account");
+        };
+
+        assert!(e.to_string().contains("--account"), "{e}");
     }
 
     /// An option series streams from its venue's live data client, LSE's, told its underlying,

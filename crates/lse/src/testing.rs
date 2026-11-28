@@ -159,9 +159,6 @@ pub const PAIRS_GCG7: &str = include_str!("../test_data/pairs_cme_gcg7.json");
 /// OG's 3500 put expiring on 28 December 2026 at 18:30 UTC, on GCG7, pair 7000498055.
 pub const PAIRS_CME_OPTIONS_OGF7_P3500: &str =
     include_str!("../test_data/pairs_cme_options_ogf7_p3500.json");
-/// LSE's `cme_options` answer for the two-digit name `OGF27 P3500`: no listing.
-pub const PAIRS_CME_OPTIONS_OGF27_P3500: &str =
-    include_str!("../test_data/pairs_cme_options_ogf27_p3500.json");
 /// The trades of OGF7 P3500 by pair id over 14:00 to 16:00 UTC on 25 November 2026: 21 trades,
 /// 15 bought and 6 sold.
 pub const OGF27_P3500_TRADES: &[u8] =
@@ -171,12 +168,24 @@ pub const OGF27_P3500: &str = "OGF27 P3500.GLBX";
 /// The expiry of `OGF27_P3500`, as LSE and Databento give it.
 pub const OGF27_EXPIRY: &str = "2026-12-28T18:30:00Z";
 
-/// LSE's `cme_options` listings of OG3's 3700 call and put of 18 December 2026 (`OG3Z6 C3700`,
-/// pair 7026674522; `OG3Z6 P3700`, pair 7026674562), expiring at 18:30 UTC.
-pub const PAIRS_CME_OPTIONS_OG3Z6_C3700: &str =
-    include_str!("../test_data/pairs_cme_options_og3z6_c3700.json");
-pub const PAIRS_CME_OPTIONS_OG3Z6_P3700: &str =
-    include_str!("../test_data/pairs_cme_options_og3z6_p3700.json");
+/// The CME Group Lite+ key's `/v3/usage`, captured on 2026-11-28, its key's name left out.
+pub const USAGE_CME_LITEPLUS: &str = include_str!("../test_data/usage_cme_liteplus.json");
+
+/// LSE's `cme_options` listing of the options on GCG7 (`/v3/pairs?market=cme_options&underlying=
+/// GCG7&limit=10000`), trimmed to nine of its 8,996 rows: OGF7 P3500 and its 3500 call and 3700
+/// call, OG3Z6's 3700 call and put, and OGG7 C2100 and P2100 of both 2017 and 2027, LSE listing
+/// the options on 2017's GCG7 and 2027's under one underlying, by the names CME gives both.
+pub const PAIRS_CME_OPTIONS_GCG7: &str =
+    include_str!("../test_data/pairs_cme_options_underlying_gcg7.json");
+/// LSE's `cme_options` answer for the options on GCG27, the two-digit name (`underlying=GCG27`):
+/// none.
+pub const PAIRS_CME_OPTIONS_GCG27: &str =
+    include_str!("../test_data/pairs_cme_options_underlying_gcg27.json");
+/// `PAIRS_CME_OPTIONS_GCG7` as two pages, its first five rows and its last four from offset 5.
+pub const PAIRS_CME_OPTIONS_GCG7_FIRST: &str =
+    include_str!("../test_data/pairs_cme_options_underlying_gcg7_first.json");
+pub const PAIRS_CME_OPTIONS_GCG7_REST: &str =
+    include_str!("../test_data/pairs_cme_options_underlying_gcg7_rest.json");
 /// The trades of OG3Z6 C3700 by pair id over 25 November 2026: three, bought, sold and bought.
 /// LSE stores no trade of the put that day (`DATA_UNAVAILABLE`'s answer).
 pub const OG3Z26_C3700_TRADES: &[u8] =

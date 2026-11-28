@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context;
 use bytes::Bytes;
 use jiff::Timestamp;
 use nautilus_core::time::get_atomic_clock_realtime;
@@ -26,7 +27,10 @@ use sha2::{Digest, Sha256};
 
 use super::{
     error::LseHttpError,
-    models::{LseFactors, LsePair, LsePairs, LseRefusal, ReferenceCatalogue, ReferenceCollection},
+    models::{
+        LseFactors, LsePair, LsePairs, LseRefusal, LseUsage, ReferenceCatalogue,
+        ReferenceCollection,
+    },
     query::{ExportQuery, FactorsQuery, MacroQuery, PairsQuery, ReferenceQuery},
 };
 use crate::common::credential::LseCredential;
@@ -37,6 +41,7 @@ const REFERENCE_PATH: &str = "/v3/reference";
 const REFERENCE_EXPORT_PATH: &str = "/v3/reference/export";
 const MACRO_EXPORT_PATH: &str = "/v3/macro/export";
 const FACTORS_PATH: &str = "/v3/factors";
+const USAGE_PATH: &str = "/v3/usage";
 const API_KEY_HEADER: &str = "X-API-Key";
 const CHECKSUM_HEADER: &str = "x-checksum-sha256";
 const EXPORT_ID_HEADER: &str = "x-export-id";
@@ -167,6 +172,42 @@ impl LseHttpClient {
         self.json::<_, LsePairs>("catalogue", PAIRS_PATH, Some(query))
             .await
             .map(|page| page.pairs)
+    }
+
+    /// Returns every listing on `underlying` in LSE's `market`, asked a page at a time from the
+    /// offset the last page ended at, until the search's total.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a call fails, as with `export`, naming its page.
+    pub async fn underlying_pairs(
+        &self,
+        market: &str,
+        underlying: &str,
+    ) -> anyhow::Result<Vec<LsePair>> {
+        let mut pairs: Vec<LsePair> = Vec::new();
+        loop {
+            let query = PairsQuery::underlying(market, underlying, pairs.len() as u64);
+            let page: LsePairs = self
+                .json("catalogue", PAIRS_PATH, Some(&query))
+                .await
+                .with_context(|| format!("looking up {query}"))?;
+            let ended = page.pairs.is_empty();
+            pairs.extend(page.pairs);
+
+            if ended || pairs.len() as u64 >= page.total {
+                return Ok(pairs);
+            }
+        }
+    }
+
+    /// Returns what the key may do (`/v3/usage`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the call fails, as with `export`.
+    pub async fn usage(&self) -> Result<LseUsage, LseHttpError> {
+        self.json::<(), _>("usage", USAGE_PATH, None).await
     }
 
     /// Returns the splits and dividends of the instrument in `query`.

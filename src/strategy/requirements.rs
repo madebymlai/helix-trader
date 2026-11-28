@@ -53,8 +53,8 @@ pub struct DataRequirements {
     ///
     /// A catalog fill fills each contract of a series over the slices it is in the set
     /// (`option_slices`, `venues::fill_history`), and a backtest and a dataset run replay it over
-    /// them (`backtest::Backtest::options`). A live run reads none yet, refusing it
-    /// (`venues::live_clients`).
+    /// them (`backtest::Backtest::options`). A live run asks for their definitions at its start
+    /// and streams each contract as it joins the set (`option_series::Rotator::live`).
     pub options: Vec<OptionSeries>,
     /// How far back before a live start the warmup history starts. A backtest requests none.
     pub warmup: SignedDuration,

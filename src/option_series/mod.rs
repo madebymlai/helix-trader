@@ -20,7 +20,7 @@ use nautilus_model::{
     identifiers::{InstrumentId, OptionSeriesId, Symbol},
     instruments::{InstrumentAny, OptionContract},
 };
-pub use rotator::{DEFINITIONS_LEAD, Rotation, Rotator, SetChange};
+pub use rotator::{DEFINITIONS_LEAD, Rotation, Rotator, SetChange, first_window};
 use ustr::Ustr;
 
 use crate::{rolls, venues};

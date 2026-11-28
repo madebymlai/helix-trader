@@ -595,8 +595,9 @@ mod live {
 
     /// Each series' chain is asked of IB's client, the broker of GLBX, as IB's adapter loads it
     /// (`venues::ib::option_definitions`): GC's continuous future on COMEX, its options over 105
-    /// days, three of 35 for two expiries, and asked of the client rather than the catalog
-    /// (`force_instrument_update`).
+    /// days, three of 35 for two expiries, and its futures chain unbounded, which the adapter
+    /// answers with every future of the root, as it answers an options chain with no future; asked
+    /// of the client rather than the catalog (`force_instrument_update`).
     #[rstest]
     fn a_live_rotator_asks_ib_s_client_for_each_series_chain_and_a_replayed_one_asks_nothing() {
         let gold = series("GC.GLBX", &["OG", "OG1"], 2);
@@ -637,6 +638,26 @@ mod live {
                 &json!(true),
             ]
         );
+        let futures = &params["ib_contracts"][1];
+        assert_eq!(
+            [
+                &futures["secType"],
+                &futures["symbol"],
+                &futures["exchange"],
+                &futures["build_futures_chain"],
+                &futures["min_expiry_days"],
+                &futures["max_expiry_days"],
+            ],
+            [
+                &json!("CONTFUT"),
+                &json!("GC"),
+                &json!("COMEX"),
+                &json!(true),
+                &Value::Null,
+                &Value::Null,
+            ]
+        );
+        assert_eq!(params["ib_contracts"].as_array().unwrap().len(), 2);
     }
 
     #[rstest]
@@ -648,11 +669,19 @@ mod live {
         let mut run = Run::at("2026-12-14T12:00:00Z");
         rotator.request(&mut run.probe).unwrap();
         let [first, second] = <[UUID4; 2]>::try_from(run.request_ids()).unwrap();
+        run.answer(&gold());
 
-        let other = rotator.answered(&answered(UUID4::new(), None)).unwrap();
-        let one = rotator.answered(&answered(first, None)).unwrap();
+        let other = rotator
+            .answered(&mut run.probe, &answered(UUID4::new(), None))
+            .unwrap();
+        let one = rotator
+            .answered(&mut run.probe, &answered(first, None))
+            .unwrap();
         let failed = rotator
-            .answered(&answered(second, Some("IB is not connected")))
+            .answered(
+                &mut run.probe,
+                &answered(second, Some("IB is not connected")),
+            )
             .unwrap_err()
             .to_string();
         let both = Rotator::live(vec![series("GC.GLBX", &["OG"], 1)]);
@@ -665,7 +694,101 @@ mod live {
             failed.contains("IB is not connected") && failed.contains(&weeklies),
             "{failed}"
         );
-        assert!(both.answered(&answered(last, None)).unwrap());
+        assert!(
+            both.answered(&mut run.probe, &answered(last, None))
+                .unwrap()
+        );
+    }
+
+    /// The chain windows the requests asked IB's client for, in days.
+    fn windows(run: &Run) -> Vec<Value> {
+        run.requests()
+            .into_iter()
+            .map(|(_, _, params)| params["ib_contracts"][0]["max_expiry_days"].clone())
+            .collect()
+    }
+
+    /// A start's answer within the chain's 70 days, for one expiry and the next, lists one OG
+    /// expiry, as a product listing less often than monthly would: the rotator asks again over
+    /// twice the window, whose answer lists the next one, 26 March 2027, so the start's set and
+    /// the rotation at the front's expiry are a backtest's.
+    #[rstest]
+    fn a_live_start_widens_the_chain_until_it_lists_the_expiries_read_and_the_next() {
+        let rotator = Rotator::live(vec![series("GC.GLBX", &["OG"], 1)]);
+        let mut run = Run::at("2026-12-14T12:00:00Z");
+        rotator.request(&mut run.probe).unwrap();
+        run.answer(&[option("OGF27 C3700.GLBX", "GCG27", OGF27, LISTED)]);
+        let first = *run.request_ids().last().unwrap();
+
+        let narrow = rotator
+            .answered(&mut run.probe, &answered(first, None))
+            .unwrap();
+        run.answer(&[option(
+            "OGJ27 C3700.GLBX",
+            "GCK27",
+            "2027-03-26T17:30:00Z",
+            LISTED,
+        )]);
+        let second = *run.request_ids().last().unwrap();
+        let wide = rotator
+            .answered(&mut run.probe, &answered(second, None))
+            .unwrap();
+
+        assert!(!narrow);
+        assert!(wide);
+        assert_eq!(windows(&run), [json!(70), json!(140)]);
+    }
+
+    /// The window widens up to 366 days, past which the start goes on with the expiries listed.
+    #[rstest]
+    fn a_live_start_widens_the_chain_up_to_a_year_then_reads_what_is_listed() {
+        let rotator = Rotator::live(vec![series("GC.GLBX", &["OG"], 1)]);
+        let mut run = Run::at("2026-12-14T12:00:00Z");
+        rotator.request(&mut run.probe).unwrap();
+        run.answer(&[option("OGF27 C3700.GLBX", "GCG27", OGF27, LISTED)]);
+        let mut started = Vec::new();
+
+        for _ in 0..4 {
+            let last = *run.request_ids().last().unwrap();
+            started.push(
+                rotator
+                    .answered(&mut run.probe, &answered(last, None))
+                    .unwrap(),
+            );
+        }
+
+        assert_eq!(started, [false, false, false, true]);
+        assert_eq!(
+            windows(&run),
+            [json!(70), json!(140), json!(280), json!(366)]
+        );
+    }
+
+    /// A refresh's answer listing too few expiries is asked again over a wider window, as a
+    /// start's is.
+    #[rstest]
+    fn a_refresh_widens_the_chain_as_a_start_does() {
+        let gold = series("GC.GLBX", &["OG"], 1);
+        let rotator = Rotator::live(vec![gold]);
+        let mut run = Run::at("2026-12-14T12:00:00Z");
+        run.answer(&[
+            option("OGF27 C3700.GLBX", "GCG27", OGF27, LISTED),
+            option("OGG27 C3700.GLBX", "GCJ27", OGG27, LISTED),
+        ]);
+        rotator
+            .start(&mut run.probe, at("2026-12-14T12:00:00Z"))
+            .unwrap();
+        run.until(&rotator, "2026-12-29T00:00:00Z");
+        let refreshes = run.requests().len();
+        let last = *run.request_ids().last().unwrap();
+
+        rotator
+            .answered(&mut run.probe, &answered(last, None))
+            .unwrap();
+
+        let windows = windows(&run);
+        assert_eq!(windows.len(), refreshes + 1);
+        assert_eq!(windows[refreshes - 1..], [json!(70), json!(140)]);
     }
 
     /// The client lists every contract at the start with no time of its listing, so each counts
@@ -755,6 +878,24 @@ mod live {
             }
         }
         assert_eq!(run.requests().len(), 15, "a request before each midnight");
+    }
+
+    /// A model strategy reading no option series has a live rotator of none, which asks for no
+    /// definitions and sets no alert, of a refresh or of a change.
+    #[rstest]
+    fn a_live_rotator_of_no_series_asks_nothing_and_sets_no_alert() {
+        let rotator = Rotator::live(vec![]);
+        let mut run = Run::at("2026-12-14T12:00:00Z");
+
+        let requested = rotator.request(&mut run.probe).unwrap();
+        let rotation = rotator
+            .start(&mut run.probe, at("2026-12-14T12:00:00Z"))
+            .unwrap();
+
+        assert!(!requested);
+        assert!(rotation.changes.is_empty() && rotation.joined().is_empty());
+        assert_eq!(run.probe.clock().timer_names(), Vec::<&str>::new());
+        assert!(run.requests().is_empty());
     }
 
     /// A weekly is listed only some weeks: a product the client lists no contract of now is

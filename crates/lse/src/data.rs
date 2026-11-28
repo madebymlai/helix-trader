@@ -85,8 +85,8 @@ use nautilus_core::{
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
     data::{CustomData, DEPTH10_LEN},
-    identifiers::{ClientId, InstrumentId, Venue},
-    instruments::Instrument,
+    identifiers::{ClientId, InstrumentId, Symbol, Venue},
+    instruments::{Instrument, InstrumentAny},
 };
 
 use self::{exchange::ExchangeAccess, streams::LseStreams};
@@ -98,7 +98,7 @@ use crate::{
     common::{
         consts::{CME_MARKET, LseExchange},
         credential::{LseCredential, LseProduct},
-        symbol::LseInstrument,
+        symbol::{CmeContract, LseInstrument},
     },
     config::LseDataClientConfig,
     http::{
@@ -296,14 +296,18 @@ impl LseDataClient {
             let (rows, read) = select(&instrument)?;
             let http = self.http(instrument.product())?;
             let precisions = precisions(&self.cache, id)?;
-            let expiry = match instrument {
-                LseInstrument::CmeOption(_) => Some(expiry(&self.cache, id)?),
+            let defined = match instrument {
+                LseInstrument::CmeOption(_) => Some(OptionDefined::of(
+                    &self.cache,
+                    id,
+                    now.to_zoned(TimeZone::UTC).year(),
+                )?),
                 _ => None,
             };
             let start = start.with_context(|| format!("a request of {id} needs a start"))?;
-            Ok::<_, anyhow::Error>((instrument, rows, read, http, precisions, expiry, start))
+            Ok::<_, anyhow::Error>((instrument, rows, read, http, precisions, defined, start))
         })();
-        let (instrument, rows, read, http, precisions, expiry, start) = match checked {
+        let (instrument, rows, read, http, precisions, defined, start) = match checked {
             Ok(checked) => checked,
             Err(e) => {
                 self.fail(request_id, format!("{e:#}"));
@@ -324,8 +328,10 @@ impl LseDataClient {
                     ExportQuery::listing(CME_MARKET, listing.pair_id, rows, start, to)
                 }
                 LseInstrument::CmeOption(option) => {
-                    let expiry = expiry.expect("an option's expiry, read above");
-                    let listing = listings.option_listing(&lookup, &option, expiry).await?;
+                    let defined = defined.expect("an option's definition, read above");
+                    let listing = listings
+                        .option_listing(&lookup, &option, &defined.underlying, defined.expiry)
+                        .await?;
                     ExportQuery::listing(CME_MARKET, listing.pair_id, rows, start, to)
                 }
                 LseInstrument::Nasdaq(stock) => ExportQuery::stock(&stock, rows, start, to),
@@ -1012,23 +1018,42 @@ fn precisions(cache: &CacheView, id: InstrumentId) -> anyhow::Result<(u8, u8)> {
     Ok((instrument.price_precision(), instrument.size_precision()))
 }
 
-/// Returns the instant `id`'s definition in `cache` expires at.
-///
-/// # Errors
-///
-/// Returns an error if `cache` has no definition of `id`, or one with no expiry.
-fn expiry(cache: &CacheView, id: InstrumentId) -> anyhow::Result<Timestamp> {
-    let cache = cache.borrow();
-    let expiration = cache
-        .instrument(&id)
-        .and_then(|instrument| instrument.expiration_ns())
-        .with_context(|| {
-            format!(
-                "{id} has no definition with an expiry in the cache: an option's listing at LSE is \
-                 found by the instant it expires"
-            )
-        })?;
-    Ok(Timestamp::from(expiration))
+/// What a CME option's definition says that LSE's listing of it is found by: the future it sits
+/// on, whose listings hold it, and the instant it expires (`CmeListings::option_listing`).
+#[derive(Debug, Clone)]
+pub(super) struct OptionDefined {
+    pub(super) underlying: CmeContract,
+    pub(super) expiry: Timestamp,
+}
+
+impl OptionDefined {
+    /// Returns what `id`'s definition in `cache` says, its underlying's two-digit year resolved
+    /// against `reference_year` (`CmeContract::from_instrument_id`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `cache` has no option definition of `id`, or its underlying is no CME
+    /// futures contract.
+    pub(super) fn of(
+        cache: &CacheView,
+        id: InstrumentId,
+        reference_year: i16,
+    ) -> anyhow::Result<Self> {
+        let cache = cache.borrow();
+        let Some(InstrumentAny::OptionContract(option)) = cache.instrument(&id) else {
+            anyhow::bail!(
+                "{id} has no option definition in the cache: an option's listing at LSE is found \
+                 by the future it sits on and the instant it expires"
+            );
+        };
+        let underlying = InstrumentId::new(Symbol::new(option.underlying), id.venue);
+        Ok(Self {
+            underlying: CmeContract::from_instrument_id(underlying, reference_year).with_context(
+                || format!("{id}'s definition sits it on {underlying}, no CME futures contract"),
+            )?,
+            expiry: Timestamp::from(option.expiration_ns),
+        })
+    }
 }
 
 fn send(sender: &EventSender<DataEvent>, event: DataEvent) {
