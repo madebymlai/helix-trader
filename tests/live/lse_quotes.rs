@@ -275,11 +275,15 @@ async fn a_gc_contract_s_level_1_streams_from_lse_s_cme_stream_for_a_minute() {
             && quote.ts_event.as_u64() > 1_000_000_000_000_000_000),
         "a quote crossed, at another precision or not in nanoseconds"
     );
+    let sides = |side| trades.iter().filter(|t| t.aggressor_side == side).count();
+    println!(
+        "{gcz26}: trades by side, bought {}, sold {}, none {}",
+        sides(AggressorSide::Buy),
+        sides(AggressorSide::Sell),
+        sides(AggressorSide::NoAggressor)
+    );
     assert!(
-        trades
-            .iter()
-            .all(|trade| trade.aggressor_side == AggressorSide::NoAggressor
-                && trade.price.precision == 2),
-        "a trade with an aggressor side or at another precision"
+        trades.iter().all(|trade| trade.price.precision == 2),
+        "a trade at another precision"
     );
 }

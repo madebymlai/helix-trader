@@ -42,17 +42,20 @@
 //! Nautilus' Databento decoder turns each record into Nautilus data, because LSE's records are
 //! Databento's. It uses the contract's price precision:
 //! - Level 1 (`decode_mbp1_msg`): the best bid and offer becomes a quote, with LSE's sizes. A trade
-//!   that is not an opening becomes a trade. It has LSE's aggressor side, which is none for the `N`
-//!   LSE gives every trade ("the feed does not say which side took it").
+//!   that is not an opening becomes a trade. It has the record's aggressor side, the side that took
+//!   the resting order: `B` a buyer, `A` a seller, and none for `N`, which LSE gives a trade the
+//!   exchange names no side of, as the opening auction's.
 //! - Level 2 (`decode_mbp10_msg`): the ten levels on each side, after the record's change, become
 //!   an `OrderBookDepth` with each level's order count. An empty level has none. The contract
 //!   opens with its last ten levels.
 //! - Level 3 (`decode_mbo_msg`): an order added (`A`), changed (`M`) or removed (`C`) becomes an
-//!   `OrderBookDelta`. An event with no action (`N`) gives none.
+//!   `OrderBookDelta`. An event with no action (`N`) gives none, and nor do a trade (`T`) and the
+//!   fills of resting orders it made (`F`), whose book changes come as the order events before
+//!   them; Level 1 carries the trade.
 //!
 //! LSE's Level 3 opens with no book ("the stream carries order events and no opening book"). So a
 //! contract's deltas start at its first order event, and none is invented. LSE flags the last
-//! event of each exchange message (128, `F_LAST`). The deltas are gathered until that event, then
+//! event of each exchange message, or of a trade with its fills (128, `F_LAST`). The deltas are gathered until that event, then
 //! sent as one `OrderBookDeltas`, as Nautilus' Databento client sends a live event's. A flagged
 //! event with no delta also ends its message. Its `F_LAST` goes on the message's last delta, as
 //! the decoder does on history (`MboDeltaBuffer`). So every event ends `F_LAST` (Nautilus' adapter

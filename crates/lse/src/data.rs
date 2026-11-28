@@ -533,7 +533,9 @@ impl DataClient for LseDataClient {
         })
     }
 
-    /// Streams the trades of each instrument, with no aggressor side (see `LseStreams`).
+    /// Streams the trades of each instrument (see `LseStreams`): a `GLBX` contract's and an `XNAS`
+    /// stock's with the aggressor side of LSE's record, an `OPRA` contract's with none, as LSE's
+    /// ticks give none.
     ///
     /// Each trade uses the precision of the instrument's definition in the cache. An `OPRA`
     /// contract's trades come through one subscription to its underlying's chain, which covers
