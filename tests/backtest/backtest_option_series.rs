@@ -1,6 +1,6 @@
 //! Tests option series in a dataset run, on GLBX and OPRA.
 //!
-//! The catalog defines gold's options on GLBX and SPX's on OPRA, as fill-catalog stores
+//! The catalog defines gold's options on GLBX and SPXW's on OPRA, as fill-catalog stores
 //! Databento's definitions, each once, known from its `ts_init`. The run is from 00:00 on Monday
 //! 28 December 2026 to 00:00 on Thursday 31 December, the definitions refreshed at midnight UTC.
 //!
@@ -10,13 +10,14 @@
 //!   30th. Its 3800 call, listed at 15:00 on the 28th, joins at the refresh at midnight.
 //! - Then OGG27's 3700 call, the next monthly's.
 //!
-//! On OPRA, the series reads the root SPX and its weekly root SPXW on SPX at their nearest expiry:
-//! SPXW's 6000 call until it expires at 21:00 on the 29th, then SPX's January 6000 call.
+//! On OPRA, the series reads SPXW, SPX's weekly root, on SPXW, the underlying Nautilus' Databento
+//! decoder gives its options, at its nearest expiry: its 6000 call expiring at 21:00 on the 29th,
+//! then its January 6000 call.
 //!
 //! GLBX's trades carry the side the source records, OPRA's none. The catalog also stores trades
 //! of each contract while it is out of the set, which the run must not hand any feature: OG1F27's
-//! 3700 call at 09:00 on the 28th, its 3800 call at 22:00, OGG27's at 10:00 on the 30th, and SPX's
-//! at 15:00 on the 29th.
+//! 3700 call at 09:00 on the 28th, its 3800 call at 22:00, OGG27's at 10:00 on the 30th, and
+//! SPXW's January call at 15:00 on the 29th.
 //!
 //! The strategy trades IC's gold, quoted every minute, so each decision, every 6 hours, is fresh.
 //! The feature (`OptionFlow`) logs each trade it reads and each set it is told of, with each
@@ -62,7 +63,7 @@ const OG1F27_C: &str = "OG1F27 C3700.GLBX";
 const OG1F27_LATE: &str = "OG1F27 C3800.GLBX";
 const OGG27_C: &str = "OGG27 C3700.GLBX";
 const SPXW: &str = "SPXW  261229C06000000.OPRA";
-const SPX: &str = "SPX   270115C06000000.OPRA";
+const SPXW_JAN: &str = "SPXW  270115C06000000.OPRA";
 
 const OGF27: &str = "2026-12-28T18:30:00Z";
 const OG1F27: &str = "2026-12-30T18:30:00Z";
@@ -122,8 +123,8 @@ fn definitions() -> Vec<InstrumentAny> {
         option(OG1F27_C, "GCG27", "3700.0", OG1F27, LISTED),
         option(OG1F27_LATE, "GCG27", "3800.0", OG1F27, LISTED_LATE),
         option(OGG27_C, "GCJ27", "3700.0", "2027-01-26T18:30:00Z", LISTED),
-        option(SPXW, "SPX", "6000.00", SPXW_EXPIRY, LISTED),
-        option(SPX, "SPX", "6000.00", "2027-01-15T14:30:00Z", LISTED),
+        option(SPXW, "SPXW", "6000.00", SPXW_EXPIRY, LISTED),
+        option(SPXW_JAN, "SPXW", "6000.00", "2027-01-15T21:00:00Z", LISTED),
     ]
 }
 
@@ -150,12 +151,12 @@ fn trades() -> Vec<TradeTick> {
         trade(OG1F27_C, ts(OGF27), "21.0", 1, Sell),
         trade(OG1F27_LATE, day(28, "22:00:00"), "10.0", 4, Buy),
         trade(OG1F27_LATE, day(29, "03:00:00"), "11.0", 5, Buy),
-        trade(SPX, day(29, "15:00:00"), "40.00", 1, NoAggressor),
+        trade(SPXW_JAN, day(29, "15:00:00"), "40.00", 1, NoAggressor),
         trade(SPXW, day(29, "16:00:00"), "12.20", 1, NoAggressor),
         trade(OGG27_C, day(30, "10:00:00"), "80.0", 1, Buy),
         trade(OG1F27_C, day(30, "12:00:00"), "22.0", 2, Sell),
-        trade(SPX, day(30, "15:00:00"), "41.00", 3, NoAggressor),
-        trade(SPX, day(30, "16:00:00"), "41.50", 1, NoAggressor),
+        trade(SPXW_JAN, day(30, "15:00:00"), "41.00", 3, NoAggressor),
+        trade(SPXW_JAN, day(30, "16:00:00"), "41.50", 1, NoAggressor),
         trade(OGG27_C, day(30, "20:00:00"), "81.0", 6, Buy),
     ]
 }
@@ -206,8 +207,8 @@ fn gold() -> OptionSeries {
     options("GC.GLBX", &["OG", "OG1"], 1)
 }
 
-fn spx() -> OptionSeries {
-    options("SPX.OPRA", &["SPX", "SPXW"], 1)
+fn spxw() -> OptionSeries {
+    options("SPXW.OPRA", &["SPXW"], 1)
 }
 
 /// What the feature saw, in order.
@@ -401,13 +402,13 @@ fn traded(id: &str, side: AggressorSide) -> Seen {
 fn a_feature_reads_each_trade_of_the_sets_once_told_of_each_change() {
     use AggressorSide::{Buy, NoAggressor, Sell};
 
-    let (_, seen) = run(&[gold(), spx()], definitions()).unwrap();
+    let (_, seen) = run(&[gold(), spxw()], definitions()).unwrap();
 
     assert_eq!(
         seen,
         [
             set("GC.GLBX", &[(OGF27_C, "3700.0"), (OGF27_P, "3700.0")], &[]),
-            set("SPX.OPRA", &[(SPXW, "6000.00")], &[]),
+            set("SPXW.OPRA", &[(SPXW, "6000.00")], &[]),
             traded(OGF27_C, Buy),
             traded(OGF27_P, Sell),
             traded(SPXW, NoAggressor),
@@ -417,10 +418,10 @@ fn a_feature_reads_each_trade_of_the_sets_once_told_of_each_change() {
             set("GC.GLBX", &[(OG1F27_LATE, "3800.0")], &[]),
             traded(OG1F27_LATE, Buy),
             traded(SPXW, NoAggressor),
-            set("SPX.OPRA", &[(SPX, "6000.00")], &[SPXW]),
+            set("SPXW.OPRA", &[(SPXW_JAN, "6000.00")], &[SPXW]),
             traded(OG1F27_C, Sell),
-            traded(SPX, NoAggressor),
-            traded(SPX, NoAggressor),
+            traded(SPXW_JAN, NoAggressor),
+            traded(SPXW_JAN, NoAggressor),
             set("GC.GLBX", &[(OGG27_C, "3700.0")], &[OG1F27_C, OG1F27_LATE]),
             traded(OGG27_C, Buy),
         ]
@@ -428,11 +429,11 @@ fn a_feature_reads_each_trade_of_the_sets_once_told_of_each_change() {
 }
 
 /// The flow is GLBX's volume by its sides and OPRA's by the tick rule: SPXW's second trade is up,
-/// its third down, and SPX's first, after SPXW left, has none, its second up. The first decision
+/// its third down, and its January call's first, after December's left, has none, its second up. The first decision
 /// with a trade read is at 12:00 on the 28th, 10 ms after the grid time.
 #[rstest]
 fn the_dataset_rows_carry_the_feature_of_the_sets() {
-    let (rows, _) = run(&[gold(), spx()], definitions()).unwrap();
+    let (rows, _) = run(&[gold(), spxw()], definitions()).unwrap();
 
     let decided = |day_of: u8, time: &str| day(day_of, time) + SignedDuration::from_millis(10);
     assert_eq!(

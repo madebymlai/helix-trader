@@ -70,8 +70,10 @@ impl Display for OptionProduct {
 ///
 /// In `[data] series` it is written `{ data = "trades", option_underlying = "GC.GLBX", products =
 /// ["OG", "OG1"], expiries = 2 }`. The underlying is named under its venue: a futures root of the
-/// roll calendar (`GC.GLBX`), whose options sit on its dated contracts, or any other instrument
-/// (`SPX.OPRA`), whose options sit on it. It is built only through `new`.
+/// roll calendar (`GC.GLBX`), whose options sit on its dated contracts, or any other underlying
+/// (`SPX.OPRA`), whose options sit on it. An option's underlying is the one its definition names,
+/// as Nautilus' decoder writes it: Databento's OPRA records name an OPRA root's own (SPXW's options
+/// are on `SPXW.OPRA`, not on SPX). It is built only through `new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OptionSeries {
     data: NautilusDataType,

@@ -10,6 +10,7 @@ use std::num::NonZeroUsize;
 
 use jiff::{SignedDuration, Timestamp};
 use nautilus_core::UnixNanos;
+use nautilus_databento::loader::DatabentoDataLoader;
 use nautilus_model::{
     data::NautilusDataType,
     enums::{AssetClass, OptionKind},
@@ -220,7 +221,7 @@ fn spx() -> Vec<OptionContract> {
         ),
         option(
             "SPXW  261211C06000000.OPRA",
-            "SPX",
+            "SPXW",
             "2026-12-11T21:00:00Z",
             LISTED,
         ),
@@ -233,19 +234,54 @@ fn spx() -> Vec<OptionContract> {
     ]
 }
 
-/// SPXW's weeklies and SPX's monthlies are options on SPX itself, by OCC's roots.
-#[rstest]
-fn an_opra_series_reads_its_roots_on_their_underlying() {
-    let set = set_at(
-        &series("SPX.OPRA", &["SPX", "SPXW"], 2),
-        &spx(),
-        at("2026-12-01T00:00:00Z"),
-    );
+/// Databento's definitions of SPX's and SPXW's 6000 calls expiring at 21:00 UTC on 18 December
+/// 2026, of 25 November (`venues/databento/test_data/`), as Nautilus' Databento decoder gives
+/// them: SPX's on SPX, SPXW's on SPXW, its root, as Databento's OPRA record names the underlying.
+fn spx_and_spxw_defined() -> Vec<InstrumentAny> {
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    DatabentoDataLoader::new(Some(
+        format!("{manifest}/src/venues/databento/publishers.json").into(),
+    ))
+    .unwrap()
+    .load_instruments(
+        std::path::Path::new(&format!(
+            "{manifest}/src/venues/databento/test_data/definition_spx_spxw_261218c6000.dbn.zst"
+        )),
+        false,
+        false,
+        None,
+    )
+    .unwrap()
+}
 
-    assert_eq!(
-        *set.members(),
-        ids(&["SPX   261218C06000000.OPRA", "SPXW  261211C06000000.OPRA"])
-    );
+#[rstest]
+#[case::spx_on_spx("SPX.OPRA", "SPX", "SPX   261218C06000000.OPRA")]
+#[case::spxw_on_spxw("SPXW.OPRA", "SPXW", "SPXW  261218C06000000.OPRA")]
+fn an_opra_root_s_options_are_on_the_underlying_nautilus_gives_them(
+    #[case] underlying: &str,
+    #[case] root: &str,
+    #[case] contract: &str,
+) {
+    let read = series(underlying, &[root], 1)
+        .defined(&spx_and_spxw_defined())
+        .unwrap();
+
+    let read: BTreeSet<InstrumentId> = read.iter().map(|contract| contract.id).collect();
+    assert_eq!(read, ids(&[contract]));
+}
+
+#[rstest]
+fn spxw_named_on_spx_is_refused_naming_spxw_its_underlying() {
+    let spx = series("SPX.OPRA", &["SPX", "SPXW"], 1);
+
+    let err = spx
+        .defined(&spx_and_spxw_defined())
+        .unwrap_err()
+        .to_string();
+
+    for named in [spx.to_string().as_str(), "SPXW.OPRA", "SPX.OPRA"] {
+        assert!(err.contains(named), "{named}: {err}");
+    }
 }
 
 fn defined(contracts: Vec<OptionContract>) -> Vec<InstrumentAny> {
@@ -279,7 +315,7 @@ fn the_definitions_of_a_series_are_those_of_its_products_on_its_underlying() {
 #[case::an_opra_root_on_another_underlying(
     series("AAPL.OPRA", &["AAPL", "SPXW"], 1),
     spx(),
-    &["SPXW", "SPX.OPRA", "AAPL.OPRA"]
+    &["SPXW", "SPXW.OPRA", "AAPL.OPRA"]
 )]
 fn a_series_naming_a_product_not_on_its_underlying_is_refused_naming_it(
     #[case] series: OptionSeries,
