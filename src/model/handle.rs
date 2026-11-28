@@ -132,7 +132,7 @@ use super::{
 };
 use crate::{
     option_series::{Rotation, Rotator},
-    rolls::Roller,
+    rolls::{self, Roller},
     strategy::{
         orders::{self, Trade},
         requirements::{CustomSeries, TickSeries},
@@ -140,6 +140,7 @@ use crate::{
         subscriptions::Subscriptions,
         warmup::{self, Warmup},
     },
+    venues::StreamLimits,
 };
 
 /// Where a handle runs, and so what it does at a decision.
@@ -150,8 +151,12 @@ pub enum Mode {
     Backtest { models: PathBuf },
     /// As `Backtest`, with a warmup that requests the history up to now (`Warmup::live`) and a
     /// roller that loads each post contract before its roll (`Roller::live`). The node's retrain
-    /// actor runs its retrains (`launcher::RetrainActor`).
-    Live { models: PathBuf },
+    /// actor runs its retrains (`launcher::RetrainActor`). The start refuses to stream more
+    /// contracts at once than `limits` allow (`venues::stream_limits`).
+    Live {
+        models: PathBuf,
+        limits: StreamLimits,
+    },
     /// Opens the target of each decision at the reference stake of the dataset balance. Collects
     /// the rows it settles in `rows`.
     Dataset { rows: SettledRows },
@@ -249,6 +254,9 @@ pub struct ModelHandle {
     subscriptions: Subscriptions,
     roller: Roller,
     rotator: Rotator,
+    /// The tick series the strategy streams, which the start counts against `limits`.
+    ticks: Vec<TickSeries>,
+    limits: StreamLimits,
 }
 
 #[derive(Debug)]
@@ -291,6 +299,10 @@ impl ModelHandle {
         };
         let warmup = features.warmed(warmup);
         let instrument_ids = ticks.iter().map(|tick| tick.instrument_id).collect();
+        let limits = match mode {
+            Mode::Live { limits, .. } => limits.clone(),
+            Mode::Backtest { .. } | Mode::Dataset { .. } => StreamLimits::default(),
+        };
         let roller = match mode {
             Mode::Live { .. } => Roller::live(instrument_ids),
             Mode::Backtest { .. } | Mode::Dataset { .. } => Roller::replayed(instrument_ids),
@@ -307,7 +319,7 @@ impl ModelHandle {
         };
         let delay = warmup::bar_build_delay(&requirements.bar_types);
         let serving = match mode {
-            Mode::Backtest { models } | Mode::Live { models } => {
+            Mode::Backtest { models } | Mode::Live { models, .. } => {
                 let models = blueprint.model_store(models)?;
                 Serving::Deciding(Box::new(Deciding {
                     models: RefCell::new(DecidingModels::new(&models)?),
@@ -346,8 +358,11 @@ impl ModelHandle {
             Serving::Dataset { targets, .. } => targets.atr_bar_type(),
         };
         let bar_types = requirements.bar_types.iter().copied().chain(atr_bars);
-        let subscriptions =
-            Subscriptions::new(bar_types.collect(), ticks, requirements.custom.clone());
+        let subscriptions = Subscriptions::new(
+            bar_types.collect(),
+            ticks.clone(),
+            requirements.custom.clone(),
+        );
         let subscriptions = match mode {
             Mode::Live { .. } => subscriptions.live(),
             Mode::Backtest { .. } | Mode::Dataset { .. } => subscriptions,
@@ -363,6 +378,8 @@ impl ModelHandle {
             warmup: Rc::new(warmup),
             roller,
             rotator,
+            ticks,
+            limits,
         }))
     }
 
@@ -452,6 +469,17 @@ impl ModelHandle {
         let now = strategy.clock().utc_now();
         self.roller.start(strategy, now)?;
         let rotation = self.rotator.start(strategy, now)?;
+        let streamed: Vec<(NautilusDataType, InstrumentId)> = rotation
+            .joined()
+            .iter()
+            .cloned()
+            .chain(
+                self.ticks
+                    .iter()
+                    .map(|tick| (tick.data.clone(), rolls::front(tick.instrument_id, now))),
+            )
+            .collect();
+        self.limits.refuse_past(&streamed)?;
         let (read, fed) = self.option_ticks(&rotation);
         self.warmup.start_reading(strategy, now, &read, &fed)?;
         self.subscriptions.start(strategy, now);
@@ -2167,7 +2195,10 @@ mod tests {
     }
 
     fn live(models: PathBuf) -> Mode {
-        Mode::Live { models }
+        Mode::Live {
+            models,
+            limits: StreamLimits::default(),
+        }
     }
 
     fn live_handle(

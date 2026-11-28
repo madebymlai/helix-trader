@@ -26,6 +26,7 @@ use helix_trader::{
     },
     option_series::{OptionProduct, OptionSeries, SetChange},
     strategy::{Declared, IndicatorArgs, Series, requirements::DataRequirements},
+    venues::{StreamLimit, StreamLimits},
 };
 use jiff::SignedDuration;
 use nautilus_common::{
@@ -450,13 +451,15 @@ struct Ran {
 /// Runs the strategy on a node until it stops the node, or 30 s, IB's client holding the contracts
 /// `listed` gives of the front and next expiries.
 fn run(listed: impl FnOnce(UnixNanos, UnixNanos) -> Vec<InstrumentAny>) -> Ran {
-    run_answering(listed, None)
+    run_answering(listed, None, StreamLimits::default())
 }
 
-/// Runs the strategy as `run` does, IB's client answering with `failure` if any.
+/// Runs the strategy as `run` does, IB's client answering with `failure` if any, the live data
+/// streaming as many contracts at once as `limits` allow.
 fn run_answering(
     listed: impl FnOnce(UnixNanos, UnixNanos) -> Vec<InstrumentAny>,
     failure: Option<&'static str>,
+    limits: StreamLimits,
 ) -> Ran {
     let now = get_atomic_clock_realtime().get_time_ns();
     let front = UnixNanos::from(now.as_u64() + 3_000_000_000);
@@ -490,6 +493,7 @@ fn run_answering(
         &blueprint,
         &Mode::Live {
             models: dir.path().join("models"),
+            limits,
         },
     )
     .unwrap();
@@ -644,6 +648,7 @@ fn a_start_failing_on_the_definitions_answer_stops_the_node_unread(
     let ran = run_answering(
         |front, _| vec![option("OG1F27 C3700.GLBX", "GCG27", front)],
         answer,
+        StreamLimits::default(),
     );
 
     let [failure] = <[String; 1]>::try_from(ran.shutdowns).unwrap();
@@ -662,5 +667,44 @@ fn a_start_failing_on_the_definitions_answer_stops_the_node_unread(
         })
         .collect();
     assert_eq!(asked, windows);
+    assert!(ran.asked.trades.is_empty() && ran.asked.subscribed.is_empty());
+}
+
+/// The front expiry's two options and GCG27, the future they sit on, are three contracts at
+/// Level 1 of GLBX's live data, past a plan holding two at once: the start fails once IB's answer
+/// sizes the set, naming the three and the two and what sets the limit, before anything is warmed
+/// or subscribed, rather than LSE closing Level 1, the futures' data with it.
+#[rstest]
+fn a_set_past_the_contracts_its_live_data_streams_at_once_stops_the_node_unread() {
+    let limits = StreamLimits::new(vec![StreamLimit::new(
+        Venue::new("GLBX"),
+        vec![NautilusDataType::QuoteTick, NautilusDataType::TradeTick],
+        2,
+        "a plan of two",
+    )]);
+
+    let ran = run_answering(
+        |front, next| {
+            vec![
+                option("OGF27 C3700.GLBX", "GCG27", front),
+                option("OGF27 P3700.GLBX", "GCG27", front),
+                option("OGG27 C3700.GLBX", "GCJ27", next),
+                future("GCG27.GLBX", next),
+                future("GCJ27.GLBX", UnixNanos::from(next.as_u64() + DAY_NS)),
+            ]
+        },
+        None,
+        limits,
+    );
+
+    let [failure] = <[String; 1]>::try_from(ran.shutdowns).unwrap();
+    let numbers: Vec<&str> = failure
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .collect();
+    assert!(
+        numbers.contains(&"3") && numbers.contains(&"2") && failure.contains("a plan of two"),
+        "{failure}"
+    );
     assert!(ran.asked.trades.is_empty() && ran.asked.subscribed.is_empty());
 }

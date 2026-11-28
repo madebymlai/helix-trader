@@ -666,6 +666,97 @@ pub fn live_definitions_client(venue: Venue) -> ClientId {
         .map_or_else(|| row.live_data.client(), Broker::data_client)
 }
 
+/// How many contracts a live data source streams of a venue at once, in some data kinds: LSE's
+/// CME stream, at Level 1, as many as the CME key's plan holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamLimit {
+    venue: Venue,
+    kinds: Vec<NautilusDataType>,
+    contracts: usize,
+    /// What sets the limit, as an error names it.
+    source: String,
+}
+
+impl StreamLimit {
+    /// Returns the limit of `contracts` at once of `venue` in `kinds`, set by `source`.
+    #[must_use]
+    pub fn new(
+        venue: Venue,
+        kinds: Vec<NautilusDataType>,
+        contracts: usize,
+        source: impl Into<String>,
+    ) -> Self {
+        Self {
+            venue,
+            kinds,
+            contracts,
+            source: source.into(),
+        }
+    }
+}
+
+/// The limits of the contracts a live run's data sources stream at once (`stream_limits`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamLimits(Vec<StreamLimit>);
+
+impl StreamLimits {
+    #[must_use]
+    pub fn new(limits: Vec<StreamLimit>) -> Self {
+        Self(limits)
+    }
+
+    /// Refuses `streamed`, the data kinds and contracts a run is to stream at once, if it holds
+    /// more contracts than a limit allows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a limit counts more contracts than it holds, naming the count, the
+    /// limit and what sets it.
+    pub fn refuse_past(&self, streamed: &[(NautilusDataType, InstrumentId)]) -> anyhow::Result<()> {
+        for limit in &self.0 {
+            let mut counted: Vec<InstrumentId> = Vec::new();
+            for (kind, id) in streamed {
+                if id.venue == limit.venue && limit.kinds.contains(kind) && !counted.contains(id) {
+                    counted.push(*id);
+                }
+            }
+            anyhow::ensure!(
+                counted.len() <= limit.contracts,
+                "the run would stream {} contracts of {} at once, past the {} that {} holds, which \
+                 refuses one more by closing the stream, the other contracts' data with it: read \
+                 fewer expiries or products, or a plan holding more",
+                counted.len(),
+                limit.venue,
+                limit.contracts,
+                limit.source
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Returns the limits of the contracts a live run reading `requirements` streams at once, read
+/// before anything connects: for an option series on `GLBX`, whose live data is LSE's CME stream,
+/// the Level 1 contracts the CME key's plan holds (`lse::stream_limit`), its sets' size known only
+/// once the definitions client answers at the start.
+///
+/// # Errors
+///
+/// Returns an error if the CME key is missing or LSE does not answer its plan, or its plan has no
+/// cap LSE documents.
+pub async fn stream_limits(requirements: &DataRequirements) -> anyhow::Result<StreamLimits> {
+    let lse_cme = requirements.options.iter().any(|series| {
+        let venue = series.underlying().venue;
+        venue == Venue::GLBX() && Row::of(venue).live_data == LiveDataSource::Lse
+    });
+    let mut limits = Vec::new();
+
+    if lse_cme {
+        limits.push(lse::stream_limit(LseDataClientConfig::default()).await?);
+    }
+    Ok(StreamLimits::new(limits))
+}
+
 /// Returns the client a live run asks the definitions of `series`' contracts expiring within
 /// `window` of, and the params of its request (`request_instruments`), as
 /// `live_definitions_client` names it for the series' venue: IB's for `GLBX` and `OPRA`, the

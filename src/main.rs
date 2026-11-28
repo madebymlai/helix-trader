@@ -566,6 +566,7 @@ async fn live_on_models<S: ModelStrategy>(args: &LiveArgs, live: &Live) -> anyho
     );
     let mode = Mode::Live {
         models: args.models.clone(),
+        limits: venues::stream_limits(&requirements).await?,
     };
     let strategy = S::new(config, mode)?;
     live.run(&requirements, &strategy.warmup(), strategy, retraining)

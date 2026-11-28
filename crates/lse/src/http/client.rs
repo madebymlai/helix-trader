@@ -27,7 +27,10 @@ use sha2::{Digest, Sha256};
 
 use super::{
     error::LseHttpError,
-    models::{LseFactors, LsePair, LsePairs, LseRefusal, ReferenceCatalogue, ReferenceCollection},
+    models::{
+        LseFactors, LsePair, LsePairs, LseRefusal, LseUsage, ReferenceCatalogue,
+        ReferenceCollection,
+    },
     query::{ExportQuery, FactorsQuery, MacroQuery, PairsQuery, ReferenceQuery},
 };
 use crate::common::credential::LseCredential;
@@ -38,6 +41,7 @@ const REFERENCE_PATH: &str = "/v3/reference";
 const REFERENCE_EXPORT_PATH: &str = "/v3/reference/export";
 const MACRO_EXPORT_PATH: &str = "/v3/macro/export";
 const FACTORS_PATH: &str = "/v3/factors";
+const USAGE_PATH: &str = "/v3/usage";
 const API_KEY_HEADER: &str = "X-API-Key";
 const CHECKSUM_HEADER: &str = "x-checksum-sha256";
 const EXPORT_ID_HEADER: &str = "x-export-id";
@@ -195,6 +199,15 @@ impl LseHttpClient {
                 return Ok(pairs);
             }
         }
+    }
+
+    /// Returns what the key may do (`/v3/usage`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the call fails, as with `export`.
+    pub async fn usage(&self) -> Result<LseUsage, LseHttpError> {
+        self.json::<(), _>("usage", USAGE_PATH, None).await
     }
 
     /// Returns the splits and dividends of the instrument in `query`.

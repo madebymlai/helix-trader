@@ -2152,6 +2152,7 @@ mod model_handle {
             targets::Side,
         },
         strategy::{Declared, EmaArgs, IndicatorsConfig, Series, risk::R},
+        venues::StreamLimits,
     };
     use nautilus_common::{messages::data::DataResponseEnvelope, timer::TimeEvent};
     use nautilus_model::identifiers::StrategyId;
@@ -2310,6 +2311,7 @@ mod model_handle {
             blueprint,
             &Mode::Live {
                 models: dir.join("models"),
+                limits: StreamLimits::default(),
             },
         )
         .unwrap();

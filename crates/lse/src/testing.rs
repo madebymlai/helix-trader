@@ -168,6 +168,9 @@ pub const OGF27_P3500: &str = "OGF27 P3500.GLBX";
 /// The expiry of `OGF27_P3500`, as LSE and Databento give it.
 pub const OGF27_EXPIRY: &str = "2026-12-28T18:30:00Z";
 
+/// The CME Group Lite+ key's `/v3/usage`, captured on 2026-11-28, its key's name left out.
+pub const USAGE_CME_LITEPLUS: &str = include_str!("../test_data/usage_cme_liteplus.json");
+
 /// LSE's `cme_options` listing of the options on GCG7 (`/v3/pairs?market=cme_options&underlying=
 /// GCG7&limit=10000`), trimmed to nine of its 8,996 rows: OGF7 P3500 and its 3500 call and 3700
 /// call, OG3Z6's 3700 call and put, and OGG7 C2100 and P2100 of both 2017 and 2027, LSE listing
