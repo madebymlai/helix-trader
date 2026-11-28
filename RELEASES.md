@@ -10,6 +10,7 @@ Released on TBD (UTC).
 - Added the example strategy `model_cross`: `model_ema` with an event filter, a cross of the simple averages of Nautilus' MACD (`config/model_cross.toml`)
 - Added option series to `[data] series`, `{ data, option_underlying, products, expiries }`, replayed by a backtest and a dataset run on GLBX and OPRA
 - Added the dated futures an option series on a futures root sits on to what it reads, so Nautilus' cache holds each underlying's price
+- Added `Rotator`, which moves a strategy's option series through their sets at each expiry and refresh, in a backtest and live
 - Added `OptionSetHandler`, a feature's reset hook at each change of an option series' set, and `TickRule`, signing trades that carry no aggressor side
 - Added CME Globex options to LSE's history: a `GLBX` option (`OGF27 P3500.GLBX`) is found in LSE's `cme_options` by name, right and expiry
 - Added LSE's aggressor side to the trades of `GLBX` contracts and options and `XNAS` stocks; trades LSE gives no side keep none
@@ -25,7 +26,6 @@ Released on TBD (UTC).
 - Changed a model target ATR without `bar_interval` to be refused on a decision interval under one minute; set its `bar_interval`
 - Changed `Backtest` and `DataRequirements` to take `options` and `Series` to have `Options`; set `options: vec![]` where no option series is read
 - Changed `Subscriptions::roll` to take what the option series read, kept on the pre contract; pass `Rotator::reads`, or `&[]` with no option series
-- Changed `Rotator` to be built `replayed` or `live`, its live start waiting on `Rotator::request` and `Rotator::answered`; build it as the run's mode is
 
 ### Fixes
 
@@ -46,7 +46,6 @@ Released on TBD (UTC).
 
 - Added to the model guide the measured cost of a one-second decision grid against one minute, in a train and in a backtest
 - Changed the README's quick-start commands to wrap over several lines, so they read without scrolling
-- Changed the option series docs to put SPXW's options on `SPXW.OPRA`, the underlying Nautilus' Databento decoder gives them
 - Added to the LSE READMEs how Nautilus' `GreeksCalculator` takes a dividend yield for an option's cost of carry
 
 ---
