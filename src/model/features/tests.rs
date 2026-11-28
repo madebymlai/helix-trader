@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use nautilus_common::{actor::DataActor, cache::Cache, clock::VirtualClock};
+use nautilus_common::{
+    actor::DataActor,
+    cache::Cache,
+    clock::{Clock, VirtualClock},
+};
 use nautilus_core::Params;
 use nautilus_model::{
     data::{BookOrder, CustomDataTrait, DataType, HasTsInit, OrderBookDelta, stubs::stub_depth10},
@@ -1735,7 +1739,13 @@ impl Feature for OptionTrades {
 }
 
 impl OptionSetHandler for OptionTrades {
-    fn on_set_change(&mut self, _change: &SetChange, _cache: &Rc<RefCell<Cache>>) {}
+    fn on_set_change(
+        &mut self,
+        _change: &SetChange,
+        _cache: &Rc<RefCell<Cache>>,
+        _clock: &Rc<RefCell<dyn Clock>>,
+    ) {
+    }
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]

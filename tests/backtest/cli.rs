@@ -7,6 +7,8 @@
 //! - a window, or a train's span, that does not end after its start
 //! - a config it cannot load, an option series it cannot read among them
 //! - a train for a strategy with no model
+//! - a train of an option series whose products the catalog defines no option of on its
+//!   underlying
 //!
 //! Each refusal exits non-zero and puts the flag or the facts in stderr ahead of clap's usage,
 //! with no output and no catalog created.
@@ -16,6 +18,14 @@
 
 use std::process::Command;
 
+use nautilus_core::UnixNanos;
+use nautilus_model::{
+    enums::{AssetClass, OptionKind},
+    identifiers::InstrumentId,
+    instruments::{InstrumentAny, OptionContract},
+    types::{Currency, Price, Quantity},
+};
+use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 use rstest::rstest;
 
 const FILL_CATALOG: [&str; 8] = [
@@ -386,4 +396,122 @@ fn the_binary_refuses_an_option_series_it_cannot_read_naming_its_entry(
     }
     assert_eq!(stdout, "");
     assert!(!dir.path().join("catalog").exists());
+}
+
+/// The option flow's config (`config/model_option_flow.toml`), reading gold's options of `products`.
+fn option_flow_reading(products: &str) -> String {
+    format!(
+        r#"
+[data]
+series = [
+  {{ data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = {{ step = 1, aggregation = "HOUR", price_type = "MID" }} }},
+  {{ data = "trades", instrument_id = "GC.GLBX" }},
+  {{ data = "trades", option_underlying = "GC.GLBX", products = {products}, expiries = 2 }},
+]
+warmup = "48h"
+
+[indicators.flow]
+window = "24h"
+
+[trade]
+instruments = [{{ instrument_id = "XAUUSD.ICMARKETS" }}]
+risk = "0.5%"
+
+[model]
+decision = {{ every = "1h" }}
+target = {{ limit = "30m", atr = {{ period = 1 }} }}
+retrain = "24h"
+window = "48h"
+calibration = "12h"
+margins = {{ long = "0.03R" }}
+min_rows = 1
+learner = {{ kind = "fake" }}
+dataset = {{ commission = {{ rate = "0.00003" }}, balance = "10000 USD" }}
+"#
+    )
+}
+
+/// An option as Nautilus' Databento decoder gives it, on `underlying`.
+fn defined_option(id: &str, underlying: &str) -> InstrumentAny {
+    let id = InstrumentId::from(id);
+    let listed = UnixNanos::from(1_795_564_800_000_000_000);
+    InstrumentAny::OptionContract(
+        OptionContract::builder()
+            .instrument_id(id)
+            .raw_symbol(id.symbol)
+            .asset_class(AssetClass::Commodity)
+            .underlying(underlying.into())
+            .option_kind(OptionKind::Put)
+            .strike_price(Price::from("3500.00"))
+            .strike_currency(Currency::USD())
+            .quote_currency(Currency::USD())
+            .settlement_currency(Currency::USD())
+            .activation_ns(UnixNanos::default())
+            .expiration_ns(UnixNanos::from(1_798_482_600_000_000_000))
+            .price_precision(2)
+            .price_increment(Price::from("0.10"))
+            .multiplier(Quantity::from(100))
+            .lot_size(Quantity::from(1))
+            .ts_event(listed)
+            .ts_init(listed)
+            .build()
+            .unwrap(),
+    )
+}
+
+/// The catalog defines OG's 3500 put of January 2027, on GC's February future, and silver's SO
+/// 30 put, on SIH27, both known from 25 November 2026, beside IC's gold, the traded instrument,
+/// over the two days before 27 November. Training on 27 November builds the dataset, which
+/// refuses the series before replaying anything, naming it, the product and the underlyings.
+#[rstest]
+#[case::a_product_no_definition_names(r#"["OG", "OGX"]"#, &["OGX", "GLBX"])]
+#[case::a_product_on_another_underlying(r#"["OG", "SO"]"#, &["SO", "SIH27.GLBX", "GC.GLBX"])]
+fn the_binary_refuses_to_train_an_option_series_whose_products_are_not_on_its_underlying(
+    #[case] products: &str,
+    #[case] named: &[&str],
+) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("flow.toml"), option_flow_reading(products)).unwrap();
+    std::fs::create_dir(dir.path().join("catalog")).unwrap();
+    let quote = |time: &str| crate::common::ic::quote(time.parse().unwrap(), "4000.00", "4000.20");
+    crate::common::ic::store(
+        &dir.path().join("catalog"),
+        vec![quote("2026-11-25T00:00:30Z"), quote("2026-11-26T23:59:30Z")],
+        "2026-11-25T00:00:00Z".parse().unwrap(),
+        "2026-11-27T00:00:00Z".parse().unwrap(),
+    );
+    ParquetDataCatalog::new(&dir.path().join("catalog"), None, None, None, None)
+        .write_instruments(vec![
+            defined_option("OGF27 P3500.GLBX", "GCG27"),
+            defined_option("SOF27 P30.GLBX", "SIH27"),
+        ])
+        .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_helix-trader"))
+        .env_clear()
+        .current_dir(dir.path())
+        .args([
+            "train",
+            "model_option_flow",
+            "--config",
+            "flow.toml",
+            "--at",
+            "2026-11-27",
+        ])
+        .output()
+        .unwrap();
+
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(!output.status.success(), "{stdout}{stderr}");
+    let series = format!(
+        "TradeTick of the options on GC.GLBX of {}",
+        products.replace(['[', ']', '"'], "")
+    );
+
+    for part in named.iter().chain(&[series.as_str()]) {
+        assert!(stderr.contains(part), "{part}: {stderr}");
+    }
 }

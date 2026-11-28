@@ -37,7 +37,7 @@ use helix_trader::{
     strategy::{Declared, IndicatorArgs, Series, requirements::DataRequirements},
 };
 use jiff::{SignedDuration, Timestamp};
-use nautilus_common::cache::Cache;
+use nautilus_common::{cache::Cache, clock::Clock};
 use nautilus_core::UnixNanos;
 use nautilus_indicators::indicator::Indicator;
 use nautilus_model::{
@@ -288,7 +288,12 @@ impl Feature for OptionFlow {
 }
 
 impl OptionSetHandler for OptionFlow {
-    fn on_set_change(&mut self, change: &SetChange, cache: &Rc<RefCell<Cache>>) {
+    fn on_set_change(
+        &mut self,
+        change: &SetChange,
+        cache: &Rc<RefCell<Cache>>,
+        _clock: &Rc<RefCell<dyn Clock>>,
+    ) {
         let cache = cache.borrow();
         let joined = change
             .joined

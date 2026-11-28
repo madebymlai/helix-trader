@@ -9,7 +9,8 @@
 //! - Five minutes of the S&P 500's values as quotes (`SPX-INDICES.LSEDGE`).
 //! - The trades and quotes of GCZ6 (`GCZ26.GLBX`) from LSE's CME Globex.
 //! - On Wednesday 25 November 2026, the trades of OG's 3500 put of January 2027
-//!   (`OGF27 P3500.GLBX`) from LSE's CME Globex.
+//!   (`OGF27 P3500.GLBX`) from LSE's CME Globex, and the option series of gold's third Friday
+//!   weekly OG3 at its nearest expiry, its contracts' definitions from Databento by product.
 //! - The trades and 1-minute bars of AAPL's 355 call of 20 November 2026 from LSE's US options
 //!   (`AAPL  261120C00355000.OPRA`).
 //!
@@ -26,8 +27,8 @@
 //! needs `LSE_API_KEY`, `LSE_CME_API_KEY` (a CME Group key) and `DATABENTO_API_KEY`, from the
 //! environment or `.env`. The free LSE key serves the derived series, the bond yield and the
 //! option. It counts exports against its rows a day. CME Group Lite+ serves Level 1 of the CME
-//! contract and option. Databento charges about $0.000001 for the CME definition, $0.000001 for the
-//! CME option's and $0.000002 for the US option's.
+//! contract and options. Databento charges about $0.000001 for the CME definition, $0.000001 for
+//! the CME option's, $0.00014 for OG3's options of a day and $0.000002 for the US option's.
 //!
 //! The test is gated like `okx_demo.rs`, by `NAUTILUS_LSE_RUN=1` in the shell. Run it with:
 //!
@@ -35,8 +36,11 @@
 //! NAUTILUS_LSE_RUN=1 cargo test --test live lse_history:: -- --nocapture
 //! ```
 
+use std::num::NonZeroUsize;
+
 use clap::{Args, Command, FromArgMatches};
 use helix_trader::{
+    option_series::{OptionProduct, OptionSeries},
     strategy::requirements::{CustomSeries, DataRequirements, TickSeries},
     venues::{HistoryVenueArgs, fill_history, register_custom_data},
 };
@@ -515,6 +519,83 @@ async fn a_day_of_a_cme_option_s_trades_fills_from_lse_its_definition_from_datab
         )
         .unwrap();
     assert_eq!(lacking, []);
+}
+
+/// OG3 lists one expiry on 25 November 2026, 18 December, so the set is its 94 calls and puts,
+/// each filled over the day. LSE stores three trades of its 3700 call, captured on 27 November.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento_by_product() {
+    if !opted_in(
+        "a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento_by_product",
+    ) {
+        return;
+    }
+    dotenvy::dotenv().ok();
+    let dir = tempfile::tempdir().unwrap();
+    let series = OptionSeries::new(
+        NautilusDataType::TradeTick,
+        InstrumentId::from("GC.GLBX"),
+        vec![OptionProduct::new("OG3").unwrap()],
+        NonZeroUsize::MIN,
+    )
+    .unwrap();
+    let requirements = DataRequirements {
+        bar_types: vec![],
+        ticks: vec![],
+        custom: vec![],
+        options: vec![series],
+        warmup: SignedDuration::ZERO,
+    };
+    let start: Timestamp = "2026-11-25T00:00:00Z".parse().unwrap();
+    let end = start + SignedDuration::from_hours(24) - SignedDuration::from_nanos(1);
+
+    fill_history(&requirements, start, end, &history_venues(), dir.path())
+        .await
+        .unwrap();
+
+    let mut catalog = ParquetDataCatalog::new(dir.path(), None, None, None, None);
+    let contracts: Vec<_> = catalog
+        .instruments(None, None, None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|instrument| match instrument {
+            InstrumentAny::OptionContract(contract) => Some(contract),
+            _ => None,
+        })
+        .collect();
+    println!("OG3: {} contracts defined", contracts.len());
+    assert_eq!(contracts.len(), 94);
+    assert!(
+        contracts.iter().all(
+            |contract| contract.id.symbol.as_str().starts_with("OG3Z26 ")
+                && contract.underlying.as_str() == "GCG27"
+        ),
+        "a contract not of OG3Z26 on GCG27"
+    );
+    let ids: Vec<String> = contracts
+        .iter()
+        .map(|contract| contract.id.to_string())
+        .collect();
+    let trades = catalog.trades().identifiers(ids).execute().unwrap();
+    println!("OG3: {} trades", trades.len());
+    let (from, to) = (UnixNanos::from(start), UnixNanos::from(end));
+    assert!(
+        trades.iter().all(|t| (from..=to).contains(&t.ts_event)),
+        "a trade outside the day"
+    );
+    let call: Vec<_> = trades
+        .iter()
+        .filter(|t| t.instrument_id == InstrumentId::from("OG3Z26 C3700.GLBX"))
+        .map(|t| (t.price, t.size, t.aggressor_side))
+        .collect();
+    assert_eq!(
+        call,
+        [
+            (Price::from("46.50"), Quantity::from(2), AggressorSide::Buy),
+            (Price::from("47.40"), Quantity::from(5), AggressorSide::Sell),
+            (Price::from("64.90"), Quantity::from(6), AggressorSide::Buy),
+        ]
+    );
 }
 
 /// OPRA reports the option's trades with no side.

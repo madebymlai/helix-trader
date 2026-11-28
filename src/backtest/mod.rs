@@ -20,15 +20,11 @@ use nautilus_model::{
     data::{BarType, NautilusDataType},
     enums::ContinuousFutureAdjustmentType,
     identifiers::{InstrumentId, Venue},
-    instruments::{Instrument, InstrumentAny, NautilusInstrumentType},
+    instruments::{Instrument, InstrumentAny},
     types::Money,
 };
 use nautilus_persistence::{
-    backend::parquet::catalog::ParquetDataCatalog,
-    catalog::{
-        traits::CatalogReader,
-        types::{CatalogInstrumentQuery, data_path_prefix},
-    },
+    backend::parquet::catalog::ParquetDataCatalog, catalog::types::data_path_prefix,
 };
 use nautilus_trading::strategy::{Strategy, StrategyNative};
 
@@ -39,7 +35,7 @@ pub use self::{
     trades::Trades,
 };
 use crate::{
-    option_series::{self, OptionSeries},
+    option_series::OptionSeries,
     rolls::ContinuousBars,
     strategy::{
         TradeConfig, conversions,
@@ -236,7 +232,7 @@ impl Backtest {
     /// - The book depth of each contract of the bar types' instruments whose catalog stores one.
     /// - The funding of each contract whose catalog stores it, which the venue settles.
     /// - The data kind of each contract of an option series over each slice it is in the set,
-    ///   from the definitions the catalog stores (`option_slices`).
+    ///   from the definitions the catalog stores (`DataRequirements::option_slices`).
     ///
     /// An instrument with no bar source series stored (CME gold's book without its quotes) has its
     /// book replayed and no bar built. An instrument read through ticks alone has no book
@@ -245,7 +241,8 @@ impl Backtest {
     /// # Errors
     ///
     /// Returns an error if what the catalog stores cannot be read, or an option series names a
-    /// product the catalog defines no option of on its underlying (`option_slices`).
+    /// product the catalog defines no option of on its underlying
+    /// (`DataRequirements::option_slices`).
     fn series(&self) -> anyhow::Result<Vec<SeriesSlice>> {
         let (from, to) = (self.start, self.end);
         let catalog = ParquetDataCatalog::builder()
@@ -324,7 +321,13 @@ impl Backtest {
                 built.push(*bar_type);
             }
         }
-        let options = self.option_slices()?;
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(&self.catalog)
+            .build()
+            .with_context(|| format!("opening the catalog {}", self.catalog.display()))?;
+        let options = self
+            .requirements()
+            .option_slices(&mut catalog, self.start, self.end)?;
         Ok(SeriesSlice::merged(
             read(built, self.ticks.clone())
                 .into_iter()
@@ -332,53 +335,6 @@ impl Backtest {
                 .chain(funding)
                 .chain(options),
         ))
-    }
-
-    /// Returns the slices of the contracts of each option series over the run, in its data kind.
-    ///
-    /// The set at each time comes from the catalog's definitions of option contracts
-    /// (`option_series::slices`), each known from its `ts_init`, as the run's cache then holds it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the catalog's definitions cannot be read, or a series names a product
-    /// with no definition on its venue or one whose options are on another underlying
-    /// (`OptionSeries::defined`).
-    fn option_slices(&self) -> anyhow::Result<Vec<SeriesSlice>> {
-        if self.options.is_empty() {
-            return Ok(vec![]);
-        }
-        let mut catalog = ParquetDataCatalog::builder()
-            .uri(&self.catalog)
-            .build()
-            .with_context(|| format!("opening the catalog {}", self.catalog.display()))?;
-        let defined = CatalogReader::instruments(
-            &mut catalog,
-            &CatalogInstrumentQuery::new()
-                .with_instrument_type(Some(NautilusInstrumentType::OptionContract)),
-        )
-        .with_context(|| {
-            format!(
-                "reading the option definitions of the catalog {}",
-                self.catalog.display()
-            )
-        })?;
-        let mut slices = Vec::new();
-
-        for series in &self.options {
-            let contracts = series.defined(&defined)?;
-            for slice in option_series::slices(series, &contracts, self.start, self.end) {
-                slices.push(SeriesSlice {
-                    series: CatalogSeries::Ticks(TickSeries {
-                        data: series.data().clone(),
-                        instrument_id: slice.instrument_id,
-                    }),
-                    from: slice.from,
-                    to: slice.to,
-                });
-            }
-        }
-        Ok(slices)
     }
 }
 

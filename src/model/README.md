@@ -1,6 +1,6 @@
 # Model strategies
 
-Read the [strategy guide](../strategy/README.md) first for config, series, orders, bars and warmup. [`model_ema/`](../strategy/model_ema/) and [`config/model_ema.toml`](../../config/model_ema.toml) show a model strategy. [`model_cross/`](../strategy/model_cross/) and [`config/model_cross.toml`](../../config/model_cross.toml) show one with an event filter. For operation see [backtest](../backtest/README.md), [live](../live/README.md) and [rolls](../rolls/README.md).
+Read the [strategy guide](../strategy/README.md) first for config, series, orders, bars and warmup. [`model_ema/`](../strategy/model_ema/) and [`config/model_ema.toml`](../../config/model_ema.toml) show a model strategy. [`model_cross/`](../strategy/model_cross/) and [`config/model_cross.toml`](../../config/model_cross.toml) show one with an event filter, and [`model_option_flow/`](../strategy/model_option_flow/) and [`config/model_option_flow.toml`](../../config/model_option_flow.toml) one with a feature on an option series, valuing each trade with Nautilus' `GreeksCalculator` built on the strategy's cache and clock (`OptionSetHandler::on_set_change`). For operation see [backtest](../backtest/README.md), [live](../live/README.md) and [rolls](../rolls/README.md).
 
 ## Authoring and decisions
 

@@ -31,12 +31,32 @@ const DATASETS: [(&str, &[u8], &[u8]); 3] = [
     ),
 ];
 
-/// Definitions captured for the symbols asked, by dataset: OG's 3500 put of January 2027.
-const SYMBOLS: [(&str, &str, &[u8]); 1] = [(
-    "GLBX.MDP3",
-    "OGF7 P3500",
-    include_bytes!("test_data/definition_ogf7_p3500.dbn.zst"),
-)];
+/// Definitions captured for the symbols asked, by dataset:
+/// - OG's 3500 put of January 2027, asked by its raw symbol and, standing for its product's
+///   options, by OG's parent symbol.
+/// - OG3's 3700 call and put of 18 December 2026, Databento's answer for OG3's parent symbol
+///   over 25 November 2026, trimmed to them (`test_data/`).
+const SYMBOLS: [(&str, &str, &[u8]); 3] = [
+    (
+        "GLBX.MDP3",
+        "OGF7 P3500",
+        include_bytes!("test_data/definition_ogf7_p3500.dbn.zst"),
+    ),
+    (
+        "GLBX.MDP3",
+        "OG.OPT",
+        include_bytes!("test_data/definition_ogf7_p3500.dbn.zst"),
+    ),
+    (
+        "GLBX.MDP3",
+        "OG3.OPT",
+        include_bytes!("test_data/definition_og3z6_c3700_p3700.dbn.zst"),
+    ),
+];
+
+/// GLBX.MDP3's range as captured on 27 November 2026, ending at 16:40:34.34904 UTC.
+pub(crate) const GLBX_RANGE_27_NOVEMBER: &[u8] =
+    include_bytes!("test_data/dataset_range_glbx_20261127.json");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DatabentoCall {
@@ -61,6 +81,11 @@ pub(crate) struct MockDatabento {
 
 impl MockDatabento {
     pub(crate) fn start() -> Self {
+        Self::start_with_glbx_range(DATASETS[0].1)
+    }
+
+    /// Starts a mock answering GLBX.MDP3's range with `range`.
+    pub(crate) fn start_with_glbx_range(range: &'static [u8]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let url = format!("http://{}/", listener.local_addr().expect("an address"));
         let calls: Arc<Mutex<Vec<DatabentoCall>>> = Arc::default();
@@ -69,7 +94,7 @@ impl MockDatabento {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let log = Arc::clone(&log);
-                std::thread::spawn(move || serve(stream, &log));
+                std::thread::spawn(move || serve(stream, &log, range));
             }
         });
         Self { url, calls }
@@ -84,7 +109,7 @@ impl MockDatabento {
     }
 }
 
-fn serve(stream: TcpStream, log: &Mutex<Vec<DatabentoCall>>) {
+fn serve(stream: TcpStream, log: &Mutex<Vec<DatabentoCall>>, glbx_range: &'static [u8]) {
     let mut reader = BufReader::new(stream.try_clone().expect("a stream"));
     let mut writer = stream;
     let mut request_line = String::new();
@@ -138,9 +163,14 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<DatabentoCall>>) {
         (Some(_), Some((.., definition))) if path.ends_with("timeseries.get_range") => {
             ("application/octet-stream", *definition)
         }
-        (Some((_, range, _)), _) if path.ends_with("metadata.get_dataset_range") => {
-            ("application/json", *range)
-        }
+        (Some((dataset, range, _)), _) if path.ends_with("metadata.get_dataset_range") => (
+            "application/json",
+            if *dataset == "GLBX.MDP3" {
+                glbx_range
+            } else {
+                *range
+            },
+        ),
         (Some((_, _, definition)), _) if path.ends_with("timeseries.get_range") => {
             ("application/octet-stream", *definition)
         }

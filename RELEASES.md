@@ -12,6 +12,8 @@ Released on TBD (UTC).
 - Added `OptionSetHandler`, a feature's reset hook at each change of an option series' set, and `TickRule`, signing trades that carry no aggressor side
 - Added CME Globex options to LSE's history: a `GLBX` option (`OGF27 P3500.GLBX`) is found in LSE's `cme_options` by name, right and expiry
 - Added LSE's aggressor side to the trades of `GLBX` contracts and options and `XNAS` stocks; trades LSE gives no side keep none
+- Added option series to `fill-catalog`: each product's definitions from Databento by parent symbol, then each contract's trades over its slices in the set
+- Added the example strategy `model_option_flow`: gold options' premium signed by side and weighted by Nautilus' delta (`config/model_option_flow.toml`)
 
 ### Breaking Changes
 
@@ -31,7 +33,7 @@ Released on TBD (UTC).
 
 - Changed `replayed_quotes` to document its batch read as Nautilus' own API rather than a `Temporary` workaround
 - Changed the Nautilus pin to `067cfa2`
-- Added a gated live test filling a day of a CME option's trades from LSE, its definition from Databento
+- Added gated live tests filling a day of a CME option's trades and of an option series from LSE, their definitions from Databento
 
 ### Documentation Updates
 

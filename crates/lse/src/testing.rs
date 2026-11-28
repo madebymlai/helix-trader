@@ -171,6 +171,21 @@ pub const OGF27_P3500: &str = "OGF27 P3500.GLBX";
 /// The expiry of `OGF27_P3500`, as LSE and Databento give it.
 pub const OGF27_EXPIRY: &str = "2026-12-28T18:30:00Z";
 
+/// LSE's `cme_options` listings of OG3's 3700 call and put of 18 December 2026 (`OG3Z6 C3700`,
+/// pair 7026674522; `OG3Z6 P3700`, pair 7026674562), expiring at 18:30 UTC.
+pub const PAIRS_CME_OPTIONS_OG3Z6_C3700: &str =
+    include_str!("../test_data/pairs_cme_options_og3z6_c3700.json");
+pub const PAIRS_CME_OPTIONS_OG3Z6_P3700: &str =
+    include_str!("../test_data/pairs_cme_options_og3z6_p3700.json");
+/// The trades of OG3Z6 C3700 by pair id over 25 November 2026: three, bought, sold and bought.
+/// LSE stores no trade of the put that day (`DATA_UNAVAILABLE`'s answer).
+pub const OG3Z26_C3700_TRADES: &[u8] =
+    include_bytes!("../test_data/export_og3z6_c3700_trades.parquet");
+/// The options of `OG3Z26_C3700_TRADES` and of its put, as Nautilus' Databento decoder writes
+/// their ids.
+pub const OG3Z26_C3700: &str = "OG3Z26 C3700.GLBX";
+pub const OG3Z26_P3700: &str = "OG3Z26 P3700.GLBX";
+
 /// The pair id LSE gives GCZ6 of 2026, `GCZ26.GLBX`.
 pub const GCZ26_PAIR_ID: u64 = 4_000_000_002;
 /// The trades and quotes of GCZ6 of 2026 by pair id.
