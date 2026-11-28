@@ -1492,6 +1492,18 @@ mod tests {
         )
     }
 
+    /// Every definition stored by a fill of the 25th, by id: each contract's earliest, of the 24th,
+    /// the day before the window, and the first contract of each product's answer for the 25th
+    /// again, the record that the 25th was asked (OG3Z26's call and OGF27's put), beside GCG27's.
+    const DEFINED_ON_THE_24TH_AND_25TH: [&str; 6] = [
+        GCG27,
+        OG3Z26_C3700,
+        OG3Z26_C3700,
+        OG3Z26_P3700,
+        OGF27_P3500,
+        OGF27_P3500,
+    ];
+
     fn option_definitions(dir: &Path) -> Vec<String> {
         let catalog = ParquetDataCatalog::new(dir, None, None, None, None);
         let mut ids: Vec<String> = catalog
@@ -1556,10 +1568,7 @@ mod tests {
 
         fill_gold_options(dir.path(), &lse, &databento).unwrap();
 
-        assert_eq!(
-            option_definitions(dir.path()),
-            [GCG27, OG3Z26_C3700, OG3Z26_P3700, OGF27_P3500]
-        );
+        assert_eq!(option_definitions(dir.path()), DEFINED_ON_THE_24TH_AND_25TH);
         assert_eq!(
             option_trades(dir.path(), OG3Z26_C3700),
             [
@@ -1701,11 +1710,105 @@ mod tests {
         assert_eq!(option_trades(dir.path(), GCG27).len(), 3);
     }
 
+    /// Runs the definitions step of a fill of gold's options over `window` into the catalog at
+    /// `dir`, as `venues::fill_history` runs it before the node, and returns the product and day
+    /// each definition ask named, its start in nanoseconds.
+    fn define_gold_options(
+        dir: &Path,
+        databento: &MockDatabento,
+        window: (Timestamp, Timestamp),
+    ) -> Vec<(String, String)> {
+        let mut catalog = ParquetDataCatalog::new(dir, None, None, None, None);
+        let history =
+            DatabentoHistory::with_base_url(&format!("db-{}", "0".repeat(29)), databento.url())
+                .unwrap();
+        let before = databento.calls().len();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::venues::option_slices(
+                &mut catalog,
+                &gold_options_on_the_25th(),
+                window,
+                &history,
+            ))
+            .unwrap();
+        databento.calls()[before..]
+            .iter()
+            .filter(|call| call.param("schema") == Some("definition"))
+            .map(|call| {
+                (
+                    call.param("symbols").unwrap().to_string(),
+                    call.param("start").unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    const THE_24TH: &str = "1795478400000000000";
+    const THE_25TH: &str = "1795564800000000000";
+    const THE_26TH: &str = "1795651200000000000";
+
+    fn of_both_products(days: &[&str]) -> Vec<(String, String)> {
+        days.iter()
+            .flat_map(|day| {
+                ["OG.OPT", "OG3.OPT"].map(|parent| (parent.to_string(), day.to_string()))
+            })
+            .collect()
+    }
+
+    fn the_25th() -> (Timestamp, Timestamp) {
+        (november("25T00:00:00"), november("25T23:59:59.999999999"))
+    }
+
+    /// The catalog's definitions stamped in each day asked are the record of it: Tuesday the
+    /// 24th, the last weekday before the window, and the 25th, each defined by Databento.
+    #[rstest]
+    fn a_second_definitions_fill_over_the_same_window_asks_databento_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
+
+        let first = define_gold_options(dir.path(), &databento, the_25th());
+        let second = define_gold_options(dir.path(), &databento, the_25th());
+
+        assert_eq!(first, of_both_products(&[THE_24TH, THE_25TH]));
+        assert_eq!(second, []);
+    }
+
+    #[rstest]
+    fn a_definitions_fill_over_a_longer_window_asks_only_its_new_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
+
+        define_gold_options(dir.path(), &databento, the_25th());
+        let longer = define_gold_options(
+            dir.path(),
+            &databento,
+            (november("25T00:00:00"), november("26T23:59:59.999999999")),
+        );
+
+        assert_eq!(longer, of_both_products(&[THE_26TH]));
+    }
+
+    /// A day Databento defines nothing on stores nothing, so it is asked again.
+    #[rstest]
+    fn a_day_databento_defines_nothing_on_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let databento = MockDatabento::start_defining_none_on(GLBX_RANGE_27_NOVEMBER, &[THE_26TH]);
+        let window = (november("25T00:00:00"), november("26T23:59:59.999999999"));
+
+        define_gold_options(dir.path(), &databento, window);
+        let again = define_gold_options(dir.path(), &databento, window);
+
+        assert_eq!(again, of_both_products(&[THE_26TH]));
+    }
+
     /// LSE's quota stops the fill at the put. The next run asks LSE for the put and GCG27, the
     /// future the set sits on, alone, and a third asks for them alone again: Nautilus records an
     /// empty answer only by extending a stored file beside it
-    /// (`ParquetDataCatalog::record_empty_coverage`), and neither traded here. Each contract stays
-    /// defined once.
+    /// (`ParquetDataCatalog::record_empty_coverage`), and neither traded here. The later runs store
+    /// no definition, the first's recording each day it asked.
     #[rstest]
     fn an_option_series_fill_stopped_by_a_quota_resumes_asking_only_what_is_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1749,10 +1852,7 @@ mod tests {
         );
         assert_eq!(asked_of_lse(&again), asked_of_lse(&resuming));
         assert_eq!(option_trades(dir.path(), OG3Z26_C3700).len(), 3);
-        assert_eq!(
-            option_definitions(dir.path()),
-            [GCG27, OG3Z26_C3700, OG3Z26_P3700, OGF27_P3500]
-        );
+        assert_eq!(option_definitions(dir.path()), DEFINED_ON_THE_24TH_AND_25TH);
     }
 
     /// A contract counts from its earliest definition whatever order the windows are filled in:
