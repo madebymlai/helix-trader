@@ -24,6 +24,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed a `GLBX` book deltas fill or warmup from LSE failing at its orders' first trade row; LSE's trade and fill rows give no delta
 - Fixed backtests dropping a fill's P&L when the account cannot book its commission's currency, now refused before the run, naming the pair that converts it
 - Fixed the backtest report listing a converted commission as `Commission outside PnL`; each cost is in the currency its account books it in
 - Fixed a staged file overlapping the catalog failing every later promotion and clean stop; it is set aside as `.feather.refused`
