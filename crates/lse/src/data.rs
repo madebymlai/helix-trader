@@ -663,9 +663,10 @@ impl DataClient for LseDataClient {
     /// if given (see `answer_rows`).
     ///
     /// An `LSEDGE` series' or `OPRA` contract's trades are its tick slices, with no aggressor side
-    /// because LSE records none there. A `GLBX` contract's or option's and an `XNAS` stock's carry
-    /// the side LSE's trades export records (`parse_trades`). A request for an index fails before
-    /// LSE is asked, naming the index.
+    /// because LSE records none there. A `GLBX` option's carry the side LSE's trades export records
+    /// (`parse_trades`). A `GLBX` contract's and an `XNAS` stock's have none, though the export
+    /// records one, as LSE's CME and Nasdaq streams give none live. A request for an index fails
+    /// before LSE is asked, naming the index.
     ///
     /// # Errors
     ///
@@ -691,9 +692,10 @@ impl DataClient for LseDataClient {
                 LseInstrument::Series(_) | LseInstrument::Opra(_) => {
                     Ok((Rows::TradeSlice, parse_trade_slice))
                 }
-                LseInstrument::Cme(_) | LseInstrument::CmeOption(_) | LseInstrument::Nasdaq(_) => {
-                    Ok((Rows::Trades, parse_trades))
+                LseInstrument::Cme(_) | LseInstrument::Nasdaq(_) => {
+                    Ok((Rows::Trades, parse_trade_slice))
                 }
+                LseInstrument::CmeOption(_) => Ok((Rows::Trades, parse_trades)),
             },
             move |trades, ts_init| {
                 DataResponse::Trades(TradesResponse::new(
