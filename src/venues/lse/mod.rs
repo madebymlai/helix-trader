@@ -184,6 +184,7 @@ mod tests {
         config::ConfigResult,
     };
     use nautilus_core::{UnixNanos, string::secret::SecretString};
+    use nautilus_databento::loader::DatabentoDataLoader;
     use nautilus_model::{
         data::{Bar, BarType, Data, DataType, NautilusDataType, TradeTick},
         enums::{AggressorSide, OptionKind, RecordFlag},
@@ -1628,6 +1629,65 @@ mod tests {
         assert_eq!(
             option_definitions(dir.path()),
             [OG3Z26_C3700, OG3Z26_P3700, OGF27_P3500]
+        );
+    }
+
+    /// A contract counts from its earliest definition whatever order the windows are filled in:
+    /// with OG3's 3700 call stored as Databento defines it on the 26th, a fill of the 25th stores
+    /// the 25th's definition beside it and fills the call's trades of that day.
+    #[rstest]
+    fn an_option_series_fill_of_a_day_before_a_stored_definition_fills_its_contracts_of_that_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
+        let lse = MockLse::start(vec![
+            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::file(OG3Z26_C3700_TRADES),
+            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let mut on_the_26th: Vec<InstrumentAny> = DatabentoDataLoader::new(Some(
+            format!("{manifest}/src/venues/databento/publishers.json").into(),
+        ))
+        .unwrap()
+        .load_instruments(
+            Path::new(&format!(
+                "{manifest}/src/venues/databento/test_data/definition_og3z6_c3700_p3700.dbn.zst"
+            )),
+            false,
+            false,
+            None,
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|instrument| Instrument::id(instrument) == InstrumentId::from(OG3Z26_C3700))
+        .collect();
+        let InstrumentAny::OptionContract(call) = &mut on_the_26th[0] else {
+            panic!("not an option");
+        };
+        (call.ts_event, call.ts_init) = (
+            november("26T00:00:00").into(),
+            november("26T00:00:00").into(),
+        );
+
+        fill_at(
+            dir.path(),
+            &lse,
+            Some(&databento),
+            &gold_options_on_the_25th(),
+            on_the_26th,
+            (november("25T00:00:00"), november("25T23:59:59.999999999")),
+            november("28T12:00:00"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            option_trades(dir.path(), OG3Z26_C3700),
+            [
+                (Price::from("46.50"), AggressorSide::Buy),
+                (Price::from("47.40"), AggressorSide::Sell),
+                (Price::from("64.90"), AggressorSide::Buy),
+            ]
         );
     }
 

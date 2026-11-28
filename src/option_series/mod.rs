@@ -173,9 +173,11 @@ impl OptionSeries {
 
     /// Returns the contracts of the series among `defined`, the definitions a source holds.
     ///
-    /// A contract defined more than once is returned once, as its latest definition: a backtest's
-    /// cache holds that one, as Nautilus adds a catalog's definitions in the order it stores them,
-    /// so the set rule counts the contract from it in the run as here.
+    /// A contract defined more than once is returned once, as its earliest definition, whichever
+    /// order `defined` lists them in, so the set rule counts it from when it was first known. A
+    /// backtest's cache holds that one: Nautilus registers a catalog's definitions of a contract in
+    /// `ts_init` order and keeps the first of those alike but for their times
+    /// (`BacktestEngine::add_instrument`), so the run counts the contract from it as here.
     ///
     /// # Errors
     ///
@@ -225,7 +227,7 @@ impl OptionSeries {
         let mut read: Vec<OptionContract> = Vec::new();
         for contract in on_venue.into_iter().filter(|contract| self.reads(contract)) {
             match read.iter_mut().find(|of| of.id == contract.id) {
-                Some(of) if of.ts_init < contract.ts_init => *of = contract.clone(),
+                Some(of) if contract.ts_init < of.ts_init => *of = contract.clone(),
                 Some(_) => {}
                 None => read.push(contract.clone()),
             }

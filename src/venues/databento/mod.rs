@@ -11,14 +11,11 @@
 //! an option product, which Nautilus' client does not answer
 //! (`DatabentoHistory::write_option_definitions`). See `README.md`.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::Context;
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
-use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_databento::{
     common::Credential,
     data::DatabentoDataClientConfig,
@@ -149,17 +146,19 @@ impl DatabentoHistory {
         Ok(within_ends)
     }
 
-    /// Writes into `catalog` the definition of each option contract of the products of `options`
-    /// that Databento defines over `[start, end]` and the catalog lacks.
+    /// Writes into `catalog` the first definition Databento gives over `[start, end]` of each
+    /// option contract of the products of `options`, unless the catalog holds one as early.
     ///
     /// Each product is asked by its parent symbol in Databento's parent symbology (`OG.OPT` of
     /// `GLBX.MDP3`, `SPXW.OPT` of `OPRA.PILLAR`), a UTC day of the window an ask, within its
     /// dataset's end (`within_datasets`). Databento defines every listed contract each weekday, so a
-    /// contract is written once, as it is first defined in the window: a contract listed before
-    /// the window from the window's first definitions, a strike listed mid-life from its listing.
-    /// A fill asks from before its own window (`definitions_from`). A contract the catalog holds
-    /// is left as stored. Instruments of a product other than option contracts,
-    /// such as its user-defined spreads, are not written.
+    /// contract is first defined in the window from the window's first definitions if listed
+    /// before it, a strike listed mid-life from its listing. A fill asks from before its own window
+    /// (`definitions_from`). A definition earlier than every one the catalog holds of its contract
+    /// is written beside them, as when a later window was filled first: Nautilus' catalog keeps a
+    /// contract's definitions by `ts_init`, and the set counts the contract from its earliest
+    /// (`OptionSeries::defined`). Instruments of a product other than option contracts, such as
+    /// its user-defined spreads, are not written.
     ///
     /// Temporary until Nautilus' Databento client answers an instrument request of a parent
     /// symbol with its contracts, helix-trader#93: its `request_instrument` asks Databento by the
@@ -199,15 +198,17 @@ impl DatabentoHistory {
         }
         let mut within = self.within_datasets(&asked).await?;
         within.dedup();
-        let mut stored: BTreeSet<InstrumentId> = CatalogReader::instruments(
+        let mut earliest: BTreeMap<InstrumentId, UnixNanos> = BTreeMap::new();
+        for stored in CatalogReader::instruments(
             catalog,
             &CatalogInstrumentQuery::new()
                 .with_instrument_type(Some(NautilusInstrumentType::OptionContract)),
         )
         .context("reading the option definitions of the catalog")?
-        .iter()
-        .map(Instrument::id)
-        .collect();
+        {
+            let known = earliest.entry(stored.id()).or_insert(stored.ts_init());
+            *known = (*known).min(stored.ts_init());
+        }
 
         for request in within {
             let parent = request.data.instrument_id();
@@ -228,18 +229,24 @@ impl DatabentoHistory {
                 })
                 .await
                 .with_context(|| format!("requesting {request} of {dataset}"))?;
-            let mut new = Vec::new();
+            let mut earlier: BTreeMap<InstrumentId, InstrumentAny> = BTreeMap::new();
 
             for instrument in defined {
                 if let InstrumentAny::OptionContract(_) = instrument
-                    && stored.insert(instrument.id())
+                    && earliest
+                        .get(&instrument.id())
+                        .is_none_or(|&known| instrument.ts_init() < known)
                 {
-                    new.push(instrument);
+                    earliest.insert(instrument.id(), instrument.ts_init());
+                    earlier.insert(instrument.id(), instrument);
                 }
             }
-            log::info!("{request}: {} contracts not stored before", new.len());
+            log::info!(
+                "{request}: {} contracts defined earlier than stored before",
+                earlier.len()
+            );
             catalog
-                .write_instruments(new)
+                .write_instruments(earlier.into_values().collect())
                 .with_context(|| format!("writing the contracts of {request}"))?;
         }
         Ok(())
