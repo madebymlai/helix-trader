@@ -1,21 +1,20 @@
 //! Defines the features of the `model_option_flow` strategy: the option flow of each option series
 //! the strategy reads (`flow::OptionFlow`), built from `[indicators.flow]`.
 //!
-//! Each reads its option series and, beside it, the trades of the series' underlying, a futures
-//! root of the roll calendar: Nautilus' `GreeksCalculator` values an option from its last trade and
-//! its underlying's in the cache, which the root's trades put there for its front contract. A
-//! feature is named after its table when one option series is read (`flow`), else after the series
-//! and the table.
+//! Each reads its option series, whose underlying is a futures root of the roll calendar: Nautilus'
+//! `GreeksCalculator` values an option from its last trade and its underlying's in the cache, and
+//! the series reads the trades of the dated future each member sits on, which put that price there
+//! (`option_series`). A feature is named after its table when one option series is read (`flow`),
+//! else after the series and the table.
 
 use std::rc::Rc;
 
 use jiff::Timestamp;
-use nautilus_model::data::NautilusDataType;
 
 use crate::{
     model::features::FeatureSet,
     rolls::Transition,
-    strategy::{Declared, Series, requirements::TickSeries},
+    strategy::{Declared, Series},
 };
 
 use super::{ModelOptionFlowConfig, flow::FlowArgs};
@@ -33,8 +32,8 @@ const VERSION: u32 = 1;
 ///
 /// # Errors
 ///
-/// Returns an error if `data.series` lists no option series, one whose underlying is no futures
-/// root of the roll calendar, or not the trades of the underlying of one.
+/// Returns an error if `data.series` lists no option series, or one whose underlying is no futures
+/// root of the roll calendar.
 ///
 /// # Panics
 ///
@@ -55,16 +54,7 @@ pub(super) fn features(config: &ModelOptionFlowConfig) -> anyhow::Result<Rc<Feat
             "the option flow values options on a future at a cost of carry of 0 (Black-76), and \
              {options} is on {underlying}, no futures root of the roll calendar"
         );
-        let trades = Series::Ticks(TickSeries {
-            data: NautilusDataType::TradeTick,
-            instrument_id: underlying,
-        });
-        anyhow::ensure!(
-            config.data.series.contains(&trades),
-            "the option flow of {options} reads the trades of its underlying, which data.series \
-             does not list: add {{ data = \"trades\", instrument_id = \"{underlying}\" }}"
-        );
-        builder = builder.feature(&[series.clone(), trades], FLOW, &config.indicators);
+        builder = builder.feature(std::slice::from_ref(series), FLOW, &config.indicators);
         read += 1;
     }
     anyhow::ensure!(
@@ -84,7 +74,6 @@ mod tests {
         [data]
         series = [
             { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
-            { data = "trades", instrument_id = "GC.GLBX" },
             { data = "trades", option_underlying = "GC.GLBX", products = ["OG"], expiries = 1 },
         ]
         warmup = "6h"
@@ -108,7 +97,6 @@ mod tests {
         dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
     "#;
 
-    const GOLD_TRADES: &str = r#"{ data = "trades", instrument_id = "GC.GLBX" },"#;
     const GOLD_OPTIONS: &str =
         r#"{ data = "trades", option_underlying = "GC.GLBX", products = ["OG"], expiries = 1 },"#;
 
@@ -118,17 +106,19 @@ mod tests {
         features(&config)
     }
 
+    /// The series reads its members' underlyings itself, so no series of the root's trades is
+    /// needed beside it.
     #[rstest]
-    fn the_flow_reads_each_option_series_beside_its_underlying_s_trades() {
-        assert!(built(CONFIG).is_ok());
+    fn the_flow_reads_each_option_series_alone() {
+        let set = built(CONFIG).unwrap();
+
+        assert!(set.ticks().is_empty(), "{:?}", set.ticks());
     }
 
     #[rstest]
     #[case::no_option_series(CONFIG.replace(GOLD_OPTIONS, ""), &["option series"])]
-    #[case::no_underlying_trades(CONFIG.replace(GOLD_TRADES, ""), &["GC.GLBX", "trades"])]
     #[case::an_underlying_no_futures_root(
-        CONFIG.replace(GOLD_OPTIONS, r#"{ data = "trades", option_underlying = "SPXW.OPRA", products = ["SPXW"], expiries = 1 },"#)
-            .replace(GOLD_TRADES, r#"{ data = "trades", instrument_id = "SPXW.OPRA" },"#),
+        CONFIG.replace(GOLD_OPTIONS, r#"{ data = "trades", option_underlying = "SPXW.OPRA", products = ["SPXW"], expiries = 1 },"#),
         &["SPXW.OPRA", "futures root"]
     )]
     fn a_flow_it_cannot_value_is_refused_naming_why(#[case] toml: String, #[case] named: &[&str]) {

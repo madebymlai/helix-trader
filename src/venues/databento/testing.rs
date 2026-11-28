@@ -2,7 +2,8 @@
 //!
 //! Answers each call with Databento's captured answer for its dataset (`test_data/`), whatever
 //! else the call asks, and records it, but a definition asked of one symbol captured on its own
-//! (`SYMBOLS`), and one asked from an instant a test names, answered with none. Nautilus' client
+//! (`SYMBOLS`), or of one day of it (`DATED`), and one asked from an instant a test names,
+//! answered with none. Nautilus' client
 //! answers XNAS.ITCH's three definition records with the last one, in round lots of 100.
 
 use std::{
@@ -51,6 +52,33 @@ const SYMBOLS: [(&str, &str, &[u8]); 3] = [
         "GLBX.MDP3",
         "OG3.OPT",
         include_bytes!("test_data/definition_og3z6_c3700_p3700.dbn.zst"),
+    ),
+];
+
+/// The answers for OG's and OG3's parent symbols asked of 24 and 26 November 2026: `SYMBOLS`'
+/// captures of the 25th moved by a day, each record's `ts_event` and `ts_recv` and the metadata's
+/// start, end and symbol mappings' dates, built on 28 November 2026, as Databento stamps each
+/// day's snapshot at that day's midnight.
+const DATED: [(&str, &str, &[u8]); 4] = [
+    (
+        "OG.OPT",
+        "1795478400000000000",
+        include_bytes!("test_data/definition_ogf7_p3500_20261124.dbn.zst"),
+    ),
+    (
+        "OG.OPT",
+        "1795651200000000000",
+        include_bytes!("test_data/definition_ogf7_p3500_20261126.dbn.zst"),
+    ),
+    (
+        "OG3.OPT",
+        "1795478400000000000",
+        include_bytes!("test_data/definition_og3z6_c3700_p3700_20261124.dbn.zst"),
+    ),
+    (
+        "OG3.OPT",
+        "1795651200000000000",
+        include_bytes!("test_data/definition_og3z6_c3700_p3700_20261126.dbn.zst"),
     ),
 ];
 
@@ -181,10 +209,17 @@ fn serve(
     let none = call
         .param("start")
         .is_some_and(|start| undefined.contains(&start));
+    let dated = DATED.iter().find(|(symbols, start, _)| {
+        call.param("symbols") == Some(symbols) && call.param("start") == Some(start)
+    });
     let (content_type, answer) = match (dataset, symbol) {
         (Some(_), _) if none && path.ends_with("timeseries.get_range") => {
             ("application/octet-stream", NO_DEFINITIONS)
         }
+        (Some(_), _) if dated.is_some() && path.ends_with("timeseries.get_range") => (
+            "application/octet-stream",
+            dated.map(|(.., answer)| *answer).expect("a dated answer"),
+        ),
         (Some(_), Some((.., definition))) if path.ends_with("timeseries.get_range") => {
             ("application/octet-stream", *definition)
         }

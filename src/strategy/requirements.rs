@@ -369,11 +369,13 @@ impl DataRequirements {
     }
 
     /// Returns the slices of the contracts of each option series over `[start, end]`, in its data
-    /// kind, from the option definitions `catalog` stores.
+    /// kind, from the option definitions `catalog` stores, then of the futures they sit on.
     ///
     /// The set at each time comes from those definitions (`option_series::slices`), each contract
     /// known from its earliest definition's `ts_init` (`OptionSeries::defined`), as a backtest's
-    /// cache then holds it.
+    /// cache then holds it. A series on a futures root reads the future each member sits on
+    /// (`OptionSeries::future_of`) over the member's slices, merged per future, so Nautilus' cache
+    /// holds its price whenever a member trades.
     ///
     /// # Errors
     ///
@@ -396,20 +398,37 @@ impl DataRequirements {
         )
         .context("reading the option definitions of the catalog")?;
         let mut slices = Vec::new();
+        let mut futures = Vec::new();
 
         for series in &self.options {
             let contracts = series.defined(&defined)?;
+            let ticks = |instrument_id| TickSeries {
+                data: series.data().clone(),
+                instrument_id,
+            };
+
             for slice in option_series::slices(series, &contracts, start, end) {
                 slices.push(SeriesSlice {
-                    series: CatalogSeries::Ticks(TickSeries {
-                        data: series.data().clone(),
-                        instrument_id: slice.instrument_id,
-                    }),
+                    series: CatalogSeries::Ticks(ticks(slice.instrument_id)),
                     from: slice.from,
                     to: slice.to,
                 });
+                let future = contracts
+                    .iter()
+                    .find(|contract| contract.id == slice.instrument_id)
+                    .and_then(|contract| series.future_of(contract));
+                futures.extend(future.map(|future| (ticks(future), slice.from, slice.to)));
             }
         }
+        slices.extend(
+            merged(futures)
+                .into_iter()
+                .map(|(ticks, from, to)| SeriesSlice {
+                    series: CatalogSeries::Ticks(ticks),
+                    from,
+                    to,
+                }),
+        );
         Ok(slices)
     }
 

@@ -61,8 +61,8 @@ pub type ModelOptionFlowConfig = StandardConfig<ModelOptionFlowParams>;
 /// The part of the `model_option_flow` config.
 ///
 /// It trades the one instrument of `[trade]` on a model. Its features are the option flow of
-/// `[indicators.flow]` on each option series of `[data]`, each beside the trades of its
-/// underlying.
+/// `[indicators.flow]` on each option series of `[data]`, whose underlying's price comes from the
+/// futures the series reads beside its members.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelOptionFlowParams {}

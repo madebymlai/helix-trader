@@ -161,6 +161,17 @@ impl OptionSeries {
         underlying == self.underlying || rolls::dated_root_of(underlying) == Some(self.underlying)
     }
 
+    /// Returns the dated future `contract` sits on, on its venue, if the series is on a futures
+    /// root: the series reads that future in its data kind beside its members, so Nautilus' cache
+    /// holds the underlying's price that `GreeksCalculator` values a member from (its mid, else
+    /// its last trade). A series on any other underlying (`SPX.OPRA`) reads no underlying.
+    #[must_use]
+    pub fn future_of(&self, contract: &OptionContract) -> Option<InstrumentId> {
+        self.cache_underlying()
+            .is_none()
+            .then(|| underlying_of(contract))
+    }
+
     /// The underlying the cache is asked for by (`Cache::instruments`): the series' own, or none
     /// for a futures root, whose options sit on its dated contracts, each an underlying of its own.
     #[must_use]
@@ -257,12 +268,14 @@ fn underlying_of(contract: &OptionContract) -> InstrumentId {
     InstrumentId::new(Symbol::new(contract.underlying), contract.id.venue)
 }
 
-/// The contracts a series reads at a time, and the option series (Nautilus' identity of one expiry
-/// of an underlying's options) they make up.
+/// The contracts a series reads at a time, the option series (Nautilus' identity of one expiry of
+/// an underlying's options) they make up, and the dated futures they sit on, which a series on a
+/// futures root reads too (`OptionSeries::future_of`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OptionSet {
     series: BTreeSet<OptionSeriesId>,
     members: BTreeSet<InstrumentId>,
+    underlyings: BTreeSet<InstrumentId>,
 }
 
 impl OptionSet {
@@ -277,12 +290,19 @@ impl OptionSet {
     pub const fn members(&self) -> &BTreeSet<InstrumentId> {
         &self.members
     }
+
+    /// The dated futures the members sit on, of a series on a futures root; none of another.
+    #[must_use]
+    pub const fn underlyings(&self) -> &BTreeSet<InstrumentId> {
+        &self.underlyings
+    }
 }
 
 /// Returns the set `series` reads at `time` among `contracts`.
 ///
 /// It is the members of the `expiries` nearest option series expiring after `time`, across the
-/// series' products, of the contracts it reads (`OptionSeries::reads`). Option series expiring at
+/// series' products, of the contracts it reads (`OptionSeries::reads`), and the futures they sit
+/// on (`OptionSeries::future_of`). Option series expiring at
 /// one instant count as one expiry, whichever products and underlyings they are of. A contract
 /// counts from the first refresh at or after its definition is known (`REFRESH`), its `ts_init`.
 /// With fewer expiries known, the set holds them all.
@@ -308,6 +328,7 @@ pub fn set_at(series: &OptionSeries, contracts: &[OptionContract], time: Timesta
     {
         set.series.insert(series_id(contract));
         set.members.insert(contract.id);
+        set.underlyings.extend(series.future_of(contract));
     }
     set
 }
