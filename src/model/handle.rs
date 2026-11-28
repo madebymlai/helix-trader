@@ -61,8 +61,8 @@
 //!   freshness.
 //! - The custom series (`DataRequirements::custom`). They reach `on_data`.
 //!
-//! An `option_series::Rotator` covers the option series of the features and the requirements. At
-//! the start and at each change of a series' set, its subscriptions and its features move to the
+//! An `option_series::Rotator` covers the option series of the requirements, which validation
+//! makes the features' own (`StandardConfig::validate`). At the start and at each change of a series' set, its subscriptions and its features move to the
 //! new set (`Subscriptions::rotate`, `FeatureSet::rotate`). A backtest and a dataset run find each
 //! contract in the cache, registered up front. Live, `start` first asks for the series'
 //! definitions (`Rotator::request`) and starts the rest once they are answered
@@ -311,11 +311,7 @@ impl ModelHandle {
             Mode::Backtest { .. } | Mode::Dataset { .. } => Roller::replayed(instrument_ids),
         }
         .custom_roots(requirements.custom.iter().filter_map(CustomSeries::root));
-        let options = features
-            .options()
-            .into_iter()
-            .chain(requirements.options.iter().cloned())
-            .collect();
+        let options = requirements.options.clone();
         let rotator = match mode {
             Mode::Live { .. } => Rotator::live(options),
             Mode::Backtest { .. } | Mode::Dataset { .. } => Rotator::replayed(options),

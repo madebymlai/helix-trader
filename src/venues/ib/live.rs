@@ -55,7 +55,8 @@ pub(crate) struct IbClients {
     pub(super) exec: InteractiveBrokersExecutionClientConfig,
 }
 
-/// Checks `client_id`, starts or reuses `account`'s gateway and returns the client configs on it.
+/// Checks `client_id`, starts or reuses `account`'s gateway and returns the client configs on it,
+/// the data client writing option chains' contracts under `option_venues` (see `option_venues`).
 ///
 /// # Errors
 ///
@@ -67,15 +68,14 @@ pub(crate) async fn clients(
     account: &IbAccount,
     client_id: i32,
     instrument_ids: &[InstrumentId],
-    options: &[OptionSeries],
+    option_venues: HashMap<String, String>,
 ) -> anyhow::Result<IbClients> {
     anyhow::ensure!(
         client_id % 1000 != 0,
         "client id {client_id} is a multiple of 1000, which the IB execution client rejects"
     );
-    let venues = option_venues(options, instrument_ids)?;
     let gateway = IbGateway::of_account(account, client_id).await?;
-    Ok(configs(&gateway, account, instrument_ids, venues))
+    Ok(configs(&gateway, account, instrument_ids, option_venues))
 }
 
 // The data client is the one history uses (`data_client_config`), so its bars are those
@@ -544,7 +544,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_a_client_id_ib_reserves_before_starting_the_gateway() {
-        let Err(e) = clients(&paper(), 2000, &[sxr8()], &[]).await else {
+        let Err(e) = clients(&paper(), 2000, &[sxr8()], HashMap::new()).await else {
             panic!("started");
         };
         assert!(e.to_string().contains("client id 2000"), "{e}");

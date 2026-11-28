@@ -457,14 +457,22 @@ pub const PAIRS_PAGE: u64 = 10_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PairsQuery {
     market: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    symbol: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    underlying: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    limit: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    offset: Option<u64>,
+    #[serde(flatten)]
+    listings: PairsListings,
+}
+
+/// The listings a `PairsQuery` selects in its market.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum PairsListings {
+    Symbol {
+        symbol: String,
+    },
+    Underlying {
+        underlying: String,
+        limit: u64,
+        offset: u64,
+    },
 }
 
 impl PairsQuery {
@@ -472,10 +480,9 @@ impl PairsQuery {
     pub fn new(market: &str, symbol: &str) -> Self {
         Self {
             market: market.to_owned(),
-            symbol: Some(symbol.to_owned()),
-            underlying: None,
-            limit: None,
-            offset: None,
+            listings: PairsListings::Symbol {
+                symbol: symbol.to_owned(),
+            },
         }
     }
 
@@ -483,25 +490,28 @@ impl PairsQuery {
     pub fn underlying(market: &str, underlying: &str, offset: u64) -> Self {
         Self {
             market: market.to_owned(),
-            symbol: None,
-            underlying: Some(underlying.to_owned()),
-            limit: Some(PAIRS_PAGE),
-            offset: Some(offset),
+            listings: PairsListings::Underlying {
+                underlying: underlying.to_owned(),
+                limit: PAIRS_PAGE,
+                offset,
+            },
         }
     }
 }
 
 impl Display for PairsQuery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match (&self.symbol, &self.underlying) {
-            (Some(symbol), _) => write!(f, "the listings of {symbol} in LSE's {}", self.market),
-            (None, Some(underlying)) => write!(
+        match &self.listings {
+            PairsListings::Symbol { symbol } => {
+                write!(f, "the listings of {symbol} in LSE's {}", self.market)
+            }
+            PairsListings::Underlying {
+                underlying, offset, ..
+            } => write!(
                 f,
-                "the listings on {underlying} in LSE's {} from {}",
-                self.market,
-                self.offset.unwrap_or_default()
+                "the listings on {underlying} in LSE's {} from {offset}",
+                self.market
             ),
-            (None, None) => write!(f, "the listings in LSE's {}", self.market),
         }
     }
 }

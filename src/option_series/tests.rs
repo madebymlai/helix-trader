@@ -606,9 +606,7 @@ mod live {
         let replayed = Rotator::replayed(vec![gold.clone()])
             .request(&mut run.probe)
             .unwrap();
-        let live = Rotator::live(vec![gold.clone(), gold])
-            .request(&mut run.probe)
-            .unwrap();
+        let live = Rotator::live(vec![gold]).request(&mut run.probe).unwrap();
 
         assert!(!replayed);
         assert!(live);

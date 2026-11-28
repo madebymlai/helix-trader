@@ -175,22 +175,17 @@ pub(super) struct ExchangeAccess {
     pub(super) http: Arc<LseHttpClient>,
 }
 
-/// A contract on an exchange stream.
+/// A contract or stock on an exchange stream, which the config can stream from the start.
 ///
-/// The stream names a CME Globex contract or option by its listing's symbol, and a Nasdaq
-/// TotalView stock by its ticker. An option is looked up by what its definition says, the future
-/// it sits on and the instant it expires.
+/// The stream names a CME Globex contract by its listing's symbol, and a Nasdaq TotalView stock by
+/// its ticker.
 #[derive(Debug, Clone)]
-pub(super) enum ExchangeInstrument {
+pub(super) enum ExchangeContract {
     Cme(CmeContract),
-    CmeOption {
-        option: CmeOption,
-        defined: OptionDefined,
-    },
     Nasdaq(NasdaqStock),
 }
 
-impl ExchangeInstrument {
+impl ExchangeContract {
     /// Returns the contract `id` stands for.
     ///
     /// # Errors
@@ -210,6 +205,77 @@ impl ExchangeInstrument {
         }
     }
 
+    fn instrument_id(&self) -> InstrumentId {
+        match self {
+            Self::Cme(contract) => contract.instrument_id(),
+            Self::Nasdaq(stock) => stock.instrument_id(),
+        }
+    }
+
+    // A stock's ticker, which names it on the stream without LSE's catalogue, or none for a CME
+    // contract (see `name`)
+    fn ticker(&self) -> Option<&str> {
+        match self {
+            Self::Cme(_) => None,
+            Self::Nasdaq(stock) => Some(stock.ticker()),
+        }
+    }
+
+    /// Returns the contract's name on its stream.
+    ///
+    /// A CME contract is named by its listing's symbol, looked up in `listings` (LSE's WebSocket
+    /// documentation, "Contracts": the names "the HTTP API downloads the same contracts by"). A
+    /// stock is named by its ticker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - LSE delisted the CME contract's listing. Its symbol recurs every ten years, so the stream
+    ///   would carry the later contract's records under its id. For example, `ESZ16.GLBX` was
+    ///   delisted in 2016, and its symbol `ESZ6` names 2026's contract.
+    /// - `CmeListings::listing` fails.
+    async fn name(&self, listings: &CmeListings, http: &LseHttpClient) -> anyhow::Result<String> {
+        match self {
+            Self::Cme(contract) => {
+                let listing = listings.listing(http, contract).await?;
+                if listing.delisted_date.is_some() {
+                    anyhow::bail!(
+                        "{contract} is LSE's listing {listing}, delisted: LSE's CME stream takes \
+                         a contract by its listing's symbol, {}, which names a contract every ten \
+                         years, so it would stream a later contract's records as {contract}'s; \
+                         its history is asked by its listing's number",
+                        listing.symbol
+                    );
+                }
+                Ok(listing.symbol)
+            }
+            Self::Nasdaq(stock) => Ok(stock.ticker().to_owned()),
+        }
+    }
+}
+
+impl Display for ExchangeContract {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cme(contract) => Display::fmt(contract, f),
+            Self::Nasdaq(stock) => Display::fmt(stock, f),
+        }
+    }
+}
+
+/// What a subscription streams: a contract or stock, or a CME option, which the stream names by
+/// its listing's symbol, looked up by what its definition says, the future it sits on and the
+/// instant it expires.
+#[derive(Debug, Clone)]
+enum ExchangeInstrument {
+    Contract(ExchangeContract),
+    CmeOption {
+        option: CmeOption,
+        defined: OptionDefined,
+    },
+}
+
+impl ExchangeInstrument {
     /// Returns the contract or option `id` stands for, at `kind`, an option's underlying and
     /// expiry read from its definition in `cache`.
     ///
@@ -229,7 +295,7 @@ impl ExchangeInstrument {
         let LseInstrument::CmeOption(option) =
             LseInstrument::from_instrument_id(id, reference_year)?
         else {
-            return Self::of(id, reference_year);
+            return ExchangeContract::of(id, reference_year).map(Self::Contract);
         };
         anyhow::ensure!(
             kind.level() == ExchangeLevel::Mbp1,
@@ -241,74 +307,6 @@ impl ExchangeInstrument {
             defined: OptionDefined::of(cache, id, reference_year)?,
         })
     }
-
-    fn instrument_id(&self) -> InstrumentId {
-        match self {
-            Self::Cme(contract) => contract.instrument_id(),
-            Self::CmeOption { option, .. } => option.instrument_id(),
-            Self::Nasdaq(stock) => stock.instrument_id(),
-        }
-    }
-
-    // A stock's ticker, which names it on the stream without LSE's catalogue, or none for a CME
-    // contract or option (see `name`).
-    fn ticker(&self) -> Option<&str> {
-        match self {
-            Self::Cme(_) | Self::CmeOption { .. } => None,
-            Self::Nasdaq(stock) => Some(stock.ticker()),
-        }
-    }
-
-    /// Returns the contract's name on its stream, or `None` for an option LSE lists none of, which
-    /// the stream cannot carry (`CmeListings::option_listing` warns of it).
-    ///
-    /// A CME contract is named by its listing's symbol, looked up in `listings` (LSE's WebSocket
-    /// documentation, "Contracts": the names "the HTTP API downloads the same contracts by"). A
-    /// stock is named by its ticker.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - LSE delisted the CME contract's listing. Its symbol recurs every ten years, so the stream
-    ///   would carry the later contract's records under its id. For example, `ESZ16.GLBX` was
-    ///   delisted in 2016, and its symbol `ESZ6` names 2026's contract.
-    /// - `CmeListings::listing` fails.
-    async fn name(
-        &self,
-        listings: &CmeListings,
-        http: &LseHttpClient,
-    ) -> anyhow::Result<Option<String>> {
-        match self {
-            Self::CmeOption { option, defined } => Ok(listings
-                .option_listing(http, option, &defined.underlying, defined.expiry)
-                .await?
-                .map(|listing| listing.symbol)),
-            Self::Cme(contract) => {
-                let listing = listings.listing(http, contract).await?;
-                if listing.delisted_date.is_some() {
-                    anyhow::bail!(
-                        "{contract} is LSE's listing {listing}, delisted: LSE's CME stream takes \
-                         a contract by its listing's symbol, {}, which names a contract every ten \
-                         years, so it would stream a later contract's records as {contract}'s; \
-                         its history is asked by its listing's number",
-                        listing.symbol
-                    );
-                }
-                Ok(Some(listing.symbol))
-            }
-            Self::Nasdaq(stock) => Ok(Some(stock.ticker().to_owned())),
-        }
-    }
-}
-
-impl Display for ExchangeInstrument {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Cme(contract) => Display::fmt(contract, f),
-            Self::CmeOption { option, .. } => Display::fmt(option, f),
-            Self::Nasdaq(stock) => Display::fmt(stock, f),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -317,7 +315,7 @@ pub(super) struct ExchangeStreams {
     access: Option<ExchangeAccess>,
     listings: Arc<CmeListings>,
     url: String,
-    streamed: Vec<ExchangeInstrument>,
+    streamed: Vec<ExchangeContract>,
     /// The option underlyings whose options the stream carries as they are subscribed.
     options: Vec<InstrumentId>,
     clients: AHashMap<ExchangeLevel, ExchangeStreamClient>,
@@ -340,7 +338,7 @@ impl ExchangeStreams {
     /// key's variable and the contracts.
     pub(super) fn new(
         exchange: LseExchange,
-        streamed: Vec<ExchangeInstrument>,
+        streamed: Vec<ExchangeContract>,
         access: Option<ExchangeAccess>,
         listings: Arc<CmeListings>,
         url: String,
@@ -439,8 +437,7 @@ impl ExchangeStreams {
             let name = instrument
                 .name(&self.listings, &access.http)
                 .await
-                .with_context(|| format!("streaming {instrument}"))?
-                .with_context(|| format!("LSE lists no listing of {instrument} to stream"))?;
+                .with_context(|| format!("streaming {instrument}"))?;
             self.names.insert(instrument.instrument_id(), name.clone());
             symbols.push(name);
         }
@@ -665,10 +662,10 @@ impl ExchangeStreams {
         let (price_precision, _) = precisions(cache, id)?;
         let subscriber = self.subscriber(kind.level())?;
         let reopen = kind.reopens();
-        let named = self
-            .names
-            .get_cloned(&id)
-            .or_else(|| instrument.ticker().map(ToOwned::to_owned));
+        let named = self.names.get_cloned(&id).or_else(|| match &instrument {
+            ExchangeInstrument::Contract(contract) => contract.ticker().map(ToOwned::to_owned),
+            ExchangeInstrument::CmeOption { .. } => None,
+        });
 
         if let Some(symbol) = named {
             self.names.insert(id, symbol.clone());
@@ -683,7 +680,15 @@ impl ExchangeStreams {
         looking_up.lock().expect("not poisoned").insert((id, kind));
         self.tasks
             .spawn(async move {
-                let named = instrument.name(&listings, &http).await;
+                let named = match &instrument {
+                    ExchangeInstrument::Contract(contract) => {
+                        contract.name(&listings, &http).await.map(Some)
+                    }
+                    ExchangeInstrument::CmeOption { option, defined } => listings
+                        .option_listing(&http, option, &defined.underlying, defined.expiry)
+                        .await
+                        .map(|listing| listing.map(|listing| listing.symbol)),
+                };
 
                 // Ended while it was looked up
                 if !looking_up.lock().expect("not poisoned").remove(&(id, kind)) {

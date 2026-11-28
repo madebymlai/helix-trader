@@ -25,6 +25,7 @@ use nautilus_databento::{
     factories::DatabentoDataClientFactory,
     historical::{DatabentoHistoricalClient, DatasetRange, RangeQueryParams},
     loader::DatabentoDataLoader,
+    types::Dataset,
 };
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol, Venue},
@@ -145,23 +146,17 @@ impl DatabentoHistory {
         Ok(within_ends)
     }
 
-    /// Returns the exclusive end of the dataset Databento defines `venue`'s instruments in.
+    /// Returns the dataset Databento defines `venue`'s instruments in, with its exclusive end.
     ///
     /// # Errors
     ///
-    /// Returns an error if Databento does not give `venue`'s definitions in its row of the routing
-    /// table, or the metadata request fails.
-    async fn available_end(&self, venue: Venue) -> anyhow::Result<Timestamp> {
-        anyhow::ensure!(
-            Row::of(venue).definitions == DefinitionsSource::Databento,
-            "Databento gives the definitions of GLBX, XNAS and OPRA instruments here, not of \
-             {venue}'s options"
-        );
-        let dataset = self
+    /// Returns an error if Databento has no dataset of `venue`, or the metadata request fails.
+    async fn available_end(&self, venue: Venue) -> anyhow::Result<(Dataset, Timestamp)> {
+        let dataset = *self
             .datasets
             .get_dataset_for_venue(&venue)
             .with_context(|| format!("Databento has no dataset of {venue}"))?;
-        self.end_of_dataset(dataset).await
+        Ok((dataset, self.end_of_dataset(&dataset).await?))
     }
 
     async fn end_of_dataset(&self, dataset: &str) -> anyhow::Result<Timestamp> {
@@ -201,8 +196,7 @@ impl DatabentoHistory {
     ///
     /// # Errors
     ///
-    /// Returns an error if a series' venue's definitions are not Databento's, a request fails, or
-    /// the catalog cannot be read or written.
+    /// Returns an error if a request fails, or the catalog cannot be read or written.
     pub async fn write_option_definitions(
         &self,
         catalog: &mut ParquetDataCatalog,
@@ -249,7 +243,7 @@ impl DatabentoHistory {
         };
 
         for (venue, products) in venues {
-            let available_end = self.available_end(venue).await?;
+            let (dataset, available_end) = self.available_end(venue).await?;
             let parents: Vec<InstrumentId> = products
                 .iter()
                 .map(|&product| parent_of(product, venue))
@@ -267,7 +261,9 @@ impl DatabentoHistory {
                         },
                         available_end,
                     );
-                    defined |= self.write_defined(&mut definitions, request).await?;
+                    defined |= self
+                        .write_defined(&mut definitions, dataset, request)
+                        .await?;
                 }
                 Ok(defined)
             })
@@ -281,7 +277,7 @@ impl DatabentoHistory {
                         from,
                         to,
                     };
-                    self.write_defined(&mut definitions, within(request, available_end))
+                    self.write_defined(&mut definitions, dataset, within(request, available_end))
                         .await?;
                 }
             }
@@ -289,13 +285,14 @@ impl DatabentoHistory {
         Ok(())
     }
 
-    /// Writes the option contracts Databento defines over `request`, a parent symbol's, that are
-    /// defined earlier than every one the catalog holds of them, and returns whether it defined any
-    /// option contract. A request asked before is answered as it was, and one short of a whole UTC
-    /// day, cut by the dataset's end, is not asked, as if it defined none.
+    /// Writes the option contracts Databento defines in `dataset` over `request`, a parent
+    /// symbol's, that are defined earlier than every one the catalog holds of them, and returns
+    /// whether it defined any option contract. A request asked before is answered as it was, and
+    /// one short of a whole UTC day, cut by the dataset's end, is not asked, as if it defined none.
     async fn write_defined(
         &self,
         definitions: &mut Definitions<'_>,
+        dataset: Dataset,
         request: FillRequest,
     ) -> anyhow::Result<bool> {
         if let Some(&(_, defined)) = definitions.asked.iter().find(|(of, _)| *of == request) {
@@ -313,10 +310,6 @@ impl DatabentoHistory {
             definitions.asked.push((request, true));
             return Ok(true);
         }
-        let dataset = self
-            .datasets
-            .get_dataset_for_venue(&parent.venue)
-            .with_context(|| format!("Databento has no dataset of {}", parent.venue))?;
         let answered = self
             .metadata
             .get_range_instruments(RangeQueryParams {

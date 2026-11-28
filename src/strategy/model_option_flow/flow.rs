@@ -10,7 +10,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, VecDeque},
+    collections::VecDeque,
     fmt::Debug,
     rc::Rc,
 };
@@ -19,7 +19,7 @@ use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{cache::Cache, clock::Clock, greeks::GreeksCalculator};
 use nautilus_core::UnixNanos;
 use nautilus_indicators::indicator::Indicator;
-use nautilus_model::{data::TradeTick, enums::AggressorSide, identifiers::InstrumentId};
+use nautilus_model::{data::TradeTick, enums::AggressorSide};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -36,7 +36,6 @@ use crate::{
 /// volatility unsolved, counts nothing and is logged. It is initialized from its first valued trade.
 pub(super) struct OptionFlow {
     window: SignedDuration,
-    members: BTreeSet<InstrumentId>,
     signs: TickRule,
     greeks: Option<GreeksCalculator>,
     flows: VecDeque<(UnixNanos, f64)>,
@@ -46,7 +45,6 @@ impl Debug for OptionFlow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(OptionFlow))
             .field("window", &self.window)
-            .field("members", &self.members)
             .field("flows", &self.flows)
             .finish_non_exhaustive()
     }
@@ -66,9 +64,6 @@ impl Indicator for OptionFlow {
     }
 
     fn handle_trade(&mut self, trade: &TradeTick) {
-        if !self.members.contains(&trade.instrument_id) {
-            return;
-        }
         let ruled = self.signs.sign(trade);
         let sign = match trade.aggressor_side {
             AggressorSide::NoAggressor => ruled,
@@ -145,7 +140,6 @@ impl OptionSetHandler for OptionFlow {
         for id in &change.left {
             self.signs.forget(*id);
         }
-        self.members.clone_from(change.set.members());
         self.greeks
             .get_or_insert_with(|| GreeksCalculator::new(Rc::clone(cache), Rc::clone(clock)));
     }
@@ -172,7 +166,6 @@ impl IndicatorArgs for FlowArgs {
         );
         Ok(OptionFlow {
             window: self.window,
-            members: BTreeSet::new(),
             signs: TickRule::default(),
             greeks: None,
             flows: VecDeque::new(),

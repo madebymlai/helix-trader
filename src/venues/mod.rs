@@ -34,7 +34,7 @@ pub mod lse;
 pub mod okx;
 pub mod pepperstone;
 
-use std::{cell::RefCell, num::NonZeroUsize, path::Path, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, num::NonZeroUsize, path::Path, rc::Rc};
 
 use ::lse::{LseDataClientConfig, LseDataClientFactory, LseRow};
 use anyhow::Context;
@@ -748,10 +748,10 @@ impl StreamLimits {
 /// Returns an error if the CME key is missing or LSE does not answer its plan, or its plan has no
 /// cap LSE documents.
 pub async fn stream_limits(requirements: &DataRequirements) -> anyhow::Result<StreamLimits> {
-    let lse_cme = requirements.options.iter().any(|series| {
-        let venue = series.underlying().venue;
-        venue == Venue::GLBX() && Row::of(venue).live_data == LiveDataSource::Lse
-    });
+    let lse_cme = requirements
+        .options
+        .iter()
+        .any(|series| series.underlying().venue == Venue::GLBX());
     let mut limits = Vec::new();
 
     if lse_cme {
@@ -767,23 +767,15 @@ pub async fn stream_limits(requirements: &DataRequirements) -> anyhow::Result<St
 ///
 /// # Errors
 ///
-/// Returns an error if the venue's live definitions source loads no options, or cannot load the
-/// series' (`ib::option_definitions`).
+/// Returns an error if IB's client cannot load the series' definitions (`ib::option_definitions`).
 pub fn option_definitions(
     series: &OptionSeries,
     window: SignedDuration,
 ) -> anyhow::Result<(ClientId, Params)> {
-    let venue = series.underlying().venue;
-    match Row::of(venue).broker {
-        Some(Broker::Ib) => Ok((
-            live_definitions_client(venue),
-            ib::option_definitions(series, window)?,
-        )),
-        _ => anyhow::bail!(
-            "{series}: the live definitions source of {venue} loads no options, so a live run \
-             reads none"
-        ),
-    }
+    Ok((
+        live_definitions_client(series.underlying().venue),
+        ib::option_definitions(series, window)?,
+    ))
 }
 
 /// Returns whether the broker of `venue` takes reduce-only and post-only orders.
@@ -1107,7 +1099,12 @@ impl LiveRoutes {
     /// # Errors
     ///
     /// Returns an error if `live_clients` would, apart from its checks of what the run reads.
-    async fn clients(self, venues: &LiveVenueArgs, catalog: &Path) -> anyhow::Result<Vec<Clients>> {
+    async fn clients(
+        self,
+        venues: &LiveVenueArgs,
+        catalog: &Path,
+        ib_option_venues: HashMap<String, String>,
+    ) -> anyhow::Result<Vec<Clients>> {
         let Self {
             okx: okx_ids,
             ctrader: ctrader_ids,
@@ -1142,7 +1139,7 @@ impl LiveRoutes {
                 "the strategy trades IB instruments or reads option series, whose definitions \
                  IB's client gives: give the IB account (--account or NAUTILUS_IB_ACCOUNT_ID)",
             )?;
-            let ib = ib::clients(account, venues.ib.client_id, &ib_ids, &ib_options).await?;
+            let ib = ib::clients(account, venues.ib.client_id, &ib_ids, ib_option_venues).await?;
             clients.push(ib.into_node_clients(&ib_data_venues));
         }
         Ok(clients)
@@ -1222,7 +1219,7 @@ pub(crate) async fn live_clients(
         option_definitions(series, option_series::first_window(series))?;
     }
     let routes = LiveRoutes::of(instrument_ids, &requirements.custom, &requirements.options);
-    ib::option_venues(&routes.ib_options, &routes.ib)?;
+    let ib_option_venues = ib::option_venues(&routes.ib_options, &routes.ib)?;
 
     for series in requirements.catalog_series() {
         streams(&series)?;
@@ -1231,7 +1228,7 @@ pub(crate) async fn live_clients(
     for series in &requirements.custom {
         streams_custom(series)?;
     }
-    routes.clients(venues, catalog).await
+    routes.clients(venues, catalog, ib_option_venues).await
 }
 
 #[cfg(test)]
@@ -3019,7 +3016,7 @@ mod tests {
         let routes = LiveRoutes::of(&[], &[lse_rows("bond_yields", "US10Y")], &[]);
 
         let clients = routes
-            .clients(&live_args(), Path::new("catalog"))
+            .clients(&live_args(), Path::new("catalog"), HashMap::new())
             .await
             .unwrap();
 

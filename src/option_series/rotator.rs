@@ -146,23 +146,25 @@ impl Rotation {
 }
 
 impl Rotator {
-    /// Returns a rotator for a backtest or a dataset run, of `series`, each once.
+    /// Returns a rotator for a backtest or a dataset run, of `series`.
     #[must_use]
     pub fn replayed(series: Vec<OptionSeries>) -> Self {
         Self {
-            series: unique(series),
+            series,
             loading: Loading::Registered,
         }
     }
 
-    /// Returns a rotator for a live run, of `series`, each once, that asks for their definitions
-    /// (see `request`).
+    /// Returns a rotator for a live run, of `series`, that asks for their definitions (see
+    /// `request`) if it reads any.
     #[must_use]
     pub fn live(series: Vec<OptionSeries>) -> Self {
-        Self {
-            series: unique(series),
-            loading: Loading::Requested(Listing::default()),
-        }
+        let loading = if series.is_empty() {
+            Loading::Registered
+        } else {
+            Loading::Requested(Listing::default())
+        };
+        Self { series, loading }
     }
 
     /// Asks for each series' definitions, if the rotator is live and reads any, of the client its
@@ -188,7 +190,7 @@ impl Rotator {
             let pending = request_definitions(actor, series, first_window(series))?;
             listing.starting.borrow_mut().push(pending);
         }
-        Ok(!self.series.is_empty())
+        Ok(true)
     }
 
     /// Reads `response`, from the strategy's `on_data_response`, and returns whether it is the
@@ -312,9 +314,7 @@ impl Rotator {
     where
         A: DataActor + DataActorNative + Debug + 'static,
     {
-        if let Loading::Requested(listing) = &self.loading
-            && !self.series.is_empty()
-        {
+        if let Loading::Requested(listing) = &self.loading {
             self.refuse_undefined(actor)?;
             listing.list(&self.cached(actor), UnixNanos::from(latest_refresh(now)));
             arm_definitions(actor, now)?;
@@ -536,7 +536,7 @@ impl Rotator {
             .iter()
             .zip(contracts)
             .filter_map(|(series, contracts)| next_change(series, contracts, after))
-            .chain(refresh.filter(|_| !self.series.is_empty()))
+            .chain(refresh)
             .min();
         let Some(next) = next else {
             return Ok(());
@@ -558,16 +558,6 @@ impl Listing {
             listed.entry(contract.id).or_insert(refresh);
         }
     }
-}
-
-fn unique(series: Vec<OptionSeries>) -> Vec<OptionSeries> {
-    let mut unique: Vec<OptionSeries> = Vec::new();
-    for series in series {
-        if !unique.contains(&series) {
-            unique.push(series);
-        }
-    }
-    unique
 }
 
 /// Asks for the definitions of `series`' contracts expiring within `window`, of the client its
