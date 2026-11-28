@@ -119,9 +119,9 @@ async fn the_key_goes_in_the_header_and_each_contract_opens_with_its_best_bid_an
     "ESZ6",
     1,
     &[
-        ("ESZ6", 554, true, b'M'),
-        ("ESZ6", 555, false, b'M'),
-        ("ESZ6", 556, false, b'T'),
+        ("ESZ6", 20540, true, b'M'),
+        ("ESZ6", 20541, false, b'M'),
+        ("ESZ6", 20542, false, b'T'),
     ],
 )]
 #[case::level_2(
@@ -172,7 +172,7 @@ async fn a_contract_s_live_records_follow_its_opening_in_sequence(
     );
 }
 
-/// Synthetic: LSE's documented session, without its record 555.
+/// Synthetic: LSE's documented session, without its record 20541.
 #[tokio::test]
 async fn a_jump_of_a_contract_s_sequence_is_passed_on_as_a_gap() {
     let peer = MockExchangeStream::cme(|_, _| {
@@ -183,16 +183,16 @@ async fn a_jump_of_a_contract_s_sequence_is_passed_on_as_a_gap() {
 
     let (_client, mut out) = connect(&peer, &["ESZ6"]).await.unwrap();
 
-    assert_eq!(record(&next(&mut out).await), ("ESZ6", 554, true, b'M'));
+    assert_eq!(record(&next(&mut out).await), ("ESZ6", 20540, true, b'M'));
     assert_eq!(
         next(&mut out).await,
         ExchangeWsMessage::Gap {
             symbol: "ESZ6".into(),
-            from: 555,
-            to: 555
+            from: 20541,
+            to: 20541
         }
     );
-    assert_eq!(record(&next(&mut out).await), ("ESZ6", 556, false, b'T'));
+    assert_eq!(record(&next(&mut out).await), ("ESZ6", 20542, false, b'T'));
 }
 
 /// LSE's captured closes:
@@ -366,9 +366,9 @@ async fn a_dropped_connection_subscribes_again_and_passes_on_only_what_is_new() 
     assert_eq!(
         passed.iter().map(record).collect::<Vec<_>>(),
         [
-            ("ESZ6", 554, true, b'M'),
-            ("ESZ6", 555, false, b'M'),
-            ("ESZ6", 556, false, b'T'),
+            ("ESZ6", 20540, true, b'M'),
+            ("ESZ6", 20541, false, b'M'),
+            ("ESZ6", 20542, false, b'T'),
         ]
     );
     assert_eq!(

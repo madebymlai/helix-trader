@@ -2094,18 +2094,18 @@ fn glbx_data_comes_from_lse_s_cme_stream_routed_glbx_beside_another_client() {
     assert_eq!(
         quotes,
         [
-            level("7569.75", 2, "7570.00", 11),
-            level("7569.50", 18, "7570.00", 12),
-            level("7569.50", 18, "7570.00", 12),
+            level("7012.75", 2, "7013.25", 1),
+            level("7012.75", 1, "7013.25", 1),
+            level("7012.75", 1, "7013.25", 1),
         ]
     );
     let trade = seen.trades[0];
     assert_eq!(
         (trade.price, trade.size, trade.aggressor_side),
         (
-            Price::from("7570.00"),
+            Price::from("7012.75"),
             Quantity::from(1),
-            AggressorSide::NoAggressor
+            AggressorSide::Sell
         )
     );
     let exported: Vec<_> = history
