@@ -2454,9 +2454,11 @@ async fn a_cme_option_s_trades_are_asked_by_its_listing_and_carry_lse_s_aggresso
 
 /// LSE's listing is found by the instant the definition says the option expires. Missing under
 /// either name of its underlying, GCG7 and GCG27, of which LSE lists options under the first, the
-/// listings under GCG7 are asked again once, for an option listed since.
+/// listings under GCG7 are asked again once, for an option listed since. Missing still, the option
+/// has no trades from LSE: each request of it is answered with none, not refused, and asks LSE
+/// nothing more.
 #[tokio::test]
-async fn a_cme_option_with_no_listing_expiring_as_its_definition_says_fails_naming_it() {
+async fn a_cme_option_lse_lists_no_listing_of_is_answered_with_no_trades() {
     let lse = MockLse::start(vec![
         Reply::json(PAIRS_CME_OPTIONS_GCG7),
         Reply::json(PAIRS_CME_OPTIONS_GCG27),
@@ -2472,9 +2474,8 @@ async fn a_cme_option_with_no_listing_expiring_as_its_definition_says_fails_nami
         at("2026-11-27T12:00:00Z"),
     )
     .await;
-
-    client
-        .request_trades(RequestTrades::new(
+    let request = || {
+        RequestTrades::new(
             InstrumentId::from(OGF27_P3500),
             Some(at("2026-11-25T14:00:00Z")),
             Some(at("2026-11-25T15:59:59.999999999Z")),
@@ -2483,13 +2484,17 @@ async fn a_cme_option_with_no_listing_expiring_as_its_definition_says_fails_nami
             UUID4::new(),
             UnixNanos::default(),
             None,
-        ))
-        .unwrap();
+        )
+    };
 
-    let envelope = next_envelope(&mut events).await;
-    let reason = envelope.failure_reason().expect("a failure");
-    for part in [OGF27_P3500, "2026-12-29T18:30:00Z", "7000498055"] {
-        assert!(reason.contains(part), "{part}: {reason}");
+    client.request_trades(request()).unwrap();
+    let first = next_envelope(&mut events).await;
+    client.request_trades(request()).unwrap();
+    let second = next_envelope(&mut events).await;
+
+    for envelope in [&first, &second] {
+        assert_eq!(envelope.failure_reason(), None);
+        assert!(trades_of(envelope).data.is_empty());
     }
     let lookups: Vec<_> = asked(&lse)
         .into_iter()
