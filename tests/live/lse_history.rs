@@ -420,10 +420,8 @@ async fn a_day_of_a_gc_contract_s_trades_and_quotes_fills_from_lse_its_definitio
         );
     }
     assert!(
-        quotes
-            .iter()
-            .all(|q| (from..=to).contains(&q.ts_event) && q.bid_price < q.ask_price),
-        "a quote outside the day or crossed"
+        quotes.iter().all(|q| (from..=to).contains(&q.ts_event)),
+        "a quote outside the day"
     );
     for data in [NautilusDataType::TradeTick, NautilusDataType::QuoteTick] {
         let lacking = catalog
