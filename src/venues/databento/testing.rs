@@ -2,8 +2,8 @@
 //!
 //! Answers each call with Databento's captured answer for its dataset (`test_data/`), whatever
 //! else the call asks, and records it, but a definition asked of one symbol captured on its own
-//! (`SYMBOLS`). Nautilus' client answers XNAS.ITCH's three definition records with the last one,
-//! in round lots of 100.
+//! (`SYMBOLS`), and one asked from an instant a test names, answered with none. Nautilus' client
+//! answers XNAS.ITCH's three definition records with the last one, in round lots of 100.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -54,6 +54,11 @@ const SYMBOLS: [(&str, &str, &[u8]); 3] = [
     ),
 ];
 
+/// An answer of no definitions: the header and metadata of Databento's answer for OG3's parent
+/// symbol over 25 November 2026 (`definition_og3z6_c3700_p3700.dbn.zst`), with no record, built
+/// on 28 November 2026.
+const NO_DEFINITIONS: &[u8] = include_bytes!("test_data/definition_og3_none.dbn.zst");
+
 /// GLBX.MDP3's range as captured on 27 November 2026, ending at 16:40:34.34904 UTC.
 pub(crate) const GLBX_RANGE_27_NOVEMBER: &[u8] =
     include_bytes!("test_data/dataset_range_glbx_20261127.json");
@@ -86,6 +91,15 @@ impl MockDatabento {
 
     /// Starts a mock answering GLBX.MDP3's range with `range`.
     pub(crate) fn start_with_glbx_range(range: &'static [u8]) -> Self {
+        Self::start_defining_none_on(range, &[])
+    }
+
+    /// Starts a mock answering GLBX.MDP3's range with `range`, and a definition asked from any of
+    /// the instants of `undefined`, in nanoseconds, with no definition, as a day of no session.
+    pub(crate) fn start_defining_none_on(
+        range: &'static [u8],
+        undefined: &'static [&'static str],
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let url = format!("http://{}/", listener.local_addr().expect("an address"));
         let calls: Arc<Mutex<Vec<DatabentoCall>>> = Arc::default();
@@ -94,7 +108,7 @@ impl MockDatabento {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let log = Arc::clone(&log);
-                std::thread::spawn(move || serve(stream, &log, range));
+                std::thread::spawn(move || serve(stream, &log, range, undefined));
             }
         });
         Self { url, calls }
@@ -109,7 +123,12 @@ impl MockDatabento {
     }
 }
 
-fn serve(stream: TcpStream, log: &Mutex<Vec<DatabentoCall>>, glbx_range: &'static [u8]) {
+fn serve(
+    stream: TcpStream,
+    log: &Mutex<Vec<DatabentoCall>>,
+    glbx_range: &'static [u8],
+    undefined: &[&str],
+) {
     let mut reader = BufReader::new(stream.try_clone().expect("a stream"));
     let mut writer = stream;
     let mut request_line = String::new();
@@ -159,7 +178,13 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<DatabentoCall>>, glbx_range: &'stati
     let symbol = SYMBOLS.iter().find(|(dataset, symbols, _)| {
         call.param("dataset") == Some(dataset) && call.param("symbols") == Some(symbols)
     });
+    let none = call
+        .param("start")
+        .is_some_and(|start| undefined.contains(&start));
     let (content_type, answer) = match (dataset, symbol) {
+        (Some(_), _) if none && path.ends_with("timeseries.get_range") => {
+            ("application/octet-stream", NO_DEFINITIONS)
+        }
         (Some(_), Some((.., definition))) if path.ends_with("timeseries.get_range") => {
             ("application/octet-stream", *definition)
         }

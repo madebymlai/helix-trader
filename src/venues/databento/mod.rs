@@ -176,8 +176,8 @@ impl DatabentoHistory {
     /// Each product is asked by its parent symbol in Databento's parent symbology (`OG.OPT` of
     /// `GLBX.MDP3`, `SPXW.OPT` of `OPRA.PILLAR`), a UTC day an ask, within its dataset's end
     /// (`within`). A venue's products are asked together of the days before the window, back to
-    /// the first a session defines contracts on (`definitions_from`), then each over the window's
-    /// days, so a contract listed before the window is first defined in that session's
+    /// the first a session defines contracts on or a week (`definitions_from`), then each over the
+    /// window's days, so a contract listed before the window is first defined in that session's
     /// definitions, a strike listed mid-life at its listing. A day is asked once. A definition
     /// earlier than every one the catalog holds of its contract is written beside them, as when a
     /// later window was filled first: Nautilus' catalog keeps a contract's definitions by
@@ -194,9 +194,8 @@ impl DatabentoHistory {
     ///
     /// # Errors
     ///
-    /// Returns an error if a series' venue's definitions are not Databento's, a request fails,
-    /// `definitions_from` finds no session before the window, or the catalog cannot be read or
-    /// written.
+    /// Returns an error if a series' venue's definitions are not Databento's, a request fails, or
+    /// the catalog cannot be read or written.
     pub async fn write_option_definitions(
         &self,
         catalog: &mut ParquetDataCatalog,
@@ -239,7 +238,7 @@ impl DatabentoHistory {
                     InstrumentId::new(Symbol::from(format!("{product}.OPT").as_str()), venue)
                 })
                 .collect();
-            let from = definitions_from(start, venue, &products, async |day| {
+            definitions_from(start, venue, &products, async |day| {
                 let mut defined = false;
 
                 for &parent in &parents {
@@ -257,7 +256,6 @@ impl DatabentoHistory {
                 Ok(defined)
             })
             .await?;
-            log::info!("asking the option definitions of {venue} from {from}");
             let after = last_weekday_before(start) + SignedDuration::from_hours(24);
 
             for &parent in &parents {
@@ -355,11 +353,11 @@ const WEEKDAYS_BEFORE: usize = 5;
 
 /// Returns the start of the option definitions asked of `products` on `venue` for a window from
 /// `start`: midnight UTC of the last weekday before `start`'s UTC day on which Databento defines a
-/// contract of them, back to `WEEKDAYS_BEFORE` weekdays.
+/// contract of them, back to `WEEKDAYS_BEFORE` weekdays, else the earliest of those.
 ///
 /// `defines` asks Databento for the definitions of the products on a day, a midnight UTC, and
 /// tells whether it gave any. It is asked of the last weekday before `start`'s day, then of each
-/// weekday before it while it gives none.
+/// weekday before it while it gives none, up to `WEEKDAYS_BEFORE` days.
 ///
 /// Databento defines every listed contract each day its venue holds a session: GLBX.MDP3 in its
 /// snapshot at midnight UTC, OPRA.PILLAR as OPRA's session opens (06:30 UTC on 25 November 2026,
@@ -370,40 +368,36 @@ const WEEKDAYS_BEFORE: usize = 5;
 /// start's day count such a contract from the window's start. A day is told a session's by its
 /// definitions alone, helix keeping no calendar of holidays, and the products of a venue are asked
 /// together: one product may have no contract listed on a session's day, as OG5's fifth-Friday
-/// options between the months that have five Fridays.
+/// options between the months that have five Fridays. With no definition on any of the days, none
+/// of the products had a contract listed then that the window could miss, so the window's days
+/// follow as ever, the set holding none of them until one is defined.
 ///
 /// # Errors
 ///
-/// Returns an error if `defines` fails, or gives no definition on `WEEKDAYS_BEFORE` weekdays,
-/// naming the products, the venue and the days.
+/// Returns an error if `defines` fails.
 pub async fn definitions_from(
     start: Timestamp,
     venue: Venue,
     products: &[OptionProduct],
     mut defines: impl AsyncFnMut(Timestamp) -> anyhow::Result<bool>,
 ) -> anyhow::Result<Timestamp> {
-    let latest = last_weekday_before(start);
-    let mut day = latest;
+    let mut day = last_weekday_before(start);
 
     for asked in 1..=WEEKDAYS_BEFORE {
-        if defines(day).await? {
-            return Ok(day);
+        if defines(day).await? || asked == WEEKDAYS_BEFORE {
+            break;
         }
-
-        if asked < WEEKDAYS_BEFORE {
-            day = weekday_before(day);
-        }
+        day = weekday_before(day);
     }
-    let products: Vec<&str> = products.iter().map(OptionProduct::as_str).collect();
-    anyhow::bail!(
-        "Databento defines no option of {} on {venue} on any weekday from {} to {}, the {} \
-         before the window from {start}: with no session's definitions before it, the fill \
-         cannot tell which contracts were listed before the window",
-        products.join(", "),
-        day.to_zoned(TimeZone::UTC).date(),
-        latest.to_zoned(TimeZone::UTC).date(),
-        WEEKDAYS_BEFORE,
-    )
+    log::info!(
+        "asking the option definitions of {} on {venue} from {day}",
+        products
+            .iter()
+            .map(OptionProduct::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(day)
 }
 
 /// Midnight UTC of the last weekday before `start`'s UTC day.
@@ -773,18 +767,19 @@ mod tests {
         assert_eq!(Some(&from), days.last());
     }
 
-    /// With no definition on a week of weekdays before the window, the fill cannot tell which
-    /// contracts were listed before it, so it is refused, naming the products, the venue and the
-    /// days, each asked once.
+    /// With no definition on a week of weekdays before the window, none of the products had a
+    /// contract listed that the window could miss, so the fill goes on to the window's days, each
+    /// day asked once. It is a valid series, as OG5's alone between the months with five Fridays.
     #[tokio::test]
-    async fn a_week_of_weekdays_with_no_definition_before_the_window_is_refused() {
+    async fn a_week_of_weekdays_with_no_definition_before_the_window_is_asked_once_then_the_window()
+    {
         let products = [
             OptionProduct::new("SPX").unwrap(),
             OptionProduct::new("SPXW").unwrap(),
         ];
         let mut asked = Vec::new();
 
-        let err = definitions_from(
+        let from = definitions_from(
             ts("2026-11-30T00:00:00Z"),
             Venue::from("OPRA"),
             &products,
@@ -794,8 +789,7 @@ mod tests {
             },
         )
         .await
-        .unwrap_err()
-        .to_string();
+        .unwrap();
 
         let days: Vec<Timestamp> = [
             "2026-11-27T00:00:00Z",
@@ -808,10 +802,7 @@ mod tests {
         .map(|day| ts(day))
         .collect();
         assert_eq!(asked, days);
-
-        for part in ["SPX, SPXW", "OPRA", "2026-11-23", "2026-11-27"] {
-            assert!(err.contains(part), "{part}: {err}");
-        }
+        assert_eq!(from, ts("2026-11-23T00:00:00Z"));
     }
 
     const OPRA_SPX: (&str, &str, &str, &str) = (
