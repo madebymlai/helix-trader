@@ -6,19 +6,23 @@
 
 use std::{fmt::Display, str::FromStr};
 
+use anyhow::Context;
 use jiff::{SignedDuration, Timestamp};
 use nautilus_core::{ClosedInterval, Params, UnixNanos, correctness::check_valid_string_utf8};
 use nautilus_model::{
     data::{BarType, DataType, NautilusDataType},
     enums::PriceType,
     identifiers::InstrumentId,
+    instruments::NautilusInstrumentType,
 };
-use nautilus_persistence::common::{
-    coverage::merge_closed_intervals, paths::urisafe_instrument_id,
+use nautilus_persistence::{
+    backend::parquet::catalog::ParquetDataCatalog,
+    catalog::{traits::CatalogReader, types::CatalogInstrumentQuery},
+    common::{coverage::merge_closed_intervals, paths::urisafe_instrument_id},
 };
 
 use crate::{
-    option_series::OptionSeries,
+    option_series::{self, OptionSeries},
     rolls::{self, Slice, Transition, TransitionTable, front},
 };
 
@@ -47,9 +51,10 @@ pub struct DataRequirements {
     pub custom: Vec<CustomSeries>,
     /// The option series read (`option_series`).
     ///
-    /// A backtest and a dataset run replay each contract of a series over the slices it is in the
-    /// set (`backtest::Backtest::options`). Neither a catalog fill nor a live run reads one yet:
-    /// both refuse it (`venues::fill_history`, `venues::live_clients`).
+    /// A catalog fill fills each contract of a series over the slices it is in the set
+    /// (`option_slices`, `venues::fill_history`), and a backtest and a dataset run replay it over
+    /// them (`backtest::Backtest::options`). A live run reads none yet, refusing it
+    /// (`venues::live_clients`).
     pub options: Vec<OptionSeries>,
     /// How far back before a live start the warmup history starts. A backtest requests none.
     pub warmup: SignedDuration,
@@ -361,6 +366,50 @@ impl DataRequirements {
             .into_iter()
             .map(|(series, from, to)| CustomSlice { series, from, to })
             .collect()
+    }
+
+    /// Returns the slices of the contracts of each option series over `[start, end]`, in its data
+    /// kind, from the option definitions `catalog` stores.
+    ///
+    /// The set at each time comes from those definitions (`option_series::slices`), each known
+    /// from its `ts_init`, as a backtest's cache then holds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the catalog's definitions cannot be read, or a series names a product
+    /// with no definition on its venue or one whose options are on another underlying
+    /// (`OptionSeries::defined`).
+    pub fn option_slices(
+        &self,
+        catalog: &mut ParquetDataCatalog,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> anyhow::Result<Vec<SeriesSlice>> {
+        if self.options.is_empty() {
+            return Ok(vec![]);
+        }
+        let defined = CatalogReader::instruments(
+            catalog,
+            &CatalogInstrumentQuery::new()
+                .with_instrument_type(Some(NautilusInstrumentType::OptionContract)),
+        )
+        .context("reading the option definitions of the catalog")?;
+        let mut slices = Vec::new();
+
+        for series in &self.options {
+            let contracts = series.defined(&defined)?;
+            for slice in option_series::slices(series, &contracts, start, end) {
+                slices.push(SeriesSlice {
+                    series: CatalogSeries::Ticks(TickSeries {
+                        data: series.data().clone(),
+                        instrument_id: slice.instrument_id,
+                    }),
+                    from: slice.from,
+                    to: slice.to,
+                });
+            }
+        }
+        Ok(slices)
     }
 
     pub(crate) fn catalog_series(&self) -> Vec<CatalogSeries> {

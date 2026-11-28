@@ -768,17 +768,21 @@ fn of_definitions_source(slices: &[SeriesSlice], source: DefinitionsSource) -> V
 /// Definitions come from the definitions source of each row. The GLBX, XNAS and OPRA definitions
 /// are asked of Databento's data client in LSE's fill, each within the end of its dataset.
 ///
+/// An option series is filled contract by contract over the slices each is in the set
+/// (`option_slices`): its products' definitions are written first, the set computed from them,
+/// and its contracts' series filled from their row's history as any series.
+///
 /// Every series is checked against its history (`serves`, `serves_custom`, `ib::check_held`)
 /// before anything connects. A source with nothing missing reads no credential, apart from IB's
-/// connection.
+/// connection and Databento's, which an option series always asks for its products' definitions.
 ///
 /// # Errors
 ///
 /// Returns an error if:
-/// - `requirements` reads an option series, which a fill does not fill yet, before anything
-///   connects.
 /// - A venue's history or a custom series' type's does not serve a series, before anything
 ///   connects.
+/// - `option_slices` fails, before the node runs: `DATABENTO_API_KEY` missing, Databento's
+///   refusal, or a product with no definition or on another underlying.
 /// - IB holds no bars of a series as old as its slice, before anything connects.
 /// - The catalog cannot be read.
 /// - `DATABENTO_API_KEY` is missing while Databento has a definition to give.
@@ -792,33 +796,41 @@ pub async fn fill_history(
     venues: &HistoryVenueArgs,
     catalog_dir: &Path,
 ) -> anyhow::Result<()> {
-    refuse_options(requirements, "fill-catalog fills")?;
     for series in &requirements.custom {
         serves_custom(series)?;
     }
     for source in requirements.catalog_series() {
         serves(&source)?;
     }
-
-    // A rolled root's series is filled contract by contract, each over its slice
-    let slices = requirements.slices(start, end);
-    let ib_slices = of_source(&slices, HistorySource::Ib);
+    let databento = || {
+        let api_key = std::env::var("DATABENTO_API_KEY").context("reading DATABENTO_API_KEY")?;
+        DatabentoHistory::new(&api_key)
+    };
     let mut catalog = ParquetDataCatalog::builder()
         .uri(catalog_dir)
         .build()
         .with_context(|| format!("opening the catalog {}", catalog_dir.display()))?;
+
+    // A rolled root's series is filled contract by contract, each over its slice, and an option
+    // series contract by contract over its slices in the set
+    let mut slices = requirements.slices(start, end);
+    if !requirements.options.is_empty() {
+        slices
+            .extend(option_slices(&mut catalog, requirements, (start, end), &databento()?).await?);
+    }
+    let ib_slices = of_source(&slices, HistorySource::Ib);
     ib::check_held(
         &catalog,
         &ib_slices,
         Timestamp::from(get_atomic_clock_realtime().get_time_ns()),
     )?;
-    let (mut okx_ids, mut ctrader_ids, mut lse_ids, mut ib_ids) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut okx_ids, mut ctrader_ids, mut ib_ids) = (Vec::new(), Vec::new(), Vec::new());
+
     for id in requirements.instrument_ids() {
         match Row::of(id.venue).history {
             HistorySource::Okx => okx_ids.push(id),
             HistorySource::CTrader(broker) => ctrader_ids.push((broker, id)),
-            HistorySource::Lse => lse_ids.push(id),
+            HistorySource::Lse => {}
             HistorySource::Ib => ib_ids.push(id),
         }
     }
@@ -847,18 +859,15 @@ pub async fn fill_history(
     }
     let custom = requirements.custom_slices(start, end);
     let lse_custom = of_custom_source(&custom, HistorySource::Lse);
-    if !lse_ids.is_empty() || !lse_custom.is_empty() {
+    let lse_slices = of_source(&slices, HistorySource::Lse);
+    if !lse_slices.is_empty() || !lse_custom.is_empty() {
         lse::add_fill(
             &mut node,
             &catalog,
-            &of_source(&slices, HistorySource::Lse),
+            &lse_slices,
             &lse_custom,
             LseDataClientConfig::default(),
-            || {
-                let api_key =
-                    std::env::var("DATABENTO_API_KEY").context("reading DATABENTO_API_KEY")?;
-                DatabentoHistory::new(&api_key)
-            },
+            databento,
         )
         .await?;
     }
@@ -988,16 +997,38 @@ impl LiveRoutes {
     }
 }
 
-/// Refuses the option series of `requirements`: `reads` reads none yet, as only a backtest and a
-/// dataset run do, from what the catalog holds.
-fn refuse_options(requirements: &DataRequirements, reads: &str) -> anyhow::Result<()> {
+/// Refuses the option series of `requirements`: a live run reads none yet, as only a catalog fill,
+/// a backtest and a dataset run do.
+fn refuse_options(requirements: &DataRequirements) -> anyhow::Result<()> {
     if let Some(series) = requirements.options.first() {
         anyhow::bail!(
-            "{reads} no option series yet, and the strategy reads {series}: only a backtest and a \
-             dataset run read one, from the definitions and trades the catalog holds"
+            "a live run reads no option series yet, and the strategy reads {series}: only a \
+             catalog fill, a backtest and a dataset run read one"
         );
     }
     Ok(())
+}
+
+/// Returns the slices of the contracts of each option series of `requirements` over `[start,
+/// end]`, after writing their products' definitions into `catalog`
+/// (`DatabentoHistory::write_option_definitions`, the definitions source of GLBX's and OPRA's
+/// rows).
+///
+/// # Errors
+///
+/// Returns an error if the definitions cannot be written, or a series names a product with no
+/// definition on its venue or one whose options are on another underlying
+/// (`DataRequirements::option_slices`).
+pub(crate) async fn option_slices(
+    catalog: &mut ParquetDataCatalog,
+    requirements: &DataRequirements,
+    (start, end): (Timestamp, Timestamp),
+    databento: &DatabentoHistory,
+) -> anyhow::Result<Vec<SeriesSlice>> {
+    databento
+        .write_option_definitions(catalog, &requirements.options, start, end)
+        .await?;
+    requirements.option_slices(catalog, start, end)
 }
 
 /// Returns the live node's clients for the instruments and custom series `requirements` reads
@@ -1041,7 +1072,7 @@ pub(crate) async fn live_clients(
     venues: &LiveVenueArgs,
     catalog: &Path,
 ) -> anyhow::Result<Vec<Clients>> {
-    refuse_options(requirements, "a live run reads")?;
+    refuse_options(requirements)?;
     for series in requirements.catalog_series() {
         streams(&series)?;
     }
@@ -1502,32 +1533,6 @@ mod tests {
             NonZeroUsize::MIN,
         )
         .unwrap()
-    }
-
-    /// The refusal comes before IB's, which a fill of an IB instrument meets as it connects.
-    #[tokio::test]
-    async fn a_fill_of_an_option_series_is_refused_naming_it_before_anything_connects() {
-        let dir = tempfile::tempdir().unwrap();
-        let requirements = DataRequirements {
-            options: vec![gold_options()],
-            ..ticks(&[(NautilusDataType::TradeTick, "SXR8.IBIS")])
-        };
-
-        let err = fill_history(
-            &requirements,
-            at(FILL_START),
-            at(FILL_END),
-            &history_args(),
-            dir.path(),
-        )
-        .await
-        .unwrap_err();
-
-        let err = format!("{err:#}");
-        assert!(
-            err.contains(&gold_options().to_string()) && !err.contains(IB_REFUSES),
-            "{err}"
-        );
     }
 
     /// The refusal comes before IB's, which a run trading an IB instrument meets without an

@@ -40,7 +40,8 @@ const TRADE: &str = "trade";
 
 /// Returns the trades of a tick slice (`time, price, size, kind`).
 ///
-/// A trade has no aggressor side, because LSE sends none. It has an id of its own (`trade_id`).
+/// A trade has no aggressor side, because a tick slice records none. It has an id of its own
+/// (`trade_id`).
 ///
 /// # Errors
 ///
@@ -54,6 +55,41 @@ pub fn parse_trade_slice(
     price_precision: u8,
     size_precision: u8,
 ) -> anyhow::Result<Vec<TradeTick>> {
+    read_trades(
+        file,
+        instrument_id,
+        (price_precision, size_precision),
+        false,
+    )
+}
+
+/// Returns the trades of an exchange's trades export (`time, price, size, kind, aggressor`).
+///
+/// A trade carries the aggressor side LSE records, the side that took the resting order as the
+/// exchange reports it: `buy`, `sell`, or `unknown` where the exchange gives none, which is no
+/// aggressor (LSE's docs, "Response schemas"). It has an id of its own (`trade_id`).
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The file is no trades export, its `aggressor` column among what it lacks.
+/// - A row is not a trade, or its side none of LSE's three.
+/// - A price or a size exceeds its precision or is not positive.
+pub fn parse_trades(
+    file: Bytes,
+    instrument_id: InstrumentId,
+    price_precision: u8,
+    size_precision: u8,
+) -> anyhow::Result<Vec<TradeTick>> {
+    read_trades(file, instrument_id, (price_precision, size_precision), true)
+}
+
+fn read_trades(
+    file: Bytes,
+    instrument_id: InstrumentId,
+    (price_precision, size_precision): (u8, u8),
+    sided: bool,
+) -> anyhow::Result<Vec<TradeTick>> {
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)
         .context("reading LSE's Parquet file")?
         .build()?;
@@ -65,6 +101,12 @@ pub fn parse_trade_slice(
         let prices = column::<Float64Array>(&batch, "price")?;
         let sizes = column::<Float64Array>(&batch, "size")?;
         let kinds = column::<StringArray>(&batch, "kind")?;
+        let sides = if sided {
+            Some(column::<StringArray>(&batch, "aggressor")?)
+        } else {
+            None
+        };
+
         for row in 0..batch.num_rows() {
             let kind = kinds.value(row);
             anyhow::ensure!(kind == TRADE, "a row of kind {kind:?}, not a {TRADE}");
@@ -77,12 +119,16 @@ pub fn parse_trade_slice(
                 decimal(sizes.value(row), size_precision, "size")?,
                 size_precision,
             )?;
+            let side = match sides {
+                Some(sides) => aggressor(sides.value(row))?,
+                None => AggressorSide::NoAggressor,
+            };
             let trade_id = ids.next(instrument_id, time, price, size);
             trades.push(TradeTick::new_checked(
                 instrument_id,
                 price,
                 size,
-                AggressorSide::NoAggressor,
+                side,
                 trade_id,
                 time,
                 time,
@@ -90,6 +136,16 @@ pub fn parse_trade_slice(
         }
     }
     Ok(trades)
+}
+
+// LSE's `aggressor` of a trade
+fn aggressor(side: &str) -> anyhow::Result<AggressorSide> {
+    match side {
+        "buy" => Ok(AggressorSide::Buy),
+        "sell" => Ok(AggressorSide::Sell),
+        "unknown" => Ok(AggressorSide::NoAggressor),
+        other => anyhow::bail!("a trade's aggressor {other:?}, none of buy, sell and unknown"),
+    }
 }
 
 /// Returns the values of an index's tick slice (`time, price, size, kind`) as quotes.
@@ -901,7 +957,7 @@ mod tests {
         AHMA_COMPANY_PROFILES, AHMA_STOCK_FUNDAMENTALS, AT016322245_CORPORATE_BONDS,
         AUDUSD_FX_DERIVATIVES, AUGB10Y_SOVEREIGN_YIELDS, CNH_CREDIT_INDICES, GCZ26_BOOK,
         GCZ26_ORDERS, GCZ26_QUOTES, GCZ26_TRADES, GOLD_FUTURES_4H, GOLD_SPOT_MINUTES, GOLD_TRADES,
-        US_CORE_CPI_CALENDAR, US_CORE_CPI_RELEASES, US10Y_BOND_YIELDS,
+        NVDA_TRADES, US_CORE_CPI_CALENDAR, US_CORE_CPI_RELEASES, US10Y_BOND_YIELDS,
         US10Y_BOND_YIELDS_FIFTEEN_MINUTES, US10Y_BOND_YIELDS_FIVE_MINUTES,
         US10Y_BOND_YIELDS_FOUR_HOURS, US10Y_BOND_YIELDS_HOURLY, US10Y_BOND_YIELDS_INTRADAY,
         US10Y_BOND_YIELDS_MINUTE, US10Y_BOND_YIELDS_THIRTY_MINUTES, US10Y_YIELDS, ZN_COT,
@@ -1515,6 +1571,10 @@ mod tests {
         InstrumentId::from("GCZ26.GLBX")
     }
 
+    fn nvda() -> InstrumentId {
+        InstrumentId::from(crate::testing::NVDA)
+    }
+
     fn on_the_12th(nanos: u64) -> UnixNanos {
         UnixNanos::from(nanos)
     }
@@ -1565,9 +1625,10 @@ mod tests {
         assert_eq!(quotes[0].bid_price.precision, 2);
     }
 
+    /// LSE's capture records 24 trades bought and 14 sold, the first sold, the last bought.
     #[rstest]
-    fn a_cme_contract_s_trades_are_read_as_a_tick_slice_is() {
-        let trades = parse_trade_slice(Bytes::from_static(GCZ26_TRADES), gcz26(), 2, 0).unwrap();
+    fn a_cme_contract_s_trades_carry_the_aggressor_side_lse_records() {
+        let trades = parse_trades(Bytes::from_static(GCZ26_TRADES), gcz26(), 2, 0).unwrap();
 
         assert_eq!(trades.len(), 38);
         let row = |t: &TradeTick| (t.ts_event, t.price, t.size, t.aggressor_side);
@@ -1577,7 +1638,7 @@ mod tests {
                 on_the_12th(1_794_493_800_001_418_191),
                 Price::from("3908.10"),
                 Quantity::from(1),
-                AggressorSide::NoAggressor
+                AggressorSide::Sell
             )
         );
         assert_eq!(
@@ -1586,11 +1647,42 @@ mod tests {
                 on_the_12th(1_794_493_800_985_967_727),
                 Price::from("3909.00"),
                 Quantity::from(1),
-                AggressorSide::NoAggressor
+                AggressorSide::Buy
             )
+        );
+        let sides = |side| trades.iter().filter(|t| t.aggressor_side == side).count();
+        assert_eq!(
+            (sides(AggressorSide::Buy), sides(AggressorSide::Sell)),
+            (24, 14)
         );
         let ids: HashSet<_> = trades.iter().map(|t| t.trade_id).collect();
         assert_eq!(ids.len(), 38);
+    }
+
+    /// LSE's docs give an exchange's trades three sides: buy, sell, or unknown where the exchange
+    /// gives none (`NVDA_TRADES`, built so).
+    #[rstest]
+    fn an_exchange_trade_of_unknown_side_has_no_aggressor() {
+        let trades = parse_trades(Bytes::from_static(NVDA_TRADES), nvda(), 2, 0).unwrap();
+
+        let sides: Vec<AggressorSide> = trades.iter().map(|t| t.aggressor_side).collect();
+        assert_eq!(
+            sides,
+            [
+                AggressorSide::Buy,
+                AggressorSide::Buy,
+                AggressorSide::Sell,
+                AggressorSide::NoAggressor
+            ]
+        );
+    }
+
+    /// A tick slice records no side, so it is no exchange's trades file.
+    #[rstest]
+    fn trades_with_no_aggressor_column_are_refused_naming_it() {
+        let err = parse_trades(Bytes::from_static(GOLD_TRADES), gold(), 1, 0).unwrap_err();
+
+        assert!(format!("{err:#}").contains("aggressor"), "{err:#}");
     }
 
     type Level = (Price, Quantity, u32);

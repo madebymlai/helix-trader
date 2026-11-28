@@ -54,7 +54,9 @@ pub struct LsePairs {
 ///
 /// The name of a CME contract carries its month (`GC futures 2026-12`). For some delisted
 /// contracts, the name is the symbol alone (`GCZ4`) (LSE's docs, "The market: cme", and
-/// `test_data/`). Some delisted listings have no name (`BRKD` of `nasdaq`).
+/// `test_data/`). Some delisted listings have no name (`BRKD` of `nasdaq`). A CME option's
+/// listing in `cme_options` has no dates of listing, but its right and the instant it expires
+/// (`OG 2026-12-28 3500 put on GCG7`, captured).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct LsePair {
     pub pair_id: u64,
@@ -62,6 +64,16 @@ pub struct LsePair {
     pub name: Option<String>,
     pub listed_date: Option<Date>,
     pub delisted_date: Option<Date>,
+    pub option_type: Option<LseOptionType>,
+    pub expires_at: Option<Timestamp>,
+}
+
+/// An option's right in LSE's catalogue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LseOptionType {
+    Call,
+    Put,
 }
 
 impl Display for LsePair {
@@ -76,6 +88,10 @@ impl Display for LsePair {
         }
         if let Some(delisted) = self.delisted_date {
             write!(f, ", delisted {delisted}")?;
+        }
+
+        if let Some(expires) = self.expires_at {
+            write!(f, ", expiring {expires}")?;
         }
         f.write_str(")")
     }

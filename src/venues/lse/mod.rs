@@ -154,7 +154,13 @@ pub(super) fn live_clients(instrument_ids: &[InstrumentId]) -> Clients {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::HashSet, num::NonZeroU32, path::Path, rc::Rc};
+    use std::{
+        cell::RefCell,
+        collections::HashSet,
+        num::{NonZeroU32, NonZeroUsize},
+        path::Path,
+        rc::Rc,
+    };
 
     use ::lse::{
         LseRow,
@@ -164,7 +170,9 @@ mod tests {
             DATA_UNAVAILABLE_TODAY, DATE_NOT_TRADING, EUR_USD_MINUTES, GCZ26, GCZ26_BOOK,
             GCZ26_ORDERS, GCZ26_QUOTES, GCZ26_TRADES, GOLD_FUTURES, GOLD_SPOT, GOLD_SPOT_MINUTES,
             GOLD_TRADES, MockLse, NASDAQ_API_KEY, NVDA, NVDA_BOOK, NVDA_ORDERS, NVDA_QUOTES,
-            NVDA_TRADES, PAIRS_GCZ6, PLAN_REQUIRED, REFERENCE_CATALOGUE,
+            NVDA_TRADES, OG3Z26_C3700, OG3Z26_C3700_TRADES, OG3Z26_P3700, OGF27_P3500,
+            OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_OG3Z6_C3700, PAIRS_CME_OPTIONS_OG3Z6_P3700,
+            PAIRS_CME_OPTIONS_OGF7_P3500, PAIRS_GCZ6, PLAN_REQUIRED, REFERENCE_CATALOGUE,
             REFERENCE_DATA_UNAVAILABLE, ROWS_EXHAUSTED, RY_TRADES, Reply, SPX_MINUTES, SPX_TICKS,
             SYMBOL_UNKNOWN, US_CORE_CPI_CALENDAR, US_CORE_CPI_RELEASES, US10Y_BOND_YIELDS,
             VOD_TRADES, ZN_COT, gold_futures, gold_spot,
@@ -180,7 +188,7 @@ mod tests {
         data::{Bar, BarType, Data, DataType, NautilusDataType, TradeTick},
         enums::{AggressorSide, OptionKind, RecordFlag},
         identifiers::{InstrumentId, StrategyId, Symbol, TradeId},
-        instruments::{IndexInstrument, InstrumentAny},
+        instruments::{IndexInstrument, Instrument, InstrumentAny},
         types::{Currency, Price, Quantity},
     };
     use nautilus_trading::strategy::StrategyConfig;
@@ -188,11 +196,12 @@ mod tests {
 
     use super::*;
     use crate::{
+        option_series::{OptionProduct, OptionSeries},
         strategy::{
             Part, Series, StandardConfig,
             requirements::{CustomSeries, DataRequirements, TickSeries},
         },
-        venues::databento::testing::MockDatabento,
+        venues::databento::testing::{GLBX_RANGE_27_NOVEMBER, MockDatabento},
     };
 
     const NOSUCH: &str = "NOSUCH-FUTURES.LSEDGE";
@@ -289,7 +298,8 @@ mod tests {
         )
     }
 
-    // With no Databento peer, Databento is never asked
+    // With no Databento peer, Databento is never asked. An option series' slices come first, as
+    // in `venues::fill_history`
     fn fill_at(
         dir: &Path,
         lse: &MockLse,
@@ -300,11 +310,11 @@ mod tests {
         now: Timestamp,
     ) -> anyhow::Result<()> {
         crate::venues::register_custom_data();
-        let catalog = ParquetDataCatalog::new(dir, None, None, None, None);
+        let mut catalog = ParquetDataCatalog::new(dir, None, None, None, None);
         if !definitions.is_empty() {
             catalog.write_instruments(definitions).unwrap();
         }
-        let slices = requirements.slices(from, to);
+        let mut slices = requirements.slices(from, to);
         let config = LseDataClientConfig::builder()
             .api_key(SecretString::from(API_KEY))
             .cme_api_key(SecretString::from(CME_API_KEY))
@@ -324,6 +334,16 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
+                if !requirements.options.is_empty() {
+                    let options = crate::venues::option_slices(
+                        &mut catalog,
+                        requirements,
+                        (from, to),
+                        &databento()?,
+                    )
+                    .await?;
+                    slices.extend(options);
+                }
                 let mut node = NodeFill::new();
                 add_fill(
                     &mut node,
@@ -1284,6 +1304,326 @@ mod tests {
             asked.first().map(|(from, _)| from.as_str()),
             Some(stored_to.to_string().as_str()),
             "{asked:?}"
+        );
+    }
+
+    /// Databento defines OG's 3500 put of January 2027 by its raw symbol `OGF7 P3500`, which
+    /// Nautilus' decoder writes `OGF27 P3500.GLBX`, on GCG27. LSE finds it by that name in
+    /// `cme_options` and exports its trades by its number a UTC day at a time, as a future's: the
+    /// 25th's 21 trades, 15 bought, and none stored on the 26th.
+    #[rstest]
+    fn a_glbx_option_fill_takes_its_definition_from_databento_and_its_trades_from_lse_by_the_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let lse = MockLse::start(vec![
+            Reply::json(PAIRS_CME_OPTIONS_OGF7_P3500),
+            Reply::file(OGF27_P3500_TRADES),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+        let databento = MockDatabento::start();
+        let requirements = DataRequirements {
+            bar_types: vec![],
+            ticks: vec![TickSeries {
+                data: NautilusDataType::TradeTick,
+                instrument_id: InstrumentId::from(OGF27_P3500),
+            }],
+            custom: vec![],
+            options: vec![],
+            warmup: SignedDuration::ZERO,
+        };
+
+        fill_at(
+            dir.path(),
+            &lse,
+            Some(&databento),
+            &requirements,
+            vec![],
+            (november("25T00:00:00"), november("26T23:59:59.999999999")),
+            november("28T12:00:00"),
+        )
+        .unwrap();
+
+        let mut catalog = ParquetDataCatalog::new(dir.path(), None, None, None, None);
+        let [InstrumentAny::OptionContract(definition)] = &catalog
+            .instruments(Some(&[OGF27_P3500.to_string()]), None, None)
+            .unwrap()[..]
+        else {
+            panic!("not one option contract");
+        };
+        assert_eq!(
+            (
+                definition.raw_symbol.as_str(),
+                definition.underlying.as_str(),
+                definition.option_kind,
+                definition.strike_price,
+                definition.multiplier,
+                Timestamp::from(definition.expiration_ns),
+            ),
+            (
+                "OGF7 P3500",
+                "GCG27",
+                OptionKind::Put,
+                Price::from("3500.00"),
+                Quantity::from(100),
+                "2026-12-28T18:30:00Z".parse().unwrap(),
+            )
+        );
+        let trades = catalog
+            .trades()
+            .identifiers(vec![OGF27_P3500.to_string()])
+            .execute()
+            .unwrap();
+        assert_eq!(trades.len(), 21);
+        assert_eq!(
+            (trades[0].price, trades[0].aggressor_side),
+            (Price::from("131.00"), AggressorSide::Sell)
+        );
+        assert_eq!(
+            trades
+                .iter()
+                .filter(|trade| trade.aggressor_side == AggressorSide::Buy)
+                .count(),
+            15
+        );
+        let definition_asked = databento
+            .calls()
+            .into_iter()
+            .find(|call| call.param("schema") == Some("definition"))
+            .unwrap();
+        assert_eq!(
+            (
+                definition_asked.param("symbols"),
+                definition_asked.param("stype_in")
+            ),
+            (Some("OGF7 P3500"), Some("raw_symbol"))
+        );
+        let asked_of_lse: Vec<_> = lse
+            .calls()
+            .iter()
+            .map(|call| {
+                (
+                    call.param("market").map(ToString::to_string),
+                    call.param("pair_id")
+                        .or(call.param("symbol"))
+                        .map(ToString::to_string),
+                    call.param("from").map(ToString::to_string),
+                    call.param("to").map(ToString::to_string),
+                )
+            })
+            .collect();
+        let call = |market: &str, instrument: &str, span: Option<(&str, &str)>| {
+            (
+                Some(market.to_string()),
+                Some(instrument.to_string()),
+                span.map(|(from, _)| from.to_string()),
+                span.map(|(_, to)| to.to_string()),
+            )
+        };
+        assert_eq!(
+            asked_of_lse,
+            [
+                call("cme_options", "OGF7 P3500", None),
+                call(
+                    "cme",
+                    "7000498055",
+                    Some(("2026-11-25T00:00:00Z", "2026-11-26T00:00:00.000000001Z"))
+                ),
+                call(
+                    "cme",
+                    "7000498055",
+                    Some(("2026-11-26T00:00:00.000000001Z", "2026-11-27T00:00:00Z"))
+                ),
+            ]
+        );
+    }
+
+    /// Gold's options of OG and of its third Friday weekly OG3 at their nearest expiry, over 25
+    /// November 2026. Databento defines OG's 3500 put of January 2027 (standing for OG's options)
+    /// and OG3's 3700 call and put expiring on 18 December, the nearer expiry, so the set: LSE
+    /// stores three trades of the call that day and none of the put.
+    fn gold_options_on_the_25th() -> DataRequirements {
+        DataRequirements {
+            bar_types: vec![],
+            ticks: vec![],
+            custom: vec![],
+            options: vec![
+                OptionSeries::new(
+                    NautilusDataType::TradeTick,
+                    InstrumentId::from("GC.GLBX"),
+                    vec![
+                        OptionProduct::new("OG").unwrap(),
+                        OptionProduct::new("OG3").unwrap(),
+                    ],
+                    NonZeroUsize::MIN,
+                )
+                .unwrap(),
+            ],
+            warmup: SignedDuration::ZERO,
+        }
+    }
+
+    fn fill_gold_options(
+        dir: &Path,
+        lse: &MockLse,
+        databento: &MockDatabento,
+    ) -> anyhow::Result<()> {
+        fill_at(
+            dir,
+            lse,
+            Some(databento),
+            &gold_options_on_the_25th(),
+            vec![],
+            (november("25T00:00:00"), november("25T23:59:59.999999999")),
+            november("28T12:00:00"),
+        )
+    }
+
+    fn option_definitions(dir: &Path) -> Vec<String> {
+        let catalog = ParquetDataCatalog::new(dir, None, None, None, None);
+        let mut ids: Vec<String> = catalog
+            .instruments(None, None, None)
+            .unwrap()
+            .iter()
+            .map(|instrument| Instrument::id(instrument).to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn option_trades(dir: &Path, id: &str) -> Vec<(Price, AggressorSide)> {
+        ParquetDataCatalog::new(dir, None, None, None, None)
+            .trades()
+            .identifiers(vec![id.to_string()])
+            .execute()
+            .unwrap()
+            .iter()
+            .map(|trade| (trade.price, trade.aggressor_side))
+            .collect()
+    }
+
+    // What LSE was asked: each lookup's market and name, each export's listing
+    fn asked_of_lse(lse: &MockLse) -> Vec<(String, String)> {
+        lse.calls()
+            .iter()
+            .map(|call| {
+                (
+                    call.param("market").unwrap().to_string(),
+                    call.param("pair_id")
+                        .or(call.param("symbol"))
+                        .unwrap()
+                        .to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn lse_call(market: &str, instrument: &str) -> (String, String) {
+        (market.to_string(), instrument.to_string())
+    }
+
+    /// Each product is asked of Databento by its parent symbol over the day, Databento's end
+    /// exclusive, and every contract it defines is stored. The set's contracts are filled from
+    /// LSE alone, their definitions answered from the catalog, and OG's put, out of the set, is
+    /// not asked.
+    #[rstest]
+    fn an_option_series_fill_stores_its_products_definitions_and_fills_its_set_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
+        let lse = MockLse::start(vec![
+            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::file(OG3Z26_C3700_TRADES),
+            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+
+        fill_gold_options(dir.path(), &lse, &databento).unwrap();
+
+        assert_eq!(
+            option_definitions(dir.path()),
+            [OG3Z26_C3700, OG3Z26_P3700, OGF27_P3500]
+        );
+        assert_eq!(
+            option_trades(dir.path(), OG3Z26_C3700),
+            [
+                (Price::from("46.50"), AggressorSide::Buy),
+                (Price::from("47.40"), AggressorSide::Sell),
+                (Price::from("64.90"), AggressorSide::Buy),
+            ]
+        );
+        assert_eq!(option_trades(dir.path(), OGF27_P3500), []);
+        let definitions: Vec<_> = databento
+            .calls()
+            .iter()
+            .filter(|call| call.param("schema") == Some("definition"))
+            .map(|call| {
+                ["symbols", "stype_in", "start", "end"]
+                    .map(|param| call.param(param).unwrap().to_string())
+            })
+            .collect();
+        let parent = |symbols: &str| {
+            [
+                symbols,
+                "parent",
+                "1795564800000000000",
+                "1795651200000000000",
+            ]
+            .map(String::from)
+        };
+        assert_eq!(definitions, [parent("OG.OPT"), parent("OG3.OPT")]);
+        assert_eq!(
+            asked_of_lse(&lse),
+            [
+                lse_call("cme_options", "OG3Z6 C3700"),
+                lse_call("cme", "7026674522"),
+                lse_call("cme_options", "OG3Z6 P3700"),
+                lse_call("cme", "7026674562"),
+            ]
+        );
+    }
+
+    /// LSE's quota stops the fill at the put. The next run asks LSE for the put alone, and a third
+    /// asks for it alone again: Nautilus records an empty answer only by extending a stored file
+    /// beside it (`ParquetDataCatalog::record_empty_coverage`), and the put, which never traded,
+    /// has none. Each contract stays defined once.
+    #[rstest]
+    fn an_option_series_fill_stopped_by_a_quota_resumes_asking_only_what_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let databento = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
+        let stopped = MockLse::start(vec![
+            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_C3700),
+            Reply::file(OG3Z26_C3700_TRADES),
+            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
+            Reply::refusal(429, ROWS_EXHAUSTED),
+        ]);
+        let resuming = MockLse::start(vec![
+            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+        let again = MockLse::start(vec![
+            Reply::json(PAIRS_CME_OPTIONS_OG3Z6_P3700),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+
+        let err = fill_gold_options(dir.path(), &stopped, &databento)
+            .unwrap_err()
+            .to_string();
+        fill_gold_options(dir.path(), &resuming, &databento).unwrap();
+        fill_gold_options(dir.path(), &again, &databento).unwrap();
+
+        let refusal: serde_json::Value = serde_json::from_str(ROWS_EXHAUSTED).unwrap();
+        let message = refusal["message"].as_str().unwrap();
+        assert!(err.contains(message), "{message}: {err}");
+        assert_eq!(
+            asked_of_lse(&resuming),
+            [
+                lse_call("cme_options", "OG3Z6 P3700"),
+                lse_call("cme", "7026674562")
+            ]
+        );
+        assert_eq!(asked_of_lse(&again), asked_of_lse(&resuming));
+        assert_eq!(option_trades(dir.path(), OG3Z26_C3700).len(), 3);
+        assert_eq!(
+            option_definitions(dir.path()),
+            [OG3Z26_C3700, OG3Z26_P3700, OGF27_P3500]
         );
     }
 

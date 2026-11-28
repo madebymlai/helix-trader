@@ -137,6 +137,7 @@ use nautilus_common::{
         indicators::{ActorIndicator, SharedActorIndicator},
     },
     cache::Cache,
+    clock::Clock,
 };
 use nautilus_core::UnixNanos;
 use nautilus_indicators::indicator::{Indicator, MovingAverage};
@@ -305,8 +306,14 @@ pub trait OptionSetHandler {
     /// that joined and left it. The first comes as the strategy starts, every contract joining.
     ///
     /// `cache` holds the definition of each member, an `OptionContract`. From then on, the feature
-    /// gets the trades of the members alone.
-    fn on_set_change(&mut self, change: &SetChange, cache: &Rc<RefCell<Cache>>);
+    /// gets the trades of the members alone. `cache` and `clock` are the strategy's, the two
+    /// Nautilus' `GreeksCalculator` is built on (`GreeksCalculator::new`).
+    fn on_set_change(
+        &mut self,
+        change: &SetChange,
+        cache: &Rc<RefCell<Cache>>,
+        clock: &Rc<RefCell<dyn Clock>>,
+    );
 }
 
 impl<T: MovingAverage> Feature for T {
@@ -361,8 +368,9 @@ pub struct FeatureSet {
     labels: Vec<String>,
     width: Option<Rc<BracketWidth>>,
     updates: RefCell<BTreeMap<InstrumentId, UnixNanos>>,
-    /// Set by `register`.
+    /// The strategy's cache and clock, set by `register`.
     cache: RefCell<Option<Rc<RefCell<Cache>>>>,
+    clock: RefCell<Option<Rc<RefCell<dyn Clock>>>>,
     warmup: SignedDuration,
     fingerprint: Fingerprint,
 }
@@ -667,6 +675,7 @@ impl FeatureSet {
     /// helix-trader#46.
     pub fn register<A: DataActor + DataActorNative>(self: &Rc<Self>, actor: &mut A) {
         *self.cache.borrow_mut() = Some(actor.cache_rc());
+        *self.clock.borrow_mut() = Some(actor.clock_rc());
         let now = actor.clock().utc_now();
 
         for slot in self.slots.borrow_mut().iter_mut() {
@@ -700,17 +709,17 @@ impl FeatureSet {
     ///
     /// Panics if the set is not registered (`register`).
     pub fn rotate(&self, rotation: &Rotation) {
-        let cache = self.cache.borrow();
-        let cache = cache
-            .as_ref()
-            .expect("the set is registered before its option series rotate");
+        let (cache, clock) = (self.cache.borrow(), self.clock.borrow());
+        let (Some(cache), Some(clock)) = (cache.as_ref(), clock.as_ref()) else {
+            panic!("the set is registered before its option series rotate");
+        };
 
         for change in &rotation.changes {
             for slot in self.slots.borrow_mut().iter_mut() {
                 if slot.rotate(change) {
                     slot.option_set_handler()
                         .expect("a reader of an option series has its hook, checked at build")
-                        .on_set_change(change, cache);
+                        .on_set_change(change, cache, clock);
                 }
             }
         }
@@ -1280,6 +1289,7 @@ impl FeatureSetBuilder {
             width: self.width,
             updates: RefCell::default(),
             cache: RefCell::default(),
+            clock: RefCell::default(),
             warmup: self.warmup,
             fingerprint,
         }))
