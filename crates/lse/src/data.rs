@@ -107,7 +107,7 @@ use crate::{
         listing::CmeListings,
         parse::{
             parse_book, parse_candles, parse_index_quotes, parse_orders, parse_quotes,
-            parse_trade_slice,
+            parse_trade_slice, parse_trades,
         },
         query::{CandleWidth, ExportQuery, Rows},
         rows::{self, Fetched},
@@ -296,10 +296,14 @@ impl LseDataClient {
             let (rows, read) = select(&instrument)?;
             let http = self.http(instrument.product())?;
             let precisions = precisions(&self.cache, id)?;
+            let expiry = match instrument {
+                LseInstrument::CmeOption(_) => Some(expiry(&self.cache, id)?),
+                _ => None,
+            };
             let start = start.with_context(|| format!("a request of {id} needs a start"))?;
-            Ok::<_, anyhow::Error>((instrument, rows, read, http, precisions, start))
+            Ok::<_, anyhow::Error>((instrument, rows, read, http, precisions, expiry, start))
         })();
-        let (instrument, rows, read, http, precisions, start) = match checked {
+        let (instrument, rows, read, http, precisions, expiry, start) = match checked {
             Ok(checked) => checked,
             Err(e) => {
                 self.fail(request_id, format!("{e:#}"));
@@ -317,6 +321,11 @@ impl LseDataClient {
                 LseInstrument::Series(series) => ExportQuery::series(&series, rows, start, to),
                 LseInstrument::Cme(contract) => {
                     let listing = listings.listing(&lookup, &contract).await?;
+                    ExportQuery::listing(CME_MARKET, listing.pair_id, rows, start, to)
+                }
+                LseInstrument::CmeOption(option) => {
+                    let expiry = expiry.expect("an option's expiry, read above");
+                    let listing = listings.option_listing(&lookup, &option, expiry).await?;
                     ExportQuery::listing(CME_MARKET, listing.pair_id, rows, start, to)
                 }
                 LseInstrument::Nasdaq(stock) => ExportQuery::stock(&stock, rows, start, to),
@@ -654,7 +663,9 @@ impl DataClient for LseDataClient {
     /// if given (see `answer_rows`).
     ///
     /// An `LSEDGE` series' or `OPRA` contract's trades are its tick slices, with no aggressor side
-    /// because LSE sends none. A request for an index fails before LSE is asked, naming the index.
+    /// because LSE records none there. A `GLBX` contract's or option's and an `XNAS` stock's carry
+    /// the side LSE's trades export records (`parse_trades`). A request for an index fails before
+    /// LSE is asked, naming the index.
     ///
     /// # Errors
     ///
@@ -680,8 +691,8 @@ impl DataClient for LseDataClient {
                 LseInstrument::Series(_) | LseInstrument::Opra(_) => {
                     Ok((Rows::TradeSlice, parse_trade_slice))
                 }
-                LseInstrument::Cme(_) | LseInstrument::Nasdaq(_) => {
-                    Ok((Rows::Trades, parse_trade_slice))
+                LseInstrument::Cme(_) | LseInstrument::CmeOption(_) | LseInstrument::Nasdaq(_) => {
+                    Ok((Rows::Trades, parse_trades))
                 }
             },
             move |trades, ts_init| {
@@ -939,6 +950,10 @@ impl DataClient for LseDataClient {
                     "{bar_type}: the client asks LSE for the candles of LSEDGE series and OPRA \
                      contracts, not of {contract}"
                 ),
+                LseInstrument::CmeOption(option) => anyhow::bail!(
+                    "{bar_type}: the client asks LSE for the candles of LSEDGE series and OPRA \
+                     contracts, not of {option}, a CME option"
+                ),
                 LseInstrument::Nasdaq(stock) => anyhow::bail!(
                     "{bar_type}: the client asks LSE for the candles of LSEDGE series and OPRA \
                      contracts, not of {stock}, a Nasdaq TotalView stock"
@@ -993,6 +1008,25 @@ fn precisions(cache: &CacheView, id: InstrumentId) -> anyhow::Result<(u8, u8)> {
         )
     })?;
     Ok((instrument.price_precision(), instrument.size_precision()))
+}
+
+/// Returns the instant `id`'s definition in `cache` expires at.
+///
+/// # Errors
+///
+/// Returns an error if `cache` has no definition of `id`, or one with no expiry.
+fn expiry(cache: &CacheView, id: InstrumentId) -> anyhow::Result<Timestamp> {
+    let cache = cache.borrow();
+    let expiration = cache
+        .instrument(&id)
+        .and_then(|instrument| instrument.expiration_ns())
+        .with_context(|| {
+            format!(
+                "{id} has no definition with an expiry in the cache: an option's listing at LSE is \
+                 found by the instant it expires"
+            )
+        })?;
+    Ok(Timestamp::from(expiration))
 }
 
 fn send(sender: &EventSender<DataEvent>, event: DataEvent) {

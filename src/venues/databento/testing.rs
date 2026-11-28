@@ -1,8 +1,9 @@
 //! A mock Databento historical API.
 //!
 //! Answers each call with Databento's captured answer for its dataset (`test_data/`), whatever
-//! else the call asks, and records it. Nautilus' client answers XNAS.ITCH's three definition
-//! records with the last one, in round lots of 100.
+//! else the call asks, and records it, but a definition asked of one symbol captured on its own
+//! (`SYMBOLS`). Nautilus' client answers XNAS.ITCH's three definition records with the last one,
+//! in round lots of 100.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -29,6 +30,13 @@ const DATASETS: [(&str, &[u8], &[u8]); 3] = [
         include_bytes!("test_data/definition_nvda.dbn.zst"),
     ),
 ];
+
+/// Definitions captured for the symbols asked, by dataset: OG's 3500 put of January 2027.
+const SYMBOLS: [(&str, &str, &[u8]); 1] = [(
+    "GLBX.MDP3",
+    "OGF7 P3500",
+    include_bytes!("test_data/definition_ogf7_p3500.dbn.zst"),
+)];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DatabentoCall {
@@ -123,11 +131,17 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<DatabentoCall>>) {
     let dataset = DATASETS
         .iter()
         .find(|(dataset, ..)| call.param("dataset") == Some(dataset));
-    let (content_type, answer) = match dataset {
-        Some((_, range, _)) if path.ends_with("metadata.get_dataset_range") => {
+    let symbol = SYMBOLS.iter().find(|(dataset, symbols, _)| {
+        call.param("dataset") == Some(dataset) && call.param("symbols") == Some(symbols)
+    });
+    let (content_type, answer) = match (dataset, symbol) {
+        (Some(_), Some((.., definition))) if path.ends_with("timeseries.get_range") => {
+            ("application/octet-stream", *definition)
+        }
+        (Some((_, range, _)), _) if path.ends_with("metadata.get_dataset_range") => {
             ("application/json", *range)
         }
-        Some((_, _, definition)) if path.ends_with("timeseries.get_range") => {
+        (Some((_, _, definition)), _) if path.ends_with("timeseries.get_range") => {
             ("application/octet-stream", *definition)
         }
         _ => ("text/plain", &b"no such call or dataset in the mock"[..]),

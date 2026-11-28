@@ -120,6 +120,10 @@ impl LseStreams {
                 }
                 LseInstrument::Opra(contract) => options.push((id, contract)),
                 LseInstrument::Cme(contract) => contracts.push(ExchangeInstrument::Cme(contract)),
+                LseInstrument::CmeOption(option) => anyhow::bail!(
+                    "{option} is a CME option, which the client does not stream: it asks LSE for \
+                     a CME option's history alone"
+                ),
                 LseInstrument::Nasdaq(stock) => stocks.push(ExchangeInstrument::Nasdaq(stock)),
             }
         }

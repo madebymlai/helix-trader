@@ -8,6 +8,8 @@
 //!   candles.
 //! - Five minutes of the S&P 500's values as quotes (`SPX-INDICES.LSEDGE`).
 //! - The trades and quotes of GCZ6 (`GCZ26.GLBX`) from LSE's CME Globex.
+//! - On Wednesday 25 November 2026, the trades of OG's 3500 put of January 2027
+//!   (`OGF27 P3500.GLBX`) from LSE's CME Globex.
 //! - The trades and 1-minute bars of AAPL's 355 call of 20 November 2026 from LSE's US options
 //!   (`AAPL  261120C00355000.OPRA`).
 //!
@@ -20,12 +22,12 @@
 //! - AAPL's financial reports of the first half of 2026, and its dividends and splits.
 //!
 //! LSE publishes no definitions, so the test writes the definitions of LSE's series into the
-//! catalog by hand. The CME contract's and the option's definitions come from Databento. The test
+//! catalog by hand. The CME contract's and the options' definitions come from Databento. The test
 //! needs `LSE_API_KEY`, `LSE_CME_API_KEY` (a CME Group key) and `DATABENTO_API_KEY`, from the
 //! environment or `.env`. The free LSE key serves the derived series, the bond yield and the
 //! option. It counts exports against its rows a day. CME Group Lite+ serves Level 1 of the CME
-//! contract. Databento charges about $0.000001 for the CME definition and $0.000002 for the
-//! option's.
+//! contract and option. Databento charges about $0.000001 for the CME definition, $0.000001 for the
+//! CME option's and $0.000002 for the US option's.
 //!
 //! The test is gated like `okx_demo.rs`, by `NAUTILUS_LSE_RUN=1` in the shell. Run it with:
 //!
@@ -56,6 +58,7 @@ const GOLD_SPOT: &str = "XAU/USD-COMMODITIES.LSEDGE";
 const SPX: &str = "SPX-INDICES.LSEDGE";
 const GCZ26: &str = "GCZ26.GLBX";
 const AAPL_CALL: &str = "AAPL  261120C00355000.OPRA";
+const OGF27_P3500: &str = "OGF27 P3500.GLBX";
 
 fn lse_rows(source: &str, symbol: &str) -> CustomSeries {
     let metadata = nautilus_core::Params::new(
@@ -401,10 +404,16 @@ async fn a_day_of_a_gc_contract_s_trades_and_quotes_fills_from_lse_its_definitio
     assert!(!trades.is_empty() && !quotes.is_empty());
     assert!(
         trades.iter().all(|t| (from..=to).contains(&t.ts_event)
-            && t.aggressor_side == AggressorSide::NoAggressor
             && t.price.precision == definition.price_precision),
-        "a trade outside the day, with a side or off the definition's precision"
+        "a trade outside the day or off the definition's precision"
     );
+
+    for side in [AggressorSide::Buy, AggressorSide::Sell] {
+        assert!(
+            trades.iter().any(|t| t.aggressor_side == side),
+            "no trade of LSE's side {side}"
+        );
+    }
     assert!(
         quotes
             .iter()
@@ -422,6 +431,90 @@ async fn a_day_of_a_gc_contract_s_trades_and_quotes_fills_from_lse_its_definitio
             .unwrap();
         assert_eq!(lacking, [], "{data}");
     }
+}
+
+/// LSE records each CME option trade's aggressor side. Its trades from 14:00 to 16:00 UTC are the
+/// 21 LSE's export of that window gave on 27 November 2026, 15 bought and 6 sold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_day_of_a_cme_option_s_trades_fills_from_lse_its_definition_from_databento() {
+    if !opted_in("a_day_of_a_cme_option_s_trades_fills_from_lse_its_definition_from_databento") {
+        return;
+    }
+    dotenvy::dotenv().ok();
+    let dir = tempfile::tempdir().unwrap();
+    let requirements = DataRequirements {
+        bar_types: vec![],
+        ticks: vec![TickSeries {
+            data: NautilusDataType::TradeTick,
+            instrument_id: InstrumentId::from(OGF27_P3500),
+        }],
+        custom: vec![],
+        options: vec![],
+        warmup: SignedDuration::ZERO,
+    };
+    let start: Timestamp = "2026-11-25T00:00:00Z".parse().unwrap();
+    let end = start + SignedDuration::from_hours(24) - SignedDuration::from_nanos(1);
+
+    fill_history(&requirements, start, end, &history_venues(), dir.path())
+        .await
+        .unwrap();
+
+    let mut catalog = ParquetDataCatalog::new(dir.path(), None, None, None, None);
+    let definitions = catalog
+        .instruments(Some(&[OGF27_P3500.to_string()]), None, None)
+        .unwrap();
+    let [InstrumentAny::OptionContract(definition)] = &definitions[..] else {
+        panic!("{OGF27_P3500}: {definitions:?}");
+    };
+    assert_eq!(
+        (
+            definition.raw_symbol.as_str(),
+            definition.underlying.as_str(),
+            definition.multiplier,
+            Timestamp::from(definition.expiration_ns),
+        ),
+        (
+            "OGF7 P3500",
+            "GCG27",
+            Quantity::from(100),
+            "2026-12-28T18:30:00Z".parse().unwrap()
+        )
+    );
+    let (from, to) = (UnixNanos::from(start), UnixNanos::from(end));
+    let trades = catalog
+        .trades()
+        .identifiers(vec![OGF27_P3500.to_string()])
+        .execute()
+        .unwrap();
+    println!("{OGF27_P3500}: {} trades", trades.len());
+    assert!(
+        trades.iter().all(|t| (from..=to).contains(&t.ts_event)
+            && t.price.precision == definition.price_precision),
+        "a trade outside the day or off the definition's precision"
+    );
+    let window = utc("2026-11-25T14:00:00Z")..utc("2026-11-25T16:00:00Z");
+    let in_window: Vec<_> = trades
+        .iter()
+        .filter(|t| window.contains(&t.ts_event))
+        .collect();
+    let bought = in_window
+        .iter()
+        .filter(|t| t.aggressor_side == AggressorSide::Buy)
+        .count();
+    let sold = in_window
+        .iter()
+        .filter(|t| t.aggressor_side == AggressorSide::Sell)
+        .count();
+    assert_eq!((in_window.len(), bought, sold), (21, 15, 6));
+    let lacking = catalog
+        .get_missing_intervals_for_request(
+            from.as_u64(),
+            to.as_u64(),
+            &NautilusDataType::TradeTick.into(),
+            Some(OGF27_P3500),
+        )
+        .unwrap();
+    assert_eq!(lacking, []);
 }
 
 /// OPRA reports the option's trades with no side.

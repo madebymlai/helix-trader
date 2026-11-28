@@ -164,10 +164,10 @@ mod tests {
             DATA_UNAVAILABLE_TODAY, DATE_NOT_TRADING, EUR_USD_MINUTES, GCZ26, GCZ26_BOOK,
             GCZ26_ORDERS, GCZ26_QUOTES, GCZ26_TRADES, GOLD_FUTURES, GOLD_SPOT, GOLD_SPOT_MINUTES,
             GOLD_TRADES, MockLse, NASDAQ_API_KEY, NVDA, NVDA_BOOK, NVDA_ORDERS, NVDA_QUOTES,
-            NVDA_TRADES, PAIRS_GCZ6, PLAN_REQUIRED, REFERENCE_CATALOGUE,
-            REFERENCE_DATA_UNAVAILABLE, ROWS_EXHAUSTED, RY_TRADES, Reply, SPX_MINUTES, SPX_TICKS,
-            SYMBOL_UNKNOWN, US_CORE_CPI_CALENDAR, US_CORE_CPI_RELEASES, US10Y_BOND_YIELDS,
-            VOD_TRADES, ZN_COT, gold_futures, gold_spot,
+            NVDA_TRADES, OGF27_P3500, OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_OGF7_P3500, PAIRS_GCZ6,
+            PLAN_REQUIRED, REFERENCE_CATALOGUE, REFERENCE_DATA_UNAVAILABLE, ROWS_EXHAUSTED,
+            RY_TRADES, Reply, SPX_MINUTES, SPX_TICKS, SYMBOL_UNKNOWN, US_CORE_CPI_CALENDAR,
+            US_CORE_CPI_RELEASES, US10Y_BOND_YIELDS, VOD_TRADES, ZN_COT, gold_futures, gold_spot,
         },
     };
     use jiff::Timestamp;
@@ -1284,6 +1284,135 @@ mod tests {
             asked.first().map(|(from, _)| from.as_str()),
             Some(stored_to.to_string().as_str()),
             "{asked:?}"
+        );
+    }
+
+    /// Databento defines OG's 3500 put of January 2027 by its raw symbol `OGF7 P3500`, which
+    /// Nautilus' decoder writes `OGF27 P3500.GLBX`, on GCG27. LSE finds it by that name in
+    /// `cme_options` and exports its trades by its number a UTC day at a time, as a future's: the
+    /// 25th's 21 trades, 15 bought, and none stored on the 26th.
+    #[rstest]
+    fn a_glbx_option_fill_takes_its_definition_from_databento_and_its_trades_from_lse_by_the_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let lse = MockLse::start(vec![
+            Reply::json(PAIRS_CME_OPTIONS_OGF7_P3500),
+            Reply::file(OGF27_P3500_TRADES),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+        let databento = MockDatabento::start();
+        let requirements = DataRequirements {
+            bar_types: vec![],
+            ticks: vec![TickSeries {
+                data: NautilusDataType::TradeTick,
+                instrument_id: InstrumentId::from(OGF27_P3500),
+            }],
+            custom: vec![],
+            options: vec![],
+            warmup: SignedDuration::ZERO,
+        };
+
+        fill_at(
+            dir.path(),
+            &lse,
+            Some(&databento),
+            &requirements,
+            vec![],
+            (november("25T00:00:00"), november("26T23:59:59.999999999")),
+            november("28T12:00:00"),
+        )
+        .unwrap();
+
+        let mut catalog = ParquetDataCatalog::new(dir.path(), None, None, None, None);
+        let [InstrumentAny::OptionContract(definition)] = &catalog
+            .instruments(Some(&[OGF27_P3500.to_string()]), None, None)
+            .unwrap()[..]
+        else {
+            panic!("not one option contract");
+        };
+        assert_eq!(
+            (
+                definition.raw_symbol.as_str(),
+                definition.underlying.as_str(),
+                definition.option_kind,
+                definition.strike_price,
+                definition.multiplier,
+                Timestamp::from(definition.expiration_ns),
+            ),
+            (
+                "OGF7 P3500",
+                "GCG27",
+                OptionKind::Put,
+                Price::from("3500.00"),
+                Quantity::from(100),
+                "2026-12-28T18:30:00Z".parse().unwrap(),
+            )
+        );
+        let trades = catalog
+            .trades()
+            .identifiers(vec![OGF27_P3500.to_string()])
+            .execute()
+            .unwrap();
+        assert_eq!(trades.len(), 21);
+        assert_eq!(
+            (trades[0].price, trades[0].aggressor_side),
+            (Price::from("131.00"), AggressorSide::Sell)
+        );
+        assert_eq!(
+            trades
+                .iter()
+                .filter(|trade| trade.aggressor_side == AggressorSide::Buy)
+                .count(),
+            15
+        );
+        let definition_asked = databento
+            .calls()
+            .into_iter()
+            .find(|call| call.param("schema") == Some("definition"))
+            .unwrap();
+        assert_eq!(
+            (
+                definition_asked.param("symbols"),
+                definition_asked.param("stype_in")
+            ),
+            (Some("OGF7 P3500"), Some("raw_symbol"))
+        );
+        let asked_of_lse: Vec<_> = lse
+            .calls()
+            .iter()
+            .map(|call| {
+                (
+                    call.param("market").map(ToString::to_string),
+                    call.param("pair_id")
+                        .or(call.param("symbol"))
+                        .map(ToString::to_string),
+                    call.param("from").map(ToString::to_string),
+                    call.param("to").map(ToString::to_string),
+                )
+            })
+            .collect();
+        let call = |market: &str, instrument: &str, span: Option<(&str, &str)>| {
+            (
+                Some(market.to_string()),
+                Some(instrument.to_string()),
+                span.map(|(from, _)| from.to_string()),
+                span.map(|(_, to)| to.to_string()),
+            )
+        };
+        assert_eq!(
+            asked_of_lse,
+            [
+                call("cme_options", "OGF7 P3500", None),
+                call(
+                    "cme",
+                    "7000498055",
+                    Some(("2026-11-25T00:00:00Z", "2026-11-26T00:00:00.000000001Z"))
+                ),
+                call(
+                    "cme",
+                    "7000498055",
+                    Some(("2026-11-26T00:00:00.000000001Z", "2026-11-27T00:00:00Z"))
+                ),
+            ]
         );
     }
 

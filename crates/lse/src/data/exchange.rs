@@ -190,8 +190,11 @@ impl ExchangeInstrument {
         match LseInstrument::from_instrument_id(id, reference_year)? {
             LseInstrument::Cme(contract) => Ok(Self::Cme(contract)),
             LseInstrument::Nasdaq(stock) => Ok(Self::Nasdaq(stock)),
-            LseInstrument::Series(_) | LseInstrument::Opra(_) => {
-                anyhow::bail!("{id} streams on no exchange stream of LSE's, of GLBX and XNAS")
+            LseInstrument::Series(_) | LseInstrument::Opra(_) | LseInstrument::CmeOption(_) => {
+                anyhow::bail!(
+                    "{id} streams on no exchange stream of LSE's here, of GLBX contracts and \
+                     XNAS stocks"
+                )
             }
         }
     }
