@@ -202,7 +202,9 @@ mod tests {
             Part, Series, StandardConfig,
             requirements::{CustomSeries, DataRequirements, TickSeries},
         },
-        venues::databento::testing::{GLBX_RANGE_27_NOVEMBER, MockDatabento},
+        venues::databento::testing::{
+            GLBX_RANGE_26_NOVEMBER_NOON, GLBX_RANGE_27_NOVEMBER, MockDatabento,
+        },
     };
 
     const NOSUCH: &str = "NOSUCH-FUTURES.LSEDGE";
@@ -1789,6 +1791,37 @@ mod tests {
         );
 
         assert_eq!(longer, of_both_products(&[THE_26TH]));
+    }
+
+    /// While Databento's dataset ends at noon on the 26th, that day is asked short of its end, so
+    /// it stores nothing, not even OG3's 3725 call of its midnight snapshot. Asked again once the
+    /// day is complete, it stores that call and the 3750 call listed at 15:00.
+    #[rstest]
+    fn a_day_the_dataset_ends_within_is_asked_again_once_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let window = (november("25T00:00:00"), november("26T23:59:59.999999999"));
+        let at_noon = MockDatabento::start_with_glbx_range(GLBX_RANGE_26_NOVEMBER_NOON);
+        let complete = MockDatabento::start_with_glbx_range(GLBX_RANGE_27_NOVEMBER);
+
+        define_gold_options(dir.path(), &at_noon, window);
+        let again = define_gold_options(dir.path(), &complete, window);
+
+        assert_eq!(again, of_both_products(&[THE_26TH]));
+        let defined_at = |id: &str| -> Vec<Timestamp> {
+            ParquetDataCatalog::new(dir.path(), None, None, None, None)
+                .instruments(Some(&[id.to_string()]), None, None)
+                .unwrap()
+                .iter()
+                .map(|instrument| Timestamp::from(instrument.ts_init()))
+                .collect()
+        };
+        assert_eq!(
+            (
+                defined_at("OG3Z26 C3725.GLBX"),
+                defined_at("OG3Z26 C3750.GLBX")
+            ),
+            (vec![november("26T00:00:00")], vec![november("26T15:00:00")])
+        );
     }
 
     /// A day Databento defines nothing on stores nothing, so it is asked again.

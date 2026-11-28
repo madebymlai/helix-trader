@@ -182,12 +182,12 @@ impl DatabentoHistory {
     /// the first a session defines contracts on or a week (`definitions_from`), then each over the
     /// window's days to the end of the last, so a contract listed before the window is first
     /// defined in that session's definitions, a strike listed mid-life at its listing. A day is
-    /// asked once, and a whole UTC day the catalog holds a definition of the product stamped in is
-    /// not asked again: a whole day that defines contracts but none earlier than stored writes the
-    /// first of them, stamped that day, as its record. A definition
-    /// earlier than every one the catalog holds of its contract is written beside them, as when a
-    /// later window was filled first: Nautilus' catalog keeps a contract's definitions by
-    /// `ts_init`, and the set counts the contract from its earliest (`OptionSeries::defined`).
+    /// asked once, a day cut short by the dataset's end not at all, and a UTC day the catalog holds
+    /// a definition of the product stamped in is not asked again: a day that defines contracts but
+    /// none earlier than stored writes the first of them, stamped that day, as its record. A
+    /// definition earlier than every one the catalog holds of its contract is written beside them,
+    /// as when a later window was filled first: Nautilus' catalog keeps a contract's definitions
+    /// by `ts_init`, and the set counts the contract from its earliest (`OptionSeries::defined`).
     /// Instruments of a product other than option contracts, such as its user-defined spreads,
     /// are not written.
     ///
@@ -290,7 +290,8 @@ impl DatabentoHistory {
 
     /// Writes the option contracts Databento defines over `request`, a parent symbol's, that are
     /// defined earlier than every one the catalog holds of them, and returns whether it defined any
-    /// option contract. A request asked before is answered as it was.
+    /// option contract. A request asked before is answered as it was, and one short of a whole UTC
+    /// day, cut by the dataset's end, is not asked, as if it defined none.
     async fn write_defined(
         &self,
         definitions: &mut Definitions<'_>,
@@ -300,8 +301,14 @@ impl DatabentoHistory {
             return Ok(defined);
         }
         let parent = request.data.instrument_id();
-        let whole = request.to.duration_since(request.from) == DAY - NANO;
-        if whole && definitions.stamped.contains(&(parent, request.from)) {
+        // A day cut short by the dataset's end is asked once whole: written now, its definitions
+        // would mark it, and a contract first defined in it counts from the next midnight anyway
+        if request.to.duration_since(request.from) != DAY - NANO {
+            definitions.asked.push((request, false));
+            return Ok(false);
+        }
+
+        if definitions.stamped.contains(&(parent, request.from)) {
             definitions.asked.push((request, true));
             return Ok(true);
         }
@@ -342,9 +349,8 @@ impl DatabentoHistory {
             }
         }
         let defined = first.is_some();
-        // A whole day defining nothing new is marked by one of its definitions, read as asked
-        if whole
-            && earlier.is_empty()
+        // A day defining nothing new is marked by one of its definitions, read as asked
+        if earlier.is_empty()
             && let Some(first) = first
         {
             earlier.insert(first.id(), first);
