@@ -24,7 +24,7 @@ use nautilus_databento::{
     loader::DatabentoDataLoader,
 };
 use nautilus_model::{
-    identifiers::{InstrumentId, Symbol},
+    identifiers::{InstrumentId, Symbol, Venue},
     instruments::{Instrument, InstrumentAny, NautilusInstrumentType},
 };
 use nautilus_persistence::{
@@ -35,7 +35,7 @@ use nautilus_persistence::{
 use super::{DefinitionsSource, Row};
 use crate::{
     catalog::{FillData, FillRequest, NodeClient},
-    option_series::OptionSeries,
+    option_series::{OptionProduct, OptionSeries},
 };
 
 #[cfg(test)]
@@ -131,12 +131,7 @@ impl DatabentoHistory {
             let end = match ends.get(&dataset) {
                 Some(&end) => end,
                 None => {
-                    let available = self
-                        .metadata
-                        .get_dataset_range(&dataset)
-                        .await
-                        .with_context(|| format!("requesting the range of {dataset}"))?;
-                    let end = end_of(&dataset, &available)?;
+                    let end = self.end_of_dataset(&dataset).await?;
                     ends.insert(dataset, end);
                     end
                 }
@@ -146,19 +141,49 @@ impl DatabentoHistory {
         Ok(within_ends)
     }
 
-    /// Writes into `catalog` the first definition Databento gives over `[start, end]` of each
-    /// option contract of the products of `options`, unless the catalog holds one as early.
+    /// Returns the exclusive end of the dataset Databento defines `venue`'s instruments in.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Databento does not give `venue`'s definitions in its row of the routing
+    /// table, or the metadata request fails.
+    async fn available_end(&self, venue: Venue) -> anyhow::Result<Timestamp> {
+        anyhow::ensure!(
+            Row::of(venue).definitions == DefinitionsSource::Databento,
+            "Databento gives the definitions of GLBX, XNAS and OPRA instruments here, not of \
+             {venue}'s options"
+        );
+        let dataset = self
+            .datasets
+            .get_dataset_for_venue(&venue)
+            .with_context(|| format!("Databento has no dataset of {venue}"))?;
+        self.end_of_dataset(dataset).await
+    }
+
+    async fn end_of_dataset(&self, dataset: &str) -> anyhow::Result<Timestamp> {
+        let available = self
+            .metadata
+            .get_dataset_range(dataset)
+            .await
+            .with_context(|| format!("requesting the range of {dataset}"))?;
+        end_of(dataset, &available)
+    }
+
+    /// Writes into `catalog` the first definition Databento gives over `[start, end]`, and before
+    /// it as `definitions_from` says, of each option contract of the products of `options`, unless
+    /// the catalog holds one as early.
     ///
     /// Each product is asked by its parent symbol in Databento's parent symbology (`OG.OPT` of
-    /// `GLBX.MDP3`, `SPXW.OPT` of `OPRA.PILLAR`), a UTC day of the window an ask, within its
-    /// dataset's end (`within_datasets`). Databento defines every listed contract each weekday, so a
-    /// contract is first defined in the window from the window's first definitions if listed
-    /// before it, a strike listed mid-life from its listing. A fill asks from before its own window
-    /// (`definitions_from`). A definition earlier than every one the catalog holds of its contract
-    /// is written beside them, as when a later window was filled first: Nautilus' catalog keeps a
-    /// contract's definitions by `ts_init`, and the set counts the contract from its earliest
-    /// (`OptionSeries::defined`). Instruments of a product other than option contracts, such as
-    /// its user-defined spreads, are not written.
+    /// `GLBX.MDP3`, `SPXW.OPT` of `OPRA.PILLAR`), a UTC day an ask, within its dataset's end
+    /// (`within`). A venue's products are asked together of the days before the window, back to
+    /// the first a session defines contracts on (`definitions_from`), then each over the window's
+    /// days, so a contract listed before the window is first defined in that session's
+    /// definitions, a strike listed mid-life at its listing. A day is asked once. A definition
+    /// earlier than every one the catalog holds of its contract is written beside them, as when a
+    /// later window was filled first: Nautilus' catalog keeps a contract's definitions by
+    /// `ts_init`, and the set counts the contract from its earliest (`OptionSeries::defined`).
+    /// Instruments of a product other than option contracts, such as its user-defined spreads,
+    /// are not written.
     ///
     /// Temporary until Nautilus' Databento client answers an instrument request of a parent
     /// symbol with its contracts, helix-trader#93: its `request_instrument` asks Databento by the
@@ -169,8 +194,9 @@ impl DatabentoHistory {
     ///
     /// # Errors
     ///
-    /// Returns an error if a series' venue's definitions are not Databento's, a request fails, or
-    /// the catalog cannot be read or written.
+    /// Returns an error if a series' venue's definitions are not Databento's, a request fails,
+    /// `definitions_from` finds no session before the window, or the catalog cannot be read or
+    /// written.
     pub async fn write_option_definitions(
         &self,
         catalog: &mut ParquetDataCatalog,
@@ -178,26 +204,16 @@ impl DatabentoHistory {
         start: Timestamp,
         end: Timestamp,
     ) -> anyhow::Result<()> {
-        let mut asked: Vec<FillRequest> = Vec::new();
+        let mut venues: BTreeMap<Venue, Vec<OptionProduct>> = BTreeMap::new();
 
         for series in options {
+            let products = venues.entry(series.underlying().venue).or_default();
             for product in series.products() {
-                let parent = InstrumentId::new(
-                    Symbol::from(format!("{product}.OPT").as_str()),
-                    series.underlying().venue,
-                );
-
-                for (from, to) in days(start, end) {
-                    asked.push(FillRequest {
-                        data: FillData::Instrument(parent),
-                        from,
-                        to,
-                    });
+                if !products.contains(product) {
+                    products.push(*product);
                 }
             }
         }
-        let mut within = self.within_datasets(&asked).await?;
-        within.dedup();
         let mut earliest: BTreeMap<InstrumentId, UnixNanos> = BTreeMap::new();
         for stored in CatalogReader::instruments(
             catalog,
@@ -209,47 +225,114 @@ impl DatabentoHistory {
             let known = earliest.entry(stored.id()).or_insert(stored.ts_init());
             *known = (*known).min(stored.ts_init());
         }
+        let mut definitions = Definitions {
+            catalog,
+            earliest,
+            asked: Vec::new(),
+        };
 
-        for request in within {
-            let parent = request.data.instrument_id();
-            let dataset = self
-                .datasets
-                .get_dataset_for_venue(&parent.venue)
-                .with_context(|| format!("Databento has no dataset of {}", parent.venue))?;
-            let defined = self
-                .metadata
-                .get_range_instruments(RangeQueryParams {
-                    dataset: dataset.to_string(),
-                    symbols: vec![parent.symbol.to_string()],
-                    start: request.from.into(),
-                    // Databento's end is exclusive
-                    end: Some((request.to + SignedDuration::from_nanos(1)).into()),
-                    limit: None,
-                    price_precision: None,
+        for (venue, products) in venues {
+            let available_end = self.available_end(venue).await?;
+            let parents: Vec<InstrumentId> = products
+                .iter()
+                .map(|product| {
+                    InstrumentId::new(Symbol::from(format!("{product}.OPT").as_str()), venue)
                 })
-                .await
-                .with_context(|| format!("requesting {request} of {dataset}"))?;
-            let mut earlier: BTreeMap<InstrumentId, InstrumentAny> = BTreeMap::new();
+                .collect();
+            let from = definitions_from(start, venue, &products, async |day| {
+                let mut defined = false;
 
-            for instrument in defined {
-                if let InstrumentAny::OptionContract(_) = instrument
-                    && earliest
-                        .get(&instrument.id())
-                        .is_none_or(|&known| instrument.ts_init() < known)
+                for &parent in &parents {
+                    let to = day + SignedDuration::from_hours(24) - SignedDuration::from_nanos(1);
+                    let request = within(
+                        FillRequest {
+                            data: FillData::Instrument(parent),
+                            from: day,
+                            to,
+                        },
+                        available_end,
+                    );
+                    defined |= self.write_defined(&mut definitions, request).await?;
+                }
+                Ok(defined)
+            })
+            .await?;
+            log::info!("asking the option definitions of {venue} from {from}");
+            let after = last_weekday_before(start) + SignedDuration::from_hours(24);
+
+            for &parent in &parents {
+                for (from, to) in days(after, end) {
+                    let request = FillRequest {
+                        data: FillData::Instrument(parent),
+                        from,
+                        to,
+                    };
+                    self.write_defined(&mut definitions, within(request, available_end))
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the option contracts Databento defines over `request`, a parent symbol's, that are
+    /// defined earlier than every one the catalog holds of them, and returns whether it defined any
+    /// option contract. A request asked before is answered as it was.
+    async fn write_defined(
+        &self,
+        definitions: &mut Definitions<'_>,
+        request: FillRequest,
+    ) -> anyhow::Result<bool> {
+        if let Some(&(_, defined)) = definitions.asked.iter().find(|(of, _)| *of == request) {
+            return Ok(defined);
+        }
+        let parent = request.data.instrument_id();
+        let dataset = self
+            .datasets
+            .get_dataset_for_venue(&parent.venue)
+            .with_context(|| format!("Databento has no dataset of {}", parent.venue))?;
+        let answered = self
+            .metadata
+            .get_range_instruments(RangeQueryParams {
+                dataset: dataset.to_string(),
+                symbols: vec![parent.symbol.to_string()],
+                start: request.from.into(),
+                // Databento's end is exclusive
+                end: Some((request.to + SignedDuration::from_nanos(1)).into()),
+                limit: None,
+                price_precision: None,
+            })
+            .await
+            .with_context(|| format!("requesting {request} of {dataset}"))?;
+        let mut defined = false;
+        let mut earlier: BTreeMap<InstrumentId, InstrumentAny> = BTreeMap::new();
+
+        for instrument in answered {
+            if let InstrumentAny::OptionContract(_) = instrument {
+                defined = true;
+
+                if definitions
+                    .earliest
+                    .get(&instrument.id())
+                    .is_none_or(|&known| instrument.ts_init() < known)
                 {
-                    earliest.insert(instrument.id(), instrument.ts_init());
+                    definitions
+                        .earliest
+                        .insert(instrument.id(), instrument.ts_init());
                     earlier.insert(instrument.id(), instrument);
                 }
             }
-            log::info!(
-                "{request}: {} contracts defined earlier than stored before",
-                earlier.len()
-            );
-            catalog
-                .write_instruments(earlier.into_values().collect())
-                .with_context(|| format!("writing the contracts of {request}"))?;
         }
-        Ok(())
+        log::info!(
+            "{request}: {} contracts defined earlier than stored before",
+            earlier.len()
+        );
+        definitions
+            .catalog
+            .write_instruments(earlier.into_values().collect())
+            .with_context(|| format!("writing the contracts of {request}"))?;
+        definitions.asked.push((request, defined));
+        Ok(defined)
     }
 
     /// Returns the node's data client.
@@ -265,22 +348,78 @@ impl DatabentoHistory {
     }
 }
 
-/// Returns the start of the option definitions asked for a window from `start`: midnight UTC of
-/// the last weekday before `start`'s UTC day.
+/// The weekdays before a window that a fill asks at most for a day Databento defines contracts on
+/// (`definitions_from`): a week, longer than the four weekdays US stock and option exchanges
+/// closed after 11 September 2001.
+const WEEKDAYS_BEFORE: usize = 5;
+
+/// Returns the start of the option definitions asked of `products` on `venue` for a window from
+/// `start`: midnight UTC of the last weekday before `start`'s UTC day on which Databento defines a
+/// contract of them, back to `WEEKDAYS_BEFORE` weekdays.
 ///
-/// Databento defines every listed contract each weekday: GLBX.MDP3 in its snapshot at midnight
-/// UTC, OPRA.PILLAR as OPRA's session opens (06:30 UTC on 25 November 2026, its captured SPX and
-/// SPXW definitions). A contract counts from the first refresh at or after its definition
-/// (`option_series::REFRESH`, midnight UTC), so the window's own days would define a contract
-/// listed before it too late: on OPRA always, on GLBX from a start past midnight, and on both from
-/// a weekend, which has no snapshot. The last weekday's definitions are stamped before the start's
-/// day, so such a contract counts from the window's start.
-#[must_use]
-pub fn definitions_from(start: Timestamp) -> Timestamp {
-    let mut day = start
-        .to_zoned(TimeZone::UTC)
-        .start_of_day()
-        .expect("a fill's days are within jiff's range");
+/// `defines` asks Databento for the definitions of the products on a day, a midnight UTC, and
+/// tells whether it gave any. It is asked of the last weekday before `start`'s day, then of each
+/// weekday before it while it gives none.
+///
+/// Databento defines every listed contract each day its venue holds a session: GLBX.MDP3 in its
+/// snapshot at midnight UTC, OPRA.PILLAR as OPRA's session opens (06:30 UTC on 25 November 2026,
+/// its captured SPX and SPXW definitions). A contract counts from the first refresh at or after
+/// its definition (`option_series::REFRESH`, midnight UTC), so the window's own days would define
+/// a contract listed before it too late: on OPRA always, on GLBX from a start past midnight, and
+/// on both from a weekend or a holiday, which have no session. A session's definitions before the
+/// start's day count such a contract from the window's start. A day is told a session's by its
+/// definitions alone, helix keeping no calendar of holidays, and the products of a venue are asked
+/// together: one product may have no contract listed on a session's day, as OG5's fifth-Friday
+/// options between the months that have five Fridays.
+///
+/// # Errors
+///
+/// Returns an error if `defines` fails, or gives no definition on `WEEKDAYS_BEFORE` weekdays,
+/// naming the products, the venue and the days.
+pub async fn definitions_from(
+    start: Timestamp,
+    venue: Venue,
+    products: &[OptionProduct],
+    mut defines: impl AsyncFnMut(Timestamp) -> anyhow::Result<bool>,
+) -> anyhow::Result<Timestamp> {
+    let latest = last_weekday_before(start);
+    let mut day = latest;
+
+    for asked in 1..=WEEKDAYS_BEFORE {
+        if defines(day).await? {
+            return Ok(day);
+        }
+
+        if asked < WEEKDAYS_BEFORE {
+            day = weekday_before(day);
+        }
+    }
+    let products: Vec<&str> = products.iter().map(OptionProduct::as_str).collect();
+    anyhow::bail!(
+        "Databento defines no option of {} on {venue} on any weekday from {} to {}, the {} \
+         before the window from {start}: with no session's definitions before it, the fill \
+         cannot tell which contracts were listed before the window",
+        products.join(", "),
+        day.to_zoned(TimeZone::UTC).date(),
+        latest.to_zoned(TimeZone::UTC).date(),
+        WEEKDAYS_BEFORE,
+    )
+}
+
+/// Midnight UTC of the last weekday before `start`'s UTC day.
+fn last_weekday_before(start: Timestamp) -> Timestamp {
+    weekday_before(
+        start
+            .to_zoned(TimeZone::UTC)
+            .start_of_day()
+            .expect("a fill's days are within jiff's range")
+            .timestamp(),
+    )
+}
+
+/// Midnight UTC of the last weekday before `day`, a midnight UTC.
+fn weekday_before(day: Timestamp) -> Timestamp {
+    let mut day = day.to_zoned(TimeZone::UTC);
 
     loop {
         day = day
@@ -291,6 +430,14 @@ pub fn definitions_from(start: Timestamp) -> Timestamp {
             return day.timestamp();
         }
     }
+}
+
+/// What a fill has written of the option definitions: the catalog, the earliest `ts_init` each
+/// contract is defined at in it, and each request asked with whether it defined any contract.
+struct Definitions<'a> {
+    catalog: &'a mut ParquetDataCatalog,
+    earliest: BTreeMap<InstrumentId, UnixNanos>,
+    asked: Vec<(FillRequest, bool)>,
 }
 
 // `GLBX` instruments sit on `GLBX`, not on their exchanges' MICs, as IB maps them
@@ -377,12 +524,14 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use nautilus_model::{
-        data::NautilusDataType, identifiers::InstrumentId, instruments::OptionContract,
+        data::NautilusDataType,
+        identifiers::{InstrumentId, Venue},
+        instruments::OptionContract,
     };
     use rstest::rstest;
 
     use super::*;
-    use crate::option_series::{self, OptionProduct};
+    use crate::option_series;
 
     fn ts(s: &str) -> Timestamp {
         s.parse().unwrap()
@@ -505,20 +654,29 @@ mod tests {
             .unwrap()
     }
 
-    /// `contract` as Databento first defines it in an ask from `from`: Databento defines every
-    /// listed contract each weekday at the time of day `contract` was captured at, GLBX.MDP3 in
-    /// its snapshot at midnight UTC, OPRA.PILLAR as OPRA's session opens (06:30 UTC).
+    /// Whether Databento defines `venue`'s listed contracts on `day`, a midnight UTC: on every
+    /// weekday, but on a day the venue holds no session. OPRA held none on Thanksgiving, 26
+    /// November 2026, while CME's Globex opened for part of it.
+    fn defines_on(venue: Venue, day: Timestamp) -> bool {
+        let date = day.to_zoned(TimeZone::UTC).date();
+        let closed = venue == Venue::from("OPRA") && date == jiff::civil::date(2026, 11, 26);
+        date.weekday().to_monday_one_offset() <= 5 && !closed
+    }
+
+    /// `contract` as Databento first defines it in an ask from `from`, at the time of day it was
+    /// captured at: GLBX.MDP3 in its snapshot at midnight UTC, OPRA.PILLAR as OPRA's session
+    /// opens (06:30 UTC), on each day it defines its venue's contracts (`defines_on`).
     fn first_defined_from(contract: &OptionContract, from: Timestamp) -> OptionContract {
         let captured = Timestamp::from(contract.ts_init).to_zoned(TimeZone::UTC);
-        let mut day = from.to_zoned(TimeZone::UTC).date();
+        let mut day = from.to_zoned(TimeZone::UTC).start_of_day().unwrap();
         let stamp = loop {
             let stamp = day
+                .date()
                 .to_datetime(captured.time())
                 .to_zoned(TimeZone::UTC)
                 .unwrap()
                 .timestamp();
-            let weekday = day.weekday().to_monday_one_offset() <= 5;
-            if weekday && stamp >= from {
+            if defines_on(contract.id.venue, day.timestamp()) && stamp >= from {
                 break stamp;
             }
             day = day.tomorrow().unwrap();
@@ -529,19 +687,46 @@ mod tests {
         defined
     }
 
+    /// Returns where the definitions are asked from for a window from `start` of `contract`'s
+    /// product on its venue, Databento answering as `defines_on` says, and the days asked.
+    async fn asked_from(
+        contract: &OptionContract,
+        product: &str,
+        start: Timestamp,
+    ) -> (Timestamp, Vec<Timestamp>) {
+        let venue = contract.id.venue;
+        let mut asked = Vec::new();
+        let from = definitions_from(
+            start,
+            venue,
+            &[OptionProduct::new(product).unwrap()],
+            async |day| {
+                asked.push(day);
+                Ok(defines_on(venue, day))
+            },
+        )
+        .await
+        .unwrap();
+        (from, asked)
+    }
+
     /// A contract listed before a window counts from its start, whatever its venue's stamp and
     /// the window's start: OPRA's definitions are stamped as its session opens, a start past
-    /// midnight misses GLBX's snapshot that day, and a weekend has no snapshot. 25 November 2026
-    /// is a Wednesday.
+    /// midnight misses GLBX's snapshot that day, a weekend has no snapshot, and OPRA defines
+    /// nothing on Thanksgiving. 25 November 2026 is a Wednesday.
     #[rstest]
     #[case::opra_from_a_midnight(OPRA_SPX, "2026-11-26T00:00:00Z")]
     #[case::opra_from_mid_day(OPRA_SPX, "2026-11-26T12:00:00Z")]
+    #[case::opra_after_thanksgiving(OPRA_SPX, "2026-11-27T00:00:00Z")]
+    #[case::opra_after_thanksgiving_from_mid_day(OPRA_SPX, "2026-11-27T12:00:00Z")]
     #[case::opra_from_a_weekend(OPRA_SPX, "2026-11-29T00:00:00Z")]
     #[case::opra_from_a_monday(OPRA_SPX, "2026-11-30T00:00:00Z")]
     #[case::glbx_from_a_midnight(GLBX_OG3, "2026-11-25T00:00:00Z")]
     #[case::glbx_from_mid_day(GLBX_OG3, "2026-11-25T12:00:00Z")]
+    #[case::glbx_after_thanksgiving(GLBX_OG3, "2026-11-27T00:00:00Z")]
     #[case::glbx_from_a_weekend(GLBX_OG3, "2026-11-28T12:00:00Z")]
-    fn a_contract_listed_before_a_window_is_defined_in_time_for_its_start(
+    #[tokio::test]
+    async fn a_contract_listed_before_a_window_is_defined_in_time_for_its_start(
         #[case] (file, id, underlying, product): (&str, &str, &str, &str),
         #[case] start: &str,
     ) {
@@ -553,7 +738,9 @@ mod tests {
             NonZeroUsize::MIN,
         )
         .unwrap();
-        let defined = first_defined_from(&captured(file, id), definitions_from(start));
+        let contract = captured(file, id);
+        let (from, _) = asked_from(&contract, product, start).await;
+        let defined = first_defined_from(&contract, from);
 
         let set = option_series::set_at(&series, &[defined], start);
 
@@ -561,6 +748,70 @@ mod tests {
             set.members().iter().copied().collect::<Vec<_>>(),
             [InstrumentId::from(id)]
         );
+    }
+
+    /// Each day is asked once, from the last weekday before the window back to the first that
+    /// Databento defines contracts on: Thanksgiving on OPRA, then the day before.
+    #[rstest]
+    #[case::opra_after_thanksgiving(
+        OPRA_SPX,
+        "2026-11-27T00:00:00Z",
+        &["2026-11-26T00:00:00Z", "2026-11-25T00:00:00Z"]
+    )]
+    #[case::glbx_after_thanksgiving(GLBX_OG3, "2026-11-27T00:00:00Z", &["2026-11-26T00:00:00Z"])]
+    #[case::opra_from_a_monday(OPRA_SPX, "2026-11-30T00:00:00Z", &["2026-11-27T00:00:00Z"])]
+    #[tokio::test]
+    async fn the_definitions_are_asked_back_to_the_first_day_databento_defines_contracts_on(
+        #[case] (file, id, _, product): (&str, &str, &str, &str),
+        #[case] start: &str,
+        #[case] days: &[&str],
+    ) {
+        let (from, asked) = asked_from(&captured(file, id), product, ts(start)).await;
+
+        let days: Vec<Timestamp> = days.iter().map(|day| ts(day)).collect();
+        assert_eq!(asked, days);
+        assert_eq!(Some(&from), days.last());
+    }
+
+    /// With no definition on a week of weekdays before the window, the fill cannot tell which
+    /// contracts were listed before it, so it is refused, naming the products, the venue and the
+    /// days, each asked once.
+    #[tokio::test]
+    async fn a_week_of_weekdays_with_no_definition_before_the_window_is_refused() {
+        let products = [
+            OptionProduct::new("SPX").unwrap(),
+            OptionProduct::new("SPXW").unwrap(),
+        ];
+        let mut asked = Vec::new();
+
+        let err = definitions_from(
+            ts("2026-11-30T00:00:00Z"),
+            Venue::from("OPRA"),
+            &products,
+            async |day| {
+                asked.push(day);
+                Ok(false)
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        let days: Vec<Timestamp> = [
+            "2026-11-27T00:00:00Z",
+            "2026-11-26T00:00:00Z",
+            "2026-11-25T00:00:00Z",
+            "2026-11-24T00:00:00Z",
+            "2026-11-23T00:00:00Z",
+        ]
+        .iter()
+        .map(|day| ts(day))
+        .collect();
+        assert_eq!(asked, days);
+
+        for part in ["SPX, SPXW", "OPRA", "2026-11-23", "2026-11-27"] {
+            assert!(err.contains(part), "{part}: {err}");
+        }
     }
 
     const OPRA_SPX: (&str, &str, &str, &str) = (

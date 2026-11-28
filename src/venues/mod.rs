@@ -1014,8 +1014,8 @@ fn refuse_options(requirements: &DataRequirements) -> anyhow::Result<()> {
 /// (`DatabentoHistory::write_option_definitions`, the definitions source of GLBX's and OPRA's
 /// rows).
 ///
-/// The definitions are asked from before the window (`databento::definitions_from`), so a
-/// contract listed before it counts from its start.
+/// The definitions are asked from the last session before the window
+/// (`databento::definitions_from`), so a contract listed before it counts from its start.
 ///
 /// # Errors
 ///
@@ -1029,12 +1029,7 @@ pub(crate) async fn option_slices(
     databento: &DatabentoHistory,
 ) -> anyhow::Result<Vec<SeriesSlice>> {
     databento
-        .write_option_definitions(
-            catalog,
-            &requirements.options,
-            databento::definitions_from(start),
-            end,
-        )
+        .write_option_definitions(catalog, &requirements.options, start, end)
         .await?;
     requirements.option_slices(catalog, start, end)
 }

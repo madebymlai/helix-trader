@@ -1521,9 +1521,9 @@ mod tests {
         (market.to_string(), instrument.to_string())
     }
 
-    /// Each product is asked of Databento by its parent symbol a day at a time from the last
-    /// weekday before the window, Tuesday the 24th, Databento's end exclusive, and every contract
-    /// it defines is stored. The set's contracts are filled from LSE alone, their definitions
+    /// Each product is asked of Databento by its parent symbol a day at a time, Databento's end
+    /// exclusive: both of GLBX's products on the last weekday before the window, Tuesday the 24th,
+    /// which defines contracts, then each over the window. Every contract it defines is stored. The set's contracts are filled from LSE alone, their definitions
     /// answered from the catalog, and OG's put, out of the set, is not asked.
     #[rstest]
     fn an_option_series_fill_stores_its_products_definitions_and_fills_its_set_alone() {
@@ -1569,8 +1569,8 @@ mod tests {
             definitions,
             [
                 parent("OG.OPT", the_24th),
-                parent("OG.OPT", the_25th),
                 parent("OG3.OPT", the_24th),
+                parent("OG.OPT", the_25th),
                 parent("OG3.OPT", the_25th),
             ]
         );
