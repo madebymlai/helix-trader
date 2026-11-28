@@ -67,7 +67,8 @@
 //! contract in the cache, registered up front. Live, `start` first asks for the series'
 //! definitions (`Rotator::request`) and starts the rest once they are answered
 //! (`on_data_response`), so the first set and the warmup of its contracts are of the contracts the
-//! venue lists; decisions wait for it, as for any warmup.
+//! venue lists; decisions wait for it, as for any warmup. A start failing there shuts the system
+//! down with its reason.
 //!
 //! A `rolls::Roller` covers the instruments of the ticks and the roots of the custom series
 //! (`Roller::custom_roots`). `start` subscribes each series once, on the contract standing for its
@@ -404,10 +405,14 @@ impl ModelHandle {
     /// answer to the option series' definitions starts the rest (`start_reading`), and every other
     /// is the warmup's (`Warmup::on_data_response`).
     ///
+    /// A start that fails here, after `on_start` returned, shuts the system down with its reason
+    /// (`shutdown_system`), as Nautilus only logs an error `on_data_response` returns and the
+    /// strategy would read nothing: a series' definitions not answered, or `start_reading`
+    /// failing.
+    ///
     /// # Errors
     ///
-    /// Returns an error if a series' definitions were not answered, if `start_reading` fails, or
-    /// if the warmup fails to read `response`.
+    /// Returns an error if the warmup fails to read `response`.
     pub fn on_data_response<S>(
         &self,
         strategy: &mut S,
@@ -416,10 +421,18 @@ impl ModelHandle {
     where
         S: Strategy + StrategyNative + DataActor + DataActorNative + Debug + 'static,
     {
-        if self.rotator.answered(response)? {
-            return self.start_reading(strategy);
+        let started = match self.rotator.answered(response) {
+            Ok(false) => return self.warmup.on_data_response(strategy, response),
+            Ok(true) => self.start_reading(strategy),
+            Err(e) => Err(e),
+        };
+
+        if let Err(e) = started {
+            let reason = format!("{e:#}");
+            log::error!("the strategy's start failed: {reason}");
+            strategy.shutdown_system(Some(reason));
         }
-        self.warmup.on_data_response(strategy, response)
+        Ok(())
     }
 
     /// Starts what reads the data: the rotator, the warmup, the subscriptions, the roller, the

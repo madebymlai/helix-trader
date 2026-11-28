@@ -1,28 +1,36 @@
 //! Tests a live option series at the node seam.
 //!
-//! A strategy reads gold's OG options at their nearest expiry on a Nautilus node, its rotator,
-//! warmup and subscriptions started as a model handle starts them: the series' definitions asked
-//! first, the rest once they are answered (`model::handle`). Two fake clients answer as the
-//! venues do: one named as IB's data client, the definitions client of GLBX, answers the
-//! definitions request with OG's options and the GC futures they sit on, each stamped when it
-//! loads them, as IB's adapter does; one on GLBX's route, as LSE's, answers each trades request
-//! with no trade and records the subscriptions. The front expiry's options expire 3 s after the
-//! start, the next expiry's a day later.
+//! A model strategy reads gold's OG options at their nearest expiry on a Nautilus node, through
+//! its `ModelHandle` in live mode: the series' definitions asked first, the rest once they are
+//! answered (`model::handle`). Two fake clients answer as the venues' Nautilus clients do:
+//! - One named as IB's data client, the definitions client of GLBX, answers the definitions
+//!   request with OG's options, each stamped when it loads them, and the GC futures they sit on
+//!   only if a contract of the request builds the futures chain: Nautilus' IB client answers an
+//!   options chain with the options alone (`load_contract_spec`, which lists the futures it loads
+//!   for the chain's underlyings only with `build_futures_chain`).
+//! - One on GLBX's route, as LSE's, answers each trades request with no trade and records the
+//!   subscriptions, refusing the request and the subscription of an instrument its cache does not
+//!   define, as LSE's client does, which reads its prices at the definition's precision.
+//!
+//! The front expiry's options expire 3 s after the start, the next expiry's a day later. The
+//! strategy stops the node at the front expiry's rotation.
 
 use std::{any::Any, cell::RefCell, rc::Rc, time::Duration};
 
 use helix_trader::{
-    option_series::{OptionProduct, OptionSeries, Rotator},
-    strategy::{
-        requirements::{DataRequirements, TickSeries},
-        subscriptions::Subscriptions,
-        warmup::Warmup,
+    model::{
+        blueprint::ModelBlueprint,
+        decide,
+        features::{Feature, FeatureSet, OptionSetHandler},
+        handle::{Mode, ModelHandle},
     },
+    option_series::{OptionProduct, OptionSeries, SetChange},
+    strategy::{Declared, IndicatorArgs, Series, requirements::DataRequirements},
 };
-use jiff::{SignedDuration, Timestamp};
+use jiff::SignedDuration;
 use nautilus_common::{
-    actor::{DataActor, DataActorConfig, DataActorCore},
-    cache::CacheView,
+    actor::{DataActor, DataActorNative},
+    cache::{Cache, CacheView},
     clients::DataClient,
     clock::Clock,
     enums::Environment,
@@ -34,25 +42,34 @@ use nautilus_common::{
             DataResponseEnvelope, InstrumentsResponse, RequestInstruments, RequestTrades,
             SubscribeTrades, TradesResponse, UnsubscribeTrades,
         },
+        system::ShutdownSystem,
     },
-    nautilus_actor,
+    msgbus::{self, MessagingSwitchboard, ShareableMessageHandler},
     timer::TimeEvent,
 };
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_indicators::indicator::Indicator;
 use nautilus_live::{
     builder::LiveNodeBuilder,
     config::{LiveNodeConfig, RoutingConfig},
 };
 use nautilus_model::{
-    data::NautilusDataType,
+    data::{NautilusDataType, TradeTick},
     enums::{AssetClass, OptionKind},
-    identifiers::{ClientId, InstrumentId, Symbol, TraderId, Venue},
+    identifiers::{ClientId, InstrumentId, StrategyId, Symbol, TraderId, Venue},
     instruments::{FuturesContract, InstrumentAny, OptionContract, stubs::futures_contract_es},
     types::{Currency, Price, Quantity},
 };
 use nautilus_persistence::config::DataCatalogConfig;
+use nautilus_trading::{
+    nautilus_strategy,
+    strategy::{StrategyConfig, StrategyCore},
+};
 use rstest::rstest;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::common::{dataset, features::tables, ic};
 
 const DAY_NS: u64 = 86_400_000_000_000;
 
@@ -65,8 +82,12 @@ struct Asked {
     trades: Vec<(InstrumentId, Option<SignedDuration>)>,
     subscribed: Vec<InstrumentId>,
     unsubscribed: Vec<InstrumentId>,
-    /// The instruments IB's client answers with, stamped when it answers.
+    /// What LSE's client refused, as its cache defines none of it.
+    undefined: Vec<InstrumentId>,
+    /// The instruments IB's client holds, stamped when it answers.
     listed: Vec<InstrumentAny>,
+    /// The failure IB's client answers the definitions with, if any.
+    failure: Option<&'static str>,
 }
 
 #[derive(Debug)]
@@ -89,13 +110,14 @@ impl DataClientFactory for FakeFactory {
         &self,
         name: &str,
         _config: &dyn ClientConfig,
-        _cache: CacheView,
+        cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn DataClient>> {
         Ok(Box::new(FakeClient {
             id: ClientId::from(name),
             asked: Rc::clone(&self.asked),
             sender: get_data_event_sender(),
+            cache,
             connected: false,
         }))
     }
@@ -113,7 +135,24 @@ struct FakeClient {
     id: ClientId,
     asked: Rc<RefCell<Asked>>,
     sender: EventSender<DataEvent>,
+    cache: CacheView,
     connected: bool,
+}
+
+impl FakeClient {
+    fn defines(&self, id: &InstrumentId) -> bool {
+        self.cache.borrow().instrument(id).is_some()
+    }
+}
+
+/// Whether a definitions request's `ib_contracts` build a futures chain, the one way Nautilus' IB
+/// client answers with futures.
+fn builds_futures_chain(params: &Value) -> bool {
+    params["ib_contracts"].as_array().is_some_and(|contracts| {
+        contracts
+            .iter()
+            .any(|contract| contract["build_futures_chain"] == Value::Bool(true))
+    })
 }
 
 #[async_trait::async_trait(?Send)]
@@ -153,14 +192,25 @@ impl DataClient for FakeClient {
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
         let now = get_atomic_clock_realtime().get_time_ns();
+        let params = serde_json::to_value(request.params.clone()).unwrap();
+        let futures = builds_futures_chain(&params);
         let mut asked = self.asked.borrow_mut();
-        asked.definitions.push((
-            request.venue,
-            serde_json::to_value(request.params.clone()).unwrap(),
-        ));
+        asked.definitions.push((request.venue, params));
+
+        if let Some(failure) = asked.failure {
+            self.sender
+                .send(DataEvent::ResponseEnvelope(DataResponseEnvelope::terminal(
+                    request.request_id,
+                    Some(failure.to_string()),
+                )))?;
+            return Ok(());
+        }
         let listed = asked
             .listed
             .iter()
+            .filter(|instrument| {
+                futures || !matches!(instrument, InstrumentAny::FuturesContract(_))
+            })
             .cloned()
             .map(|instrument| stamped(instrument, now))
             .collect();
@@ -183,6 +233,15 @@ impl DataClient for FakeClient {
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
         let id = request.single_instrument_id()?;
+        if !self.defines(&id) {
+            self.asked.borrow_mut().undefined.push(id);
+            self.sender
+                .send(DataEvent::ResponseEnvelope(DataResponseEnvelope::terminal(
+                    request.request_id,
+                    Some(format!("{id} is not in the cache")),
+                )))?;
+            return Ok(());
+        }
         let length = request
             .start
             .zip(request.end)
@@ -206,10 +265,13 @@ impl DataClient for FakeClient {
     }
 
     fn subscribe_trades(&mut self, cmd: SubscribeTrades) -> anyhow::Result<()> {
-        self.asked
-            .borrow_mut()
-            .subscribed
-            .extend(cmd.instrument_ids);
+        for id in cmd.instrument_ids {
+            if !self.defines(&id) {
+                self.asked.borrow_mut().undefined.push(id);
+                anyhow::bail!("{id} is not in the cache");
+            }
+            self.asked.borrow_mut().subscribed.push(id);
+        }
         Ok(())
     }
 
@@ -273,87 +335,66 @@ fn future(id: &str, expiry: UnixNanos) -> InstrumentAny {
     InstrumentAny::FuturesContract(contract)
 }
 
-/// A strategy reading `series`, started as a model handle starts one live (`ModelHandle::start`).
-#[derive(Debug)]
-struct Reading {
-    core: DataActorCore,
-    rotator: Rotator,
-    warmup: Rc<Warmup>,
-    subscriptions: Subscriptions,
-    /// The time of each rotation after the start.
-    rotated: Rc<RefCell<Vec<Timestamp>>>,
-    failure: Rc<RefCell<Option<String>>>,
-}
+/// Counts the option trades it reads: a feature on the series, which a model strategy reads it
+/// through.
+#[derive(Debug, Default)]
+struct Trades(u32);
 
-nautilus_actor!(Reading);
-
-impl Reading {
-    fn fail(&self, e: &anyhow::Error) {
-        *self.failure.borrow_mut() = Some(format!("{e:#}"));
-        self.shutdown_system(Some("the start failed".to_string()));
+impl Indicator for Trades {
+    fn name(&self) -> String {
+        "Trades".to_string()
     }
 
-    fn start_reading(&mut self) -> anyhow::Result<()> {
-        let now = self.clock().utc_now();
-        let rotator = std::mem::replace(&mut self.rotator, Rotator::replayed(vec![]));
-        let started = rotator.start(self, now);
-        self.rotator = rotator;
-        let rotation = started?;
-        let read: Vec<TickSeries> = rotation
-            .joined()
-            .iter()
-            .map(|(data, instrument_id)| TickSeries {
-                data: data.clone(),
-                instrument_id: *instrument_id,
-            })
-            .collect();
-        Rc::clone(&self.warmup).start_reading(self, now, &read, &[])?;
-        self.subscriptions.clone().rotate(self, &rotation);
-        Ok(())
+    fn has_inputs(&self) -> bool {
+        self.0 > 0
+    }
+
+    fn initialized(&self) -> bool {
+        self.0 > 0
+    }
+
+    fn handle_trade(&mut self, _trade: &TradeTick) {
+        self.0 += 1;
+    }
+
+    fn reset(&mut self) {
+        self.0 = 0;
     }
 }
 
-impl DataActor for Reading {
-    fn on_start(&mut self) -> anyhow::Result<()> {
-        let rotator = std::mem::replace(&mut self.rotator, Rotator::replayed(vec![]));
-        let requested = rotator.request(self);
-        self.rotator = rotator;
-
-        if !requested? {
-            self.start_reading()?;
-        }
-        Ok(())
+impl Feature for Trades {
+    fn value(&self) -> f64 {
+        f64::from(self.0)
     }
 
-    fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
-        match self.rotator.answered(response) {
-            Ok(true) => {
-                if let Err(e) = self.start_reading() {
-                    self.fail(&e);
-                }
-                Ok(())
-            }
-            Ok(false) => Rc::clone(&self.warmup).on_data_response(self, response),
-            Err(e) => {
-                self.fail(&e);
-                Ok(())
-            }
-        }
-    }
-
-    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
-        let rotator = std::mem::replace(&mut self.rotator, Rotator::replayed(vec![]));
-        let rotation = rotator.on_time_event(self, event);
-        self.rotator = rotator;
-
-        if let Some(rotation) = rotation? {
-            self.rotated.borrow_mut().push(rotation.time);
-            self.subscriptions.clone().rotate(self, &rotation);
-            self.shutdown_system(Some("the front expiry rotated".to_string()));
-        }
-        Ok(())
+    fn option_set_handler(&mut self) -> Option<&mut dyn OptionSetHandler> {
+        Some(self)
     }
 }
+
+impl OptionSetHandler for Trades {
+    fn on_set_change(
+        &mut self,
+        _change: &SetChange,
+        _cache: &Rc<RefCell<Cache>>,
+        _clock: &Rc<RefCell<dyn Clock>>,
+    ) {
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TradesArgs {}
+
+impl IndicatorArgs for TradesArgs {
+    type Indicator = Trades;
+
+    fn build(self) -> anyhow::Result<Trades> {
+        Ok(Trades::default())
+    }
+}
+
+const TRADES: Declared<TradesArgs> = Declared::new("trades");
 
 fn gold_options() -> OptionSeries {
     OptionSeries::new(
@@ -365,20 +406,64 @@ fn gold_options() -> OptionSeries {
     .unwrap()
 }
 
-struct Ran {
-    asked: Asked,
-    rotated: Vec<Timestamp>,
-    failure: Option<String>,
-    front_expiry: Timestamp,
+/// A model strategy on gold's options, trading IC's gold, as a model strategy's hooks hand its
+/// handle what it gets (`model_data_hooks!`). It stops the node after the handle took the alert
+/// of the front expiry's rotation, the one time event but its decisions within a second of it.
+#[derive(Debug)]
+struct Reading {
+    core: StrategyCore,
+    model: Rc<ModelHandle>,
+    front: UnixNanos,
 }
 
-/// Runs the strategy on a node until the front expiry's rotation, or 30 s.
+nautilus_strategy!(Reading);
+
+impl DataActor for Reading {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.cache_rc()
+            .borrow_mut()
+            .add_instrument(ic::instrument())?;
+        Rc::clone(&self.model).start(self)
+    }
+
+    helix_trader::model_data_hooks!(model);
+
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        if decide::is_decision(event) {
+            return Ok(());
+        }
+        Rc::clone(&self.model).on_time_event(self, event)?;
+
+        if event.ts_event.as_u64() + 1_000_000_000 >= self.front.as_u64() {
+            self.shutdown_system(Some("the front expiry rotated".to_string()));
+        }
+        Ok(())
+    }
+}
+
+struct Ran {
+    asked: Asked,
+    /// The reasons of each system shutdown asked for.
+    shutdowns: Vec<String>,
+}
+
+/// Runs the strategy on a node until it stops the node, or 30 s, IB's client holding the contracts
+/// `listed` gives of the front and next expiries.
 fn run(listed: impl FnOnce(UnixNanos, UnixNanos) -> Vec<InstrumentAny>) -> Ran {
+    run_answering(listed, None)
+}
+
+/// Runs the strategy as `run` does, IB's client answering with `failure` if any.
+fn run_answering(
+    listed: impl FnOnce(UnixNanos, UnixNanos) -> Vec<InstrumentAny>,
+    failure: Option<&'static str>,
+) -> Ran {
     let now = get_atomic_clock_realtime().get_time_ns();
     let front = UnixNanos::from(now.as_u64() + 3_000_000_000);
     let next = UnixNanos::from(front.as_u64() + DAY_NS);
     let asked = Rc::new(RefCell::new(Asked {
         listed: listed(front, next),
+        failure,
         ..Asked::default()
     }));
     let series = gold_options();
@@ -389,22 +474,38 @@ fn run(listed: impl FnOnce(UnixNanos, UnixNanos) -> Vec<InstrumentAny>) -> Ran {
         options: vec![series.clone()],
         warmup: SignedDuration::from_hours(1),
     };
-    let warmup = Rc::new(Warmup::live(&requirements));
-    let rotated = Rc::new(RefCell::new(vec![]));
-    let failure = Rc::new(RefCell::new(None));
-    // The warmup writes the venues' certified answers back, which needs a catalog
-    let catalog = tempfile::tempdir().unwrap();
+    let features = FeatureSet::builder()
+        .feature(&[Series::Options(series)], TRADES, &tables("trades = {}"))
+        .build()
+        .unwrap();
+    let blueprint = ModelBlueprint::new(
+        StrategyId::from("OPTIONS-001"),
+        features,
+        dataset::config(),
+        requirements,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let model = ModelHandle::new(
+        &blueprint,
+        &Mode::Live {
+            models: dir.path().join("models"),
+        },
+    )
+    .unwrap();
+    let shutdowns = Rc::new(RefCell::new(Vec::new()));
     let config = LiveNodeConfig {
         environment: Environment::Live,
         trader_id: TraderId::from("OPTIONS-001"),
         load_state: false,
         save_state: false,
+        // The warmup writes the venues' certified answers back, which needs a catalog
         catalogs: vec![DataCatalogConfig::new(
-            catalog.path().to_str().unwrap().to_string(),
+            dir.path().to_str().unwrap().to_string(),
             None,
             None,
         )],
-        cache: Some(warmup.cache_config().unwrap()),
+        cache: Some(model.warmup().cache_config().unwrap()),
         ..Default::default()
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -441,13 +542,24 @@ fn run(listed: impl FnOnce(UnixNanos, UnixNanos) -> Vec<InstrumentAny>) -> Ran {
             .unwrap()
             .build()
             .unwrap();
-        node.add_actor(Reading {
-            core: DataActorCore::new(DataActorConfig::default()),
-            rotator: Rotator::live(vec![series]),
-            warmup,
-            subscriptions: Subscriptions::new(vec![], vec![], vec![]).live(),
-            rotated: Rc::clone(&rotated),
-            failure: Rc::clone(&failure),
+        let recorded = Rc::clone(&shutdowns);
+        msgbus::subscribe_any(
+            MessagingSwitchboard::shutdown_system_topic().into(),
+            ShareableMessageHandler::from_typed(move |command: &ShutdownSystem| {
+                recorded
+                    .borrow_mut()
+                    .push(command.reason.clone().unwrap_or_default());
+            }),
+            None,
+        );
+        node.add_strategy(Reading {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(StrategyId::from("OPTIONS-001")),
+                order_id_tag: Some("001".to_string()),
+                ..Default::default()
+            }),
+            model,
+            front,
         })
         .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(30), node.run()).await;
@@ -455,9 +567,7 @@ fn run(listed: impl FnOnce(UnixNanos, UnixNanos) -> Vec<InstrumentAny>) -> Ran {
     });
     Ran {
         asked: Rc::try_unwrap(asked).unwrap().into_inner(),
-        rotated: rotated.take(),
-        failure: failure.take(),
-        front_expiry: Timestamp::from(front),
+        shutdowns: shutdowns.take(),
     }
 }
 
@@ -467,8 +577,8 @@ fn ids(ids: &[&str]) -> Vec<InstrumentId> {
 
 /// The strategy asks IB's client for OG's chain once, and starts once it answers: the warmup asks
 /// LSE's client for the hour's trades of each member of the set and of the future it sits on, and
-/// the strategy subscribes to them. As the front expiry passes, its options are dropped and the
-/// next expiry's, on another future, subscribed.
+/// the strategy subscribes to them, each defined in the cache. As the front expiry passes, its
+/// options are dropped and the next expiry's, on another future, subscribed.
 #[rstest]
 fn a_live_series_reads_the_contracts_its_definitions_client_lists_and_rotates_at_the_expiry() {
     let ran = run(|front, next| {
@@ -481,7 +591,8 @@ fn a_live_series_reads_the_contracts_its_definitions_client_lists_and_rotates_at
         ]
     });
 
-    assert_eq!(ran.failure, None);
+    assert_eq!(ran.shutdowns, ["the front expiry rotated"]);
+    assert_eq!(ran.asked.undefined, []);
     let [(venue, params)] = <[_; 1]>::try_from(ran.asked.definitions).unwrap();
     assert_eq!(venue, Some(Venue::new("GLBX")));
     assert_eq!(params["ib_contracts"][0]["symbol"], "GC");
@@ -516,17 +627,28 @@ fn a_live_series_reads_the_contracts_its_definitions_client_lists_and_rotates_at
         "{:?}",
         ran.asked.unsubscribed
     );
-    assert_eq!(ran.rotated, [ran.front_expiry]);
 }
 
-/// The client lists none of the series' product's contracts, so the start is refused naming it,
-/// and nothing is warmed or subscribed.
+/// The start fails after the strategy's `on_start` returned, as the client lists none of the
+/// series' product's contracts or fails its answer: the handle stops the node with the failure,
+/// naming the series and IB's reason, and nothing is warmed or subscribed.
 #[rstest]
-fn a_series_whose_product_its_client_lists_nothing_of_is_refused_at_the_start_unread() {
-    let ran = run(|front, _| vec![option("OG1F27 C3700.GLBX", "GCG27", front)]);
+#[case::nothing_listed(None, "no contract")]
+#[case::a_failed_answer(Some("IB is not connected"), "IB is not connected")]
+fn a_start_failing_on_the_definitions_answer_stops_the_node_unread(
+    #[case] answer: Option<&'static str>,
+    #[case] reason: &str,
+) {
+    let ran = run_answering(
+        |front, _| vec![option("OG1F27 C3700.GLBX", "GCG27", front)],
+        answer,
+    );
 
-    let failure = ran.failure.expect("the start refused");
-    assert!(failure.contains("OG"), "{failure}");
+    let [failure] = <[String; 1]>::try_from(ran.shutdowns).unwrap();
+    assert!(
+        failure.contains(&gold_options().to_string()) && failure.contains(reason),
+        "{failure}"
+    );
     assert_eq!(ran.asked.definitions.len(), 1);
     assert!(ran.asked.trades.is_empty() && ran.asked.subscribed.is_empty());
 }
