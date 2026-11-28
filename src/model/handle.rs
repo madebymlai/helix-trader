@@ -719,22 +719,19 @@ impl ModelHandle {
 }
 
 /// The ticks Nautilus' data engine subscribes on the live data to build `bar_type`, if any: an
-/// internal bar's trades if priced LAST, else its quotes, and a composite's those of its source,
-/// an external source subscribing none (`DataEngine::bar_aggregator_source_command`, Nautilus'
-/// `data/src/engine/bar.rs` at the pinned rev).
+/// internal bar's trades if priced LAST, else its quotes. It subscribes none for an external bar,
+/// which the client streams, nor for a composite, which it builds from its source bars
+/// (`DataEngine::bar_aggregator_source_command`, Nautilus' `data/src/engine/bar.rs` at the
+/// pinned rev).
 fn bar_source(bar_type: BarType) -> Option<NautilusDataType> {
-    let mut built = bar_type;
-    while built.is_internally_aggregated() {
-        if !built.is_composite() {
-            return Some(if built.spec().price_type == PriceType::Last {
-                NautilusDataType::TradeTick
-            } else {
-                NautilusDataType::QuoteTick
-            });
-        }
-        built = built.composite();
+    if !bar_type.is_internally_aggregated() || bar_type.is_composite() {
+        return None;
     }
-    None
+    Some(if bar_type.spec().price_type == PriceType::Last {
+        NautilusDataType::TradeTick
+    } else {
+        NautilusDataType::QuoteTick
+    })
 }
 
 /// Writes the data hooks of a model strategy.
@@ -3632,6 +3629,35 @@ mod tests {
         );
         assert!(
             !options
+                .subscribed()
+                .contains(&InstrumentId::from("OGF27 C3700.GLBX")),
+            "{:?}",
+            options.subscribed()
+        );
+    }
+
+    /// Nautilus subscribes no trades or quotes for a composite bar, which it builds from its
+    /// source bars (`DataEngine::bar_aggregator_source_command`), so GCJ27's hourly bars of its
+    /// minute bars take no contract beside the set at the plan's three, which starts.
+    #[rstest]
+    fn a_set_at_the_cap_beside_a_composite_bar_of_another_contract_starts() {
+        let options = LiveOptions::started_with(
+            "2026-12-14T12:00:00Z",
+            vec![],
+            vec![BarType::from(
+                "GCJ27.GLBX-1-HOUR-LAST-INTERNAL@1-MINUTE-INTERNAL",
+            )],
+            3,
+            &[
+                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+            ],
+        );
+
+        assert_eq!(options.shutdowns.take(), Vec::<String>::new());
+        assert!(
+            options
                 .subscribed()
                 .contains(&InstrumentId::from("OGF27 C3700.GLBX")),
             "{:?}",

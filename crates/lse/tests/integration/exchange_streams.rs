@@ -425,7 +425,14 @@ async fn a_level_s_new_connection_subscribes_once_its_old_one_is_closed() {
     next(&mut events).await;
 
     client.subscribe_quotes(quotes_of(&[GCG27])).unwrap();
-    stream.wait_until(|received| received.len() == 2).await;
+    wait_until_async(
+        || {
+            let recorded = stream.open_beside_subscriptions().len() == 2;
+            async move { recorded }
+        },
+        Duration::from_secs(10),
+    )
+    .await;
 
     assert_eq!(
         stream.open_beside_subscriptions(),
@@ -784,6 +791,27 @@ async fn an_option_lse_lists_after_a_lookup_missed_it_streams_and_its_drop_ends_
         [json!(["OG3Z6 P3700"]), json!(["OGF7 C3500"])]
     );
     assert_eq!(lse.calls().len(), 4);
+}
+
+/// An option's trades dropped while its quotes' lookup is pending are no error, as when its trades'
+/// lookup missed it and its quotes' found it but has not yet named it on the stream: the quotes
+/// stream once the lookup answers.
+#[tokio::test]
+async fn an_option_s_drop_of_one_kind_while_another_kind_is_looked_up_is_no_error() {
+    let lse = MockLse::start(vec![
+        Reply::json(PAIRS_CME_OPTIONS_GCG7).after(Duration::from_millis(300)),
+    ]);
+    let stream = MockExchangeStream::cme(|_, _| sent(ogf7_p3500_session()));
+    let (mut client, connected, _events) =
+        streaming_with(&gold_options_on_cme(&lse, &stream), ogf27_3500s()).await;
+    connected.unwrap();
+    client.subscribe_quotes(quotes_of(&[OGF27_P3500])).unwrap();
+
+    let dropped = client.unsubscribe_trades(&trades_ended(OGF27_P3500));
+
+    dropped.unwrap();
+    stream.wait_until(|received| !received.is_empty()).await;
+    assert_eq!(subscribed_symbols(&stream), [json!(["OGF7 P3500"])]);
 }
 
 /// An option dropped while its lookup is pending is never streamed, its drop no error: the

@@ -307,6 +307,13 @@ type Received = Arc<Mutex<Vec<(usize, Value)>>>;
 // Each connection's first subscription, by the connection, with the others open then
 type OpenBeside = Arc<Mutex<Vec<(usize, Vec<usize>)>>>;
 
+// The connections open, each with the level it subscribed at, if it has, signaled as one closes
+type Open = Arc<(Mutex<Vec<(usize, Option<u64>)>>, Condvar)>;
+
+/// How long a connection's subscription waits for another connection at its level to close, which
+/// a client changing the level's subscription has asked before it subscribes.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
 /// The mock stream: its address, the frames it received and the key each connection offered.
 #[derive(Debug)]
 pub struct MockExchangeStream {
@@ -355,7 +362,7 @@ impl MockExchangeStream {
         let received: Received = Arc::default();
         let keys: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
         let released: Released = Arc::default();
-        let open: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let open: Open = Arc::default();
         let open_beside: OpenBeside = Arc::default();
         let (log, key_log, release) = (
             Arc::clone(&received),
@@ -401,9 +408,17 @@ impl MockExchangeStream {
                 };
                 let this = connection;
                 connection += 1;
-                open.lock().expect("not poisoned").push(this);
+                open.0.lock().expect("not poisoned").push((this, None));
+
                 std::thread::spawn(move || {
-                    let closed = || open.lock().expect("not poisoned").retain(|of| *of != this);
+                    let closed = || {
+                        let (connections, signal) = &*open;
+                        connections
+                            .lock()
+                            .expect("not poisoned")
+                            .retain(|(of, _)| *of != this);
+                        signal.notify_all();
+                    };
                     let mut answered = false;
 
                     while let Ok(message) = socket.read() {
@@ -423,13 +438,28 @@ impl MockExchangeStream {
                             continue;
                         }
                         answered = true;
-                        let others: Vec<usize> = open
-                            .lock()
-                            .expect("not poisoned")
+
+                        // A connection the client closed before this one subscribed may not have
+                        // read its close yet: its thread runs apart from this one
+                        let level = frame["level"].as_u64();
+                        let (connections, signal) = &*open;
+                        let mut connections = connections.lock().expect("not poisoned");
+                        if let Some(own) = connections.iter_mut().find(|(of, _)| *of == this) {
+                            own.1 = level;
+                        }
+                        let (connections, _) = signal
+                            .wait_timeout_while(connections, CLOSE_WAIT, |connections| {
+                                connections
+                                    .iter()
+                                    .any(|(of, at)| *of != this && *at == level)
+                            })
+                            .expect("not poisoned");
+                        let others: Vec<usize> = connections
                             .iter()
-                            .copied()
+                            .map(|(of, _)| *of)
                             .filter(|of| *of != this)
                             .collect();
+                        drop(connections);
                         beside.lock().expect("not poisoned").push((this, others));
                         let actions = (script.lock().expect("not poisoned"))(this, &frame);
                         for action in actions {
