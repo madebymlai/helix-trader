@@ -595,8 +595,9 @@ mod live {
 
     /// Each series' chain is asked of IB's client, the broker of GLBX, as IB's adapter loads it
     /// (`venues::ib::option_definitions`): GC's continuous future on COMEX, its options over 105
-    /// days, three of 35 for two expiries, and asked of the client rather than the catalog
-    /// (`force_instrument_update`).
+    /// days, three of 35 for two expiries, and its futures chain unbounded, which the adapter
+    /// answers with every future of the root, as it answers an options chain with no future; asked
+    /// of the client rather than the catalog (`force_instrument_update`).
     #[rstest]
     fn a_live_rotator_asks_ib_s_client_for_each_series_chain_and_a_replayed_one_asks_nothing() {
         let gold = series("GC.GLBX", &["OG", "OG1"], 2);
@@ -637,6 +638,26 @@ mod live {
                 &json!(true),
             ]
         );
+        let futures = &params["ib_contracts"][1];
+        assert_eq!(
+            [
+                &futures["secType"],
+                &futures["symbol"],
+                &futures["exchange"],
+                &futures["build_futures_chain"],
+                &futures["min_expiry_days"],
+                &futures["max_expiry_days"],
+            ],
+            [
+                &json!("CONTFUT"),
+                &json!("GC"),
+                &json!("COMEX"),
+                &json!(true),
+                &Value::Null,
+                &Value::Null,
+            ]
+        );
+        assert_eq!(params["ib_contracts"].as_array().unwrap().len(), 2);
     }
 
     #[rstest]

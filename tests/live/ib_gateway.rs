@@ -26,9 +26,11 @@
 //! and 49 are separate from `fill-catalog`'s 10 and `live`'s 1.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
     process::Command,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -55,12 +57,22 @@ use ibapi::{
     contracts::Contract,
 };
 use jiff::{SignedDuration, Timestamp};
-use nautilus_common::{live::get_runtime, logging::logger::LoggerConfig};
+use nautilus_common::{
+    actor::{DataActor, DataActorConfig, DataActorCore},
+    enums::Environment,
+    live::get_runtime,
+    logging::logger::LoggerConfig,
+    messages::data::DataResponseEnvelope,
+    nautilus_actor,
+};
 use nautilus_core::UnixNanos;
 use nautilus_interactive_brokers::{
-    common::{contracts::parse_configured_contract_from_json, shared_client},
-    config::InteractiveBrokersInstrumentProviderConfig,
-    providers::instruments::InteractiveBrokersInstrumentProvider,
+    config::{InteractiveBrokersDataClientConfig, InteractiveBrokersInstrumentProviderConfig},
+    factories::InteractiveBrokersDataClientFactory,
+};
+use nautilus_live::{
+    builder::LiveNodeBuilder,
+    config::{LiveNodeConfig, RoutingConfig},
 };
 use nautilus_model::{
     data::{BarType, NautilusDataType},
@@ -137,15 +149,58 @@ fn gold_options() -> OptionSeries {
     .unwrap()
 }
 
-/// IB's adapter loads a GLBX option series' contracts through the option chain helix asks its
-/// data client for (`venues::option_definitions`, the params of its `request_instruments`, whose
-/// contracts it loads as here, `load_contract_spec`), under the venue helix names them
-/// (`venues::ib::option_venues`): each under GLBX in Nautilus' two-digit form, on a dated GC future
-/// whose own definition comes with them, so that the set holds the two nearest expiries. A weekly
-/// IB lists no contract of now, as OG4 in a month whose fourth Friday has passed, is passed over.
+/// A definitions answer's instruments, or its failure.
+type Answer = Result<Vec<InstrumentAny>, String>;
+
+/// The instruments Nautilus' IB data client answered a definitions request with.
+#[derive(Debug)]
+struct Definitions {
+    core: DataActorCore,
+    series: OptionSeries,
+    /// The answer's definitions, or its failure.
+    answered: Rc<RefCell<Option<Answer>>>,
+}
+
+nautilus_actor!(Definitions);
+
+impl DataActor for Definitions {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let (client, params) = venues::option_definitions(&self.series)?;
+        self.request_instruments(
+            Some(self.series.underlying().venue),
+            None,
+            None,
+            Some(client),
+            Some(params),
+        )?;
+        Ok(())
+    }
+
+    fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
+        let venue = self.series.underlying().venue;
+        // The data engine caches an answer's definitions before it hands it on
+        let answered = match response.failure_reason() {
+            Some(reason) => Err(reason.to_string()),
+            None => Ok(self.cache().instruments(&venue, None)),
+        };
+        *self.answered.borrow_mut() = Some(answered);
+        self.shutdown_system(Some("the definitions were answered".to_string()));
+        Ok(())
+    }
+}
+
+/// Nautilus' IB data client answers a GLBX option series' definitions request (`venues::
+/// option_definitions`, the params of its `request_instruments`) with the series' contracts under
+/// the venue helix names them (`venues::ib::option_venues`): each under GLBX in Nautilus'
+/// two-digit form, on a dated GC future that the answer defines too, so that the set holds the two
+/// nearest expiries and every future it reads is in the cache before it is warmed or subscribed.
+/// A weekly IB lists no contract of now, as OG4 in a month whose fourth Friday has passed, is
+/// passed over.
 #[tokio::test(flavor = "multi_thread")]
-async fn ib_loads_an_option_series_contracts_under_their_glbx_ids_through_its_chain() {
-    if !opted_in("ib_loads_an_option_series_contracts_under_their_glbx_ids_through_its_chain") {
+async fn ib_answers_an_option_series_definitions_with_its_contracts_and_their_futures_under_glbx() {
+    if !opted_in(
+        "ib_answers_an_option_series_definitions_with_its_contracts_and_their_futures_under_glbx",
+    ) {
         return;
     }
     let _gateway = GATEWAY.lock().await;
@@ -157,33 +212,59 @@ async fn ib_loads_an_option_series_contracts_under_their_glbx_ids_through_its_ch
             .unwrap(),
     );
     let series = gold_options();
-    let (_, params) = venues::option_definitions(&series).unwrap();
-    let chains = params.get("ib_contracts").unwrap().as_array().unwrap();
-    let provider =
-        InteractiveBrokersInstrumentProvider::new(InteractiveBrokersInstrumentProviderConfig {
-            load_contracts: chains
-                .iter()
-                .map(|chain| parse_configured_contract_from_json(chain).unwrap())
-                .collect(),
+    let ib = InteractiveBrokersDataClientConfig {
+        host: "127.0.0.1".to_string(),
+        port: 4002,
+        client_id: 45,
+        instrument_provider: InteractiveBrokersInstrumentProviderConfig {
             symbol_to_mic_venue: venues::ib::option_venues(std::slice::from_ref(&series)),
             ..Default::default()
-        })
+        },
+        ..Default::default()
+    };
+    let config = LiveNodeConfig {
+        environment: Environment::Live,
+        trader_id: TraderId::from("IB-OPTIONS-001"),
+        load_state: false,
+        save_state: false,
+        ..Default::default()
+    };
+    let mut node = LiveNodeBuilder::from_config(config)
+        .unwrap()
+        .with_name("IB-OPTIONS")
+        .with_delay_post_stop_secs(0)
+        .add_data_client_with_routing(
+            None,
+            Box::new(InteractiveBrokersDataClientFactory::new()),
+            Box::new(ib),
+            RoutingConfig::default(),
+        )
+        .unwrap()
+        .build()
         .unwrap();
-    let ib = shared_client::get_or_connect("127.0.0.1", 4002, 45, 30, Some(0))
-        .await
-        .unwrap();
+    let answered = Rc::new(RefCell::new(None));
+    node.add_actor(Definitions {
+        core: DataActorCore::new(DataActorConfig::default()),
+        series: series.clone(),
+        answered: Rc::clone(&answered),
+    })
+    .unwrap();
 
-    provider
-        .load_all_async(ib.as_arc().as_ref(), Some(vec![]), None, false)
+    tokio::time::timeout(Duration::from_secs(600), node.run())
         .await
+        .expect("IB answers within 10 minutes")
         .unwrap();
+    node.dispose();
 
-    let loaded = provider.get_all();
-    let unlisted = series.unlisted(&loaded).unwrap();
-    println!("listed no contract of {unlisted:?} now");
+    let answered = answered.take().expect("no answer").unwrap();
+    let unlisted = series.unlisted(&answered).unwrap();
+    println!(
+        "{} instruments answered, no contract of {unlisted:?} listed now",
+        answered.len()
+    );
     assert!(unlisted.len() < series.products().len());
     // As the live rotator counts the contracts the start's answer lists, from the latest refresh
-    let defined: Vec<OptionContract> = loaded
+    let defined: Vec<OptionContract> = answered
         .iter()
         .filter_map(|instrument| match instrument {
             InstrumentAny::OptionContract(contract) if series.reads(contract) => {
@@ -206,15 +287,16 @@ async fn ib_loads_an_option_series_contracts_under_their_glbx_ids_through_its_ch
     for member in set.members() {
         assert_eq!(member.venue.as_str(), "GLBX", "{member}");
     }
-    let futures: Vec<InstrumentId> = loaded.iter().map(Instrument::id).collect();
+    let futures: Vec<InstrumentId> = answered
+        .iter()
+        .filter(|instrument| matches!(instrument, InstrumentAny::FuturesContract(_)))
+        .map(Instrument::id)
+        .collect();
+    println!("futures answered: {futures:?}");
+    assert!(!set.underlyings().is_empty());
 
     for underlying in set.underlyings() {
-        assert!(
-            underlying.symbol.as_str().starts_with("GC")
-                && underlying.venue.as_str() == "GLBX"
-                && futures.contains(underlying),
-            "{underlying}"
-        );
+        assert!(futures.contains(underlying), "{underlying} not answered");
     }
 }
 

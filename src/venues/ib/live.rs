@@ -27,7 +27,7 @@ use nautilus_model::{
     enums::{AggregationSource, BarAggregation, BookType, PriceType},
     identifiers::{InstrumentId, Venue, futures::parse_futures_symbol},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     BAR_PRICES, CURRENCY_PAIR_VENUES, FOREX_VENUE, IbAccount, IbGateway, data_client_config,
@@ -156,9 +156,13 @@ const DAYS_AN_EXPIRY: u32 = 35;
 /// rather than a catalog (`dispatch_instruments_request`).
 ///
 /// A futures root (`GC.GLBX`) is IB's continuous future, whose chain IB's adapter loads on every
-/// dated contract of the root: each option sits on its own (`OGF27 C3700` on `GCG27`). A dated
-/// future (`GCG27.GLBX`) is that future, on its product's exchange (`GLBX_EXCHANGES`). An `OPRA`
-/// underlying is a stock on SMART.
+/// dated contract of the root: each option sits on its own (`OGF27 C3700` on `GCG27`). The adapter
+/// answers that chain with its options alone, though it loads the futures they sit on
+/// (`load_contract_spec` lists a chain's futures only for `build_futures_chain`), so a second
+/// contract asks for the root's futures chain, unbounded, and the answer defines every future a
+/// member sits on, which the series reads too, before it is warmed or subscribed. A dated future
+/// (`GCG27.GLBX`) is that future, on its product's exchange (`GLBX_EXCHANGES`), which the answer
+/// holds with its options. An `OPRA` underlying is a stock on SMART.
 ///
 /// The adapter answers with every option of the underlying's symbol it holds, each under the
 /// venue `option_venues` names, and caches what it loaded: asked again, it asks IB for each
@@ -170,8 +174,9 @@ const DAYS_AN_EXPIRY: u32 = 35;
 /// `GLBX_EXCHANGES`, or on any venue but `GLBX` and `OPRA`.
 pub(crate) fn option_definitions(series: &OptionSeries) -> anyhow::Result<Params> {
     let underlying = series.underlying();
+    let root = underlying.venue.as_str() == "GLBX" && series.cache_underlying().is_none();
     let contract = match underlying.venue.as_str() {
-        "GLBX" if series.cache_underlying().is_none() => Contract {
+        "GLBX" if root => Contract {
             security_type: SecurityType::ContinuousFuture,
             symbol: Symbol::from(underlying.symbol.as_str()),
             exchange: Exchange::from(glbx_exchange(series, underlying.symbol.as_str())?),
@@ -197,15 +202,23 @@ pub(crate) fn option_definitions(series: &OptionSeries) -> anyhow::Result<Params
         },
         venue => anyhow::bail!("{series}: IB's client loads no options under {venue}"),
     };
+    let futures = root.then(|| ConfiguredContract {
+        build_futures_chain: Some(true),
+        ..ConfiguredContract::from(contract.clone())
+    });
     let chain = ConfiguredContract {
         build_options_chain: Some(true),
         min_expiry_days: Some(0),
         max_expiry_days: Some(DAYS_AN_EXPIRY * (u32::try_from(series.expiries().get())? + 1)),
         ..ConfiguredContract::from(contract)
     };
+    let contracts: Vec<Value> = std::iter::once(chain)
+        .chain(futures)
+        .map(|contract| contract.to_json_value())
+        .collect();
     Ok(Params::new(
         [
-            ("ib_contracts".to_string(), json!([chain.to_json_value()])),
+            ("ib_contracts".to_string(), Value::Array(contracts)),
             ("force_instrument_update".to_string(), json!(true)),
         ]
         .into(),
