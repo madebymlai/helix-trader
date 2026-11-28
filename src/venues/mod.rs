@@ -43,7 +43,7 @@ use ctrader::{
     CTraderAccountVars, CTraderConnection, CTraderDataClientConfig, CTraderDataClientFactory,
     CTraderExecutionClientConfig, CTraderExecutionClientFactory,
 };
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{factories::DataClientFactory, live::clock::LiveClock};
 use nautilus_core::{Params, time::get_atomic_clock_realtime};
 use nautilus_databento::types::register_databento_custom_data;
@@ -62,7 +62,7 @@ use self::{databento::DatabentoHistory, ib::IbHistory, okx::OkxHistory};
 use crate::{
     catalog::{NodeClient, NodeFill, missing},
     live::node::{Clients, ExecClient},
-    option_series::{OptionProduct, OptionSeries},
+    option_series::{self, OptionProduct, OptionSeries},
     strategy::{
         Series,
         requirements::{
@@ -666,21 +666,24 @@ pub fn live_definitions_client(venue: Venue) -> ClientId {
         .map_or_else(|| row.live_data.client(), Broker::data_client)
 }
 
-/// Returns the client a live run asks the definitions of `series`' contracts of, and the params of
-/// its request (`request_instruments`), as `live_definitions_client` names it for the series'
-/// venue: IB's for `GLBX` and `OPRA`, the brokers of the rows serving options (`ib::
-/// option_definitions`).
+/// Returns the client a live run asks the definitions of `series`' contracts expiring within
+/// `window` of, and the params of its request (`request_instruments`), as
+/// `live_definitions_client` names it for the series' venue: IB's for `GLBX` and `OPRA`, the
+/// brokers of the rows serving options (`ib::option_definitions`).
 ///
 /// # Errors
 ///
 /// Returns an error if the venue's live definitions source loads no options, or cannot load the
 /// series' (`ib::option_definitions`).
-pub fn option_definitions(series: &OptionSeries) -> anyhow::Result<(ClientId, Params)> {
+pub fn option_definitions(
+    series: &OptionSeries,
+    window: SignedDuration,
+) -> anyhow::Result<(ClientId, Params)> {
     let venue = series.underlying().venue;
     match Row::of(venue).broker {
         Some(Broker::Ib) => Ok((
             live_definitions_client(venue),
-            ib::option_definitions(series)?,
+            ib::option_definitions(series, window)?,
         )),
         _ => anyhow::bail!(
             "{series}: the live definitions source of {venue} loads no options, so a live run \
@@ -1115,7 +1118,7 @@ pub(crate) async fn live_clients(
     catalog: &Path,
 ) -> anyhow::Result<Vec<Clients>> {
     for series in &requirements.options {
-        option_definitions(series)?;
+        option_definitions(series, option_series::first_window(series))?;
     }
     ib::option_venues(&requirements.options)?;
 

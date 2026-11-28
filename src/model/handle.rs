@@ -421,7 +421,7 @@ impl ModelHandle {
     where
         S: Strategy + StrategyNative + DataActor + DataActorNative + Debug + 'static,
     {
-        let started = match self.rotator.answered(response) {
+        let started = match self.rotator.answered(strategy, response) {
             Ok(false) => return self.warmup.on_data_response(strategy, response),
             Ok(true) => self.start_reading(strategy),
             Err(e) => Err(e),

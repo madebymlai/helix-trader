@@ -630,14 +630,16 @@ fn a_live_series_reads_the_contracts_its_definitions_client_lists_and_rotates_at
 }
 
 /// The start fails after the strategy's `on_start` returned, as the client lists none of the
-/// series' product's contracts or fails its answer: the handle stops the node with the failure,
-/// naming the series and IB's reason, and nothing is warmed or subscribed.
+/// series' product's contracts, over every window up to a year, or fails its answer: the handle
+/// stops the node with the failure, naming the series and IB's reason, and nothing is warmed or
+/// subscribed.
 #[rstest]
-#[case::nothing_listed(None, "no contract")]
-#[case::a_failed_answer(Some("IB is not connected"), "IB is not connected")]
+#[case::nothing_listed(None, "no contract", &[70, 140, 280, 366])]
+#[case::a_failed_answer(Some("IB is not connected"), "IB is not connected", &[70])]
 fn a_start_failing_on_the_definitions_answer_stops_the_node_unread(
     #[case] answer: Option<&'static str>,
     #[case] reason: &str,
+    #[case] windows: &[u64],
 ) {
     let ran = run_answering(
         |front, _| vec![option("OG1F27 C3700.GLBX", "GCG27", front)],
@@ -649,6 +651,16 @@ fn a_start_failing_on_the_definitions_answer_stops_the_node_unread(
         failure.contains(&gold_options().to_string()) && failure.contains(reason),
         "{failure}"
     );
-    assert_eq!(ran.asked.definitions.len(), 1);
+    let asked: Vec<u64> = ran
+        .asked
+        .definitions
+        .iter()
+        .map(|(_, params)| {
+            params["ib_contracts"][0]["max_expiry_days"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(asked, windows);
     assert!(ran.asked.trades.is_empty() && ran.asked.subscribed.is_empty());
 }

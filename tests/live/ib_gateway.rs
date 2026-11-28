@@ -37,7 +37,7 @@ use std::{
 use clap::{Args, FromArgMatches};
 use helix_trader::{
     live::Live,
-    option_series::{OptionProduct, OptionSeries, set_at},
+    option_series::{self, OptionProduct, OptionSeries, set_at},
     strategy::{
         ema::{EmaCross, EmaCrossConfig},
         requirements::DataRequirements,
@@ -165,7 +165,8 @@ nautilus_actor!(Definitions);
 
 impl DataActor for Definitions {
     fn on_start(&mut self) -> anyhow::Result<()> {
-        let (client, params) = venues::option_definitions(&self.series)?;
+        let (client, params) =
+            venues::option_definitions(&self.series, option_series::first_window(&self.series))?;
         self.request_instruments(
             Some(self.series.underlying().venue),
             None,

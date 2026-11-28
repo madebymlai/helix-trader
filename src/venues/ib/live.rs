@@ -144,16 +144,10 @@ impl IbClients {
 /// `GLBX` id does not give. GC's options loaded on COMEX on the paper gateway (28 November 2026).
 const GLBX_EXCHANGES: [(&str, &str); 1] = [("GC", "COMEX")];
 
-/// The days of expiries an option series' chain is loaded over, an expiry and one more each, so
-/// that the next expiry is listed by the time the front one ends: a CME and an OPRA product list
-/// an expiry at least monthly within that span. A product expiring less often holds fewer
-/// expiries live than a backtest's set, which reads every definition the catalog holds.
-const DAYS_AN_EXPIRY: u32 = 35;
-
 /// Returns the params of the definitions request of `series`' contracts to Nautilus' IB data
 /// client (`request_instruments`): the series' underlying as the contract IB's adapter loads the
-/// option chain of (`ib_contracts`, `build_options_chain`), over the next `DAYS_AN_EXPIRY` days
-/// an expiry and one more, and `force_instrument_update`, so that the data engine asks the client
+/// option chain of (`ib_contracts`, `build_options_chain`), over the options expiring within
+/// `window`, in whole days, and `force_instrument_update`, so that the data engine asks the client
 /// rather than a catalog (`dispatch_instruments_request`).
 ///
 /// A futures root (`GC.GLBX`) is IB's continuous future, whose chain IB's adapter loads on every
@@ -173,7 +167,10 @@ const DAYS_AN_EXPIRY: u32 = 35;
 ///
 /// Returns an error if the underlying is on `GLBX` and its product is not one of
 /// `GLBX_EXCHANGES`, or on any venue but `GLBX` and `OPRA`.
-pub(crate) fn option_definitions(series: &OptionSeries) -> anyhow::Result<Params> {
+pub(crate) fn option_definitions(
+    series: &OptionSeries,
+    window: SignedDuration,
+) -> anyhow::Result<Params> {
     let underlying = series.underlying();
     let root = underlying.venue.as_str() == "GLBX" && series.cache_underlying().is_none();
     let contract = match underlying.venue.as_str() {
@@ -210,7 +207,9 @@ pub(crate) fn option_definitions(series: &OptionSeries) -> anyhow::Result<Params
     let chain = ConfiguredContract {
         build_options_chain: Some(true),
         min_expiry_days: Some(0),
-        max_expiry_days: Some(DAYS_AN_EXPIRY * (u32::try_from(series.expiries().get())? + 1)),
+        max_expiry_days: Some(u32::try_from(
+            u64::try_from(window.as_hours())?.div_ceil(24),
+        )?),
         ..ConfiguredContract::from(contract)
     };
     let contracts: Vec<Value> = std::iter::once(chain)
