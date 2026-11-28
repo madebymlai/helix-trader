@@ -18,16 +18,14 @@
 # The series read:
 # - IC's gold, the traded instrument, as hourly bars of its mid, which the
 #   target's ATR reads.
-# - The trades of gold's future GC, rolled through its contracts, which put
-#   the underlying's price in the cache for Nautilus' GreeksCalculator.
 # - The trades of gold's options on GC at their two nearest expiries, across
-#   the monthly OG and the Friday weeklies OG1 to OG4. OG5, the weekly of a
-#   month's fifth Friday, is listed only in such months, and a series naming
-#   a product with no definition over the run is refused: add it for a span
-#   that holds one.
+#   the monthly OG and the Friday weeklies OG1 to OG4, and of the dated
+#   futures they sit on, which put the underlying's price in the cache for
+#   Nautilus' GreeksCalculator. OG5, the weekly of a month's fifth Friday, is
+#   listed only in such months, and a series naming a product with no
+#   definition over the run is refused: add it for a span that holds one.
 series = [
   { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
-  { data = "trades", instrument_id = "GC.GLBX" },
   { data = "trades", option_underlying = "GC.GLBX", products = [
     "OG",
     "OG1",

@@ -136,8 +136,9 @@ impl DataActor for RollProbe {
             ),
             Subscribe::Contracts | Subscribe::ContractImbalances => return Ok(()),
         };
+
         if let Some(roll) = roller.on_time_event(self, event)? {
-            subscriptions.roll(self, &roll);
+            subscriptions.roll(self, &roll, &[]);
             let now = self.clock().timestamp_ns();
             self.record(Got::Roll(roll, now));
             if let Some(features) = features {
