@@ -45,7 +45,7 @@ use ctrader::{
 };
 use jiff::Timestamp;
 use nautilus_common::{factories::DataClientFactory, live::clock::LiveClock};
-use nautilus_core::time::get_atomic_clock_realtime;
+use nautilus_core::{Params, time::get_atomic_clock_realtime};
 use nautilus_databento::types::register_databento_custom_data;
 use nautilus_interactive_brokers::factories::InteractiveBrokersDataClientFactory;
 use nautilus_live::config::RoutingConfig;
@@ -666,6 +666,29 @@ pub fn live_definitions_client(venue: Venue) -> ClientId {
         .map_or_else(|| row.live_data.client(), Broker::data_client)
 }
 
+/// Returns the client a live run asks the definitions of `series`' contracts of, and the params of
+/// its request (`request_instruments`), as `live_definitions_client` names it for the series'
+/// venue: IB's for `GLBX` and `OPRA`, the brokers of the rows serving options (`ib::
+/// option_definitions`).
+///
+/// # Errors
+///
+/// Returns an error if the venue's live definitions source loads no options, or cannot load the
+/// series' (`ib::option_definitions`).
+pub fn option_definitions(series: &OptionSeries) -> anyhow::Result<(ClientId, Params)> {
+    let venue = series.underlying().venue;
+    match Row::of(venue).broker {
+        Some(Broker::Ib) => Ok((
+            live_definitions_client(venue),
+            ib::option_definitions(series)?,
+        )),
+        _ => anyhow::bail!(
+            "{series}: the live definitions source of {venue} loads no options, so a live run \
+             reads none"
+        ),
+    }
+}
+
 /// Returns whether the broker of `venue` takes reduce-only and post-only orders.
 ///
 /// It returns false if no broker trades the venue. A backtest asks it as live does, so that both
@@ -905,7 +928,8 @@ fn ctrader_clients(connection: CTraderConnection, instrument_ids: Vec<Instrument
 }
 
 /// The routes of a live node: the instruments of each adapter's clients, the venues routed to IB's
-/// data client, and the live data sources of the custom series.
+/// data client, the live data sources of the custom series, and the option series by the clients
+/// of their live data and of their definitions.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LiveRoutes {
     okx: Vec<InstrumentId>,
@@ -914,6 +938,8 @@ struct LiveRoutes {
     ib: Vec<InstrumentId>,
     ib_data_venues: Vec<Venue>,
     custom: Vec<LiveDataSource>,
+    lse_options: Vec<OptionSeries>,
+    ib_options: Vec<OptionSeries>,
 }
 
 impl LiveRoutes {
@@ -925,7 +951,14 @@ impl LiveRoutes {
     /// - IB's data client is routed the venues whose live data is IB's, once each.
     /// - Each custom series goes to the live data source of its type, once, whether or not an
     ///   instrument routes to it.
-    fn of(instrument_ids: &[InstrumentId], custom: &[CustomSeries]) -> Self {
+    /// - Each option series goes to the live data source of its venue, which streams its
+    ///   contracts, and to IB if IB is its broker, whose data client gives their definitions
+    ///   (`option_definitions`).
+    fn of(
+        instrument_ids: &[InstrumentId],
+        custom: &[CustomSeries],
+        options: &[OptionSeries],
+    ) -> Self {
         let mut routes = Self::default();
         for &id in instrument_ids {
             let row = Row::of(id.venue);
@@ -950,6 +983,17 @@ impl LiveRoutes {
                 routes.custom.push(source);
             }
         }
+
+        for series in options {
+            let row = Row::of(series.underlying().venue);
+            if row.live_data == LiveDataSource::Lse {
+                routes.lse_options.push(series.clone());
+            }
+
+            if row.broker == Some(Broker::Ib) {
+                routes.ib_options.push(series.clone());
+            }
+        }
         routes
     }
 
@@ -968,6 +1012,8 @@ impl LiveRoutes {
             ib: ib_ids,
             ib_data_venues,
             custom,
+            lse_options,
+            ib_options,
         } = self;
         let ctrader = ctrader_brokers_present(&ctrader_ids)
             .into_iter()
@@ -982,31 +1028,21 @@ impl LiveRoutes {
             connection.check_account().await?;
             clients.push(ctrader_clients(connection, ids));
         }
-        if !lse_ids.is_empty() || custom.contains(&LiveDataSource::Lse) {
-            clients.push(lse::live_clients(&lse_ids));
+
+        if !lse_ids.is_empty() || custom.contains(&LiveDataSource::Lse) || !lse_options.is_empty() {
+            clients.push(lse::live_clients(&lse_ids, &lse_options));
         }
-        if !ib_ids.is_empty() {
+
+        if !ib_ids.is_empty() || !ib_options.is_empty() {
             let account = venues.ib.account.as_ref().context(
-                "the strategy trades IB instruments: give the IB account \
-                 (--account or NAUTILUS_IB_ACCOUNT_ID)",
+                "the strategy trades IB instruments or reads option series, whose definitions \
+                 IB's client gives: give the IB account (--account or NAUTILUS_IB_ACCOUNT_ID)",
             )?;
-            let ib = ib::clients(account, venues.ib.client_id, &ib_ids).await?;
+            let ib = ib::clients(account, venues.ib.client_id, &ib_ids, &ib_options).await?;
             clients.push(ib.into_node_clients(&ib_data_venues));
         }
         Ok(clients)
     }
-}
-
-/// Refuses the option series of `requirements`: a live run reads none yet, as only a catalog fill,
-/// a backtest and a dataset run do.
-fn refuse_options(requirements: &DataRequirements) -> anyhow::Result<()> {
-    if let Some(series) = requirements.options.first() {
-        anyhow::bail!(
-            "a live run reads no option series yet, and the strategy reads {series}: only a \
-             catalog fill, a backtest and a dataset run read one"
-        );
-    }
-    Ok(())
 }
 
 /// Returns the slices of the contracts of each option series of `requirements` over `[start,
@@ -1050,15 +1086,18 @@ pub(crate) async fn option_slices(
 ///
 /// Every series the run subscribes to is checked against its venue's live data (`streams`,
 /// `streams_custom`) before anything connects. Otherwise the client would log the subscription
-/// and the run would go deaf. OKX's clients are set up once its account trades each instrument at
+/// and the run would go deaf. An option series' contracts are subscribed as its sets change, on
+/// its venue's live data client, which is told the series' underlyings (`lse::live_clients`),
+/// and their definitions are asked of `option_definitions`' client, checked before anything
+/// connects too. OKX's clients are set up once its account trades each instrument at
 /// the leverage that its definition in `catalog` holds. IB's clients trade the IB account of
 /// `venues`.
 ///
 /// # Errors
 ///
 /// Returns an error if:
-/// - `requirements` reads an option series, which a live run does not read yet, before anything
-///   connects.
+/// - An option series' definitions cannot be asked of its venue's live definitions source
+///   (`option_definitions`), before anything connects.
 /// - `requirements` reads a series that its venue's live data does not stream, or a custom series
 ///   that its type's does not (see `streams`, `streams_custom`). The error names it and comes
 ///   before anything connects.
@@ -1075,14 +1114,17 @@ pub(crate) async fn live_clients(
     venues: &LiveVenueArgs,
     catalog: &Path,
 ) -> anyhow::Result<Vec<Clients>> {
-    refuse_options(requirements)?;
+    for series in &requirements.options {
+        option_definitions(series)?;
+    }
+
     for series in requirements.catalog_series() {
         streams(&series)?;
     }
     for series in &requirements.custom {
         streams_custom(series)?;
     }
-    LiveRoutes::of(instrument_ids, &requirements.custom)
+    LiveRoutes::of(instrument_ids, &requirements.custom, &requirements.options)
         .clients(venues, catalog)
         .await
 }
@@ -1233,7 +1275,7 @@ mod tests {
             ])
         };
 
-        let routes = LiveRoutes::of(&requirements.instrument_ids(), &requirements.custom);
+        let routes = LiveRoutes::of(&requirements.instrument_ids(), &requirements.custom, &[]);
 
         assert_eq!(
             routes.ctrader,
@@ -1538,12 +1580,41 @@ mod tests {
         .unwrap()
     }
 
-    /// The refusal comes before IB's, which a run trading an IB instrument meets without an
-    /// account.
+    /// IB's client gives an option series' definitions live (`option_definitions`), so a run
+    /// reading one needs the IB account though it trades no IB instrument.
     #[tokio::test]
-    async fn a_live_run_of_an_option_series_is_refused_naming_it_before_anything_connects() {
+    async fn a_live_run_of_an_option_series_needs_the_ib_account_before_anything_connects() {
         let requirements = DataRequirements {
             options: vec![gold_options()],
+            ..ticks(&[])
+        };
+
+        let Err(e) = live_clients(&requirements, &[], &live_args(), Path::new("catalog")).await
+        else {
+            panic!("set up the clients of a run reading an option series with no IB account");
+        };
+
+        let err = e.to_string();
+        assert!(
+            err.contains("option series") && err.contains("--account"),
+            "{err}"
+        );
+    }
+
+    /// IB's adapter loads a future's option chain on the future's exchange, which a GLBX id does
+    /// not give (`ib::option_definitions`).
+    #[tokio::test]
+    async fn a_live_run_of_options_on_a_product_whose_ib_exchange_is_unknown_is_refused_naming_it()
+    {
+        let es = OptionSeries::new(
+            NautilusDataType::TradeTick,
+            InstrumentId::from("ESH27.GLBX"),
+            vec![OptionProduct::new("ES").unwrap()],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+        let requirements = DataRequirements {
+            options: vec![es.clone()],
             ..ticks(&[])
         };
 
@@ -1555,13 +1626,43 @@ mod tests {
         )
         .await
         else {
-            panic!("set up the clients of a run reading an option series");
+            panic!("set up the clients of a run reading ES's options");
         };
 
         let err = e.to_string();
         assert!(
-            err.contains(&gold_options().to_string()) && !err.contains("--account"),
+            err.contains(&es.to_string()) && err.contains("GC") && !err.contains("--account"),
             "{err}"
+        );
+    }
+
+    /// An option series streams from its venue's live data client, LSE's, told its underlying,
+    /// and loads its definitions from IB's, its broker's.
+    #[rstest]
+    fn an_option_series_routes_to_its_live_data_and_definitions_clients() {
+        let routes = LiveRoutes::of(&[], &[], &[gold_options()]);
+
+        assert_eq!(
+            routes,
+            LiveRoutes {
+                lse_options: vec![gold_options()],
+                ib_options: vec![gold_options()],
+                ..LiveRoutes::default()
+            }
+        );
+        let lse = lse::live_clients(&[], &[gold_options()]);
+        let config = lse
+            .data_config
+            .as_any()
+            .downcast_ref::<LseDataClientConfig>()
+            .unwrap();
+        assert_eq!(config.option_underlyings, [InstrumentId::from("GC.GLBX")]);
+        assert_eq!(
+            lse.data_routing,
+            RoutingConfig {
+                default: false,
+                venues: Some(vec!["GLBX".to_string()])
+            }
         );
     }
 
@@ -2660,6 +2761,7 @@ mod tests {
                 InstrumentId::from("XAUUSD.ICMARKETS"),
             ],
             &[],
+            &[],
         );
 
         assert_eq!(
@@ -2681,6 +2783,8 @@ mod tests {
                 ],
                 ib_data_venues: vec![Venue::new("IBIS")],
                 custom: vec![],
+                lse_options: vec![],
+                ib_options: vec![],
             }
         );
     }
@@ -2694,6 +2798,7 @@ mod tests {
                 lse_rows("bond_yields", "US02Y"),
                 signal(),
             ],
+            &[],
         );
 
         assert_eq!(
@@ -2710,7 +2815,7 @@ mod tests {
     #[tokio::test]
     async fn a_run_reading_a_custom_series_alone_has_lse_s_client_on_its_node_streaming_no_instrument()
      {
-        let routes = LiveRoutes::of(&[], &[lse_rows("bond_yields", "US10Y")]);
+        let routes = LiveRoutes::of(&[], &[lse_rows("bond_yields", "US10Y")], &[]);
 
         let clients = routes
             .clients(&live_args(), Path::new("catalog"))
@@ -2754,7 +2859,7 @@ mod tests {
         #[case] ids: &[&str],
         #[case] venue: &str,
     ) {
-        let clients = lse::live_clients(&instrument_ids(ids));
+        let clients = lse::live_clients(&instrument_ids(ids), &[]);
 
         assert_eq!(clients.data_factory.name(), "LSE");
         assert!(clients.exec.is_none());
@@ -2783,8 +2888,8 @@ mod tests {
 
     /// LSE's has the test keys, and IB's uses a gateway that is not started.
     fn lse_and_ib_clients(ids: &[InstrumentId]) -> Vec<Clients> {
-        let routes = LiveRoutes::of(ids, &[]);
-        let mut lse = lse::live_clients(&routes.lse);
+        let routes = LiveRoutes::of(ids, &[], &[]);
+        let mut lse = lse::live_clients(&routes.lse, &[]);
         let streamed = lse
             .data_config
             .as_any()
@@ -2952,7 +3057,7 @@ mod tests {
             live_definitions_client(InstrumentId::from(id).venue),
             ClientId::from(client)
         );
-        let lse = lse::live_clients(&[InstrumentId::from("GOLD-FUTURES.LSEDGE")]);
+        let lse = lse::live_clients(&[InstrumentId::from("GOLD-FUTURES.LSEDGE")], &[]);
         assert_eq!(lse.data_factory.name(), "LSE");
     }
 

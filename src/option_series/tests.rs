@@ -432,3 +432,360 @@ fn a_roots_options_on_a_contract_of_any_month_are_read() {
         ids(&["OGU26 C3700.GLBX", "OGV26 P3700.GLBX"])
     );
 }
+
+/// The live rotator on a strategy whose clock the test moves, its data commands saved as the data
+/// engine would take them. The contracts it reads are put in the cache as a definitions client's
+/// answer puts them there, stamped when the client loaded them, as IB's adapter stamps them.
+mod live {
+    use std::{cell::RefCell, rc::Rc};
+
+    use nautilus_common::{
+        actor::{DataActor, DataActorNative},
+        cache::Cache,
+        clock::{Clock, VirtualClock},
+        messages::data::{DataCommand, DataResponseEnvelope, RequestCommand},
+        msgbus::{
+            self, MessagingSwitchboard,
+            stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
+        },
+        timer::{TimeEvent, TimeEventCallback},
+    };
+    use nautilus_core::UUID4;
+    use nautilus_model::identifiers::{ClientId, StrategyId, TraderId, Venue};
+    use nautilus_portfolio::portfolio::Portfolio;
+    use nautilus_trading::{
+        nautilus_strategy,
+        strategy::{StrategyConfig, StrategyCore},
+    };
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct Probe {
+        core: StrategyCore,
+    }
+
+    nautilus_strategy!(Probe);
+
+    impl DataActor for Probe {}
+
+    struct Run {
+        probe: Probe,
+        clock: Rc<RefCell<VirtualClock>>,
+        sent: TypedIntoMessageSavingHandler<DataCommand>,
+    }
+
+    impl Run {
+        fn at(now: &str) -> Self {
+            let (handler, sent) = get_typed_into_message_saving_handler::<DataCommand>(None);
+            msgbus::register_data_command_endpoint(
+                MessagingSwitchboard::data_engine_queue_execute(),
+                handler,
+            );
+            let mut probe = Probe {
+                core: StrategyCore::new(StrategyConfig {
+                    strategy_id: Some(StrategyId::from("PROBE-001")),
+                    order_id_tag: Some("001".to_string()),
+                    ..Default::default()
+                }),
+            };
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
+            clock
+                .borrow_mut()
+                .advance_time(UnixNanos::from(super::at(now)), true);
+            clock
+                .borrow_mut()
+                .register_default_handler(TimeEventCallback::from(|_: TimeEvent| {}));
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            let portfolio = Rc::new(RefCell::new(Portfolio::new(
+                clock.clone(),
+                cache.clone(),
+                None,
+            )));
+            probe
+                .core
+                .register(TraderId::from("HELIX-001"), clock.clone(), cache, portfolio)
+                .unwrap();
+            Self { probe, clock, sent }
+        }
+
+        /// Puts `contracts` in the cache, each loaded now, as a definitions client's answer does.
+        fn answer(&self, contracts: &[OptionContract]) {
+            let now = UnixNanos::from(self.probe.clock().utc_now());
+            let cache = self.probe.cache_rc();
+            for contract in contracts {
+                cache
+                    .borrow_mut()
+                    .add_instrument(InstrumentAny::OptionContract(OptionContract {
+                        ts_event: now,
+                        ts_init: now,
+                        ..contract.clone()
+                    }))
+                    .unwrap();
+            }
+        }
+
+        /// Moves the clock to `time` an hour at a time, handing the rotator each alert on the way,
+        /// and returns the rotations it made. An alert set while the clock moves fires at a later
+        /// step, as the clock returns the alerts set before it moved alone.
+        fn until(&mut self, rotator: &Rotator, time: &str) -> Vec<Rotation> {
+            let end = super::at(time);
+            let mut rotations = Vec::new();
+            let mut now = self.probe.clock().utc_now();
+            while now < end {
+                now = (now + SignedDuration::from_hours(1)).min(end);
+                let events = self
+                    .clock
+                    .borrow_mut()
+                    .advance_time(UnixNanos::from(now), true);
+
+                for event in events {
+                    rotations.extend(rotator.on_time_event(&mut self.probe, &event).unwrap());
+                }
+            }
+            rotations
+        }
+
+        /// The definitions requests sent: their venue, client and params.
+        fn requests(&self) -> Vec<(Option<Venue>, Option<ClientId>, Value)> {
+            self.sent
+                .get_messages()
+                .into_iter()
+                .map(|command| match command {
+                    DataCommand::Request(RequestCommand::Instruments(request)) => (
+                        request.venue,
+                        request.client_id,
+                        serde_json::to_value(request.params.unwrap()).unwrap(),
+                    ),
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect()
+        }
+
+        fn request_ids(&self) -> Vec<UUID4> {
+            self.sent
+                .get_messages()
+                .into_iter()
+                .map(|command| match command {
+                    DataCommand::Request(RequestCommand::Instruments(request)) => {
+                        request.request_id
+                    }
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect()
+        }
+    }
+
+    fn answered(id: UUID4, failure: Option<&str>) -> DataResponseEnvelope {
+        DataResponseEnvelope::terminal(id, failure.map(ToString::to_string))
+    }
+
+    fn gold_but_the_late_strike() -> Vec<OptionContract> {
+        gold()
+            .into_iter()
+            .filter(|contract| contract.id != InstrumentId::from("OGG27 C3800.GLBX"))
+            .collect()
+    }
+
+    /// A January strike the client lists late, on the evening of 14 December.
+    fn january_late_strike() -> OptionContract {
+        option("OGF27 C3800.GLBX", "GCG27", OGF27, LATE)
+    }
+
+    /// Each series' chain is asked of IB's client, the broker of GLBX, as IB's adapter loads it
+    /// (`venues::ib::option_definitions`): GC's continuous future on COMEX, its options over 105
+    /// days, three of 35 for two expiries, and asked of the client rather than the catalog
+    /// (`force_instrument_update`).
+    #[rstest]
+    fn a_live_rotator_asks_ib_s_client_for_each_series_chain_and_a_replayed_one_asks_nothing() {
+        let gold = series("GC.GLBX", &["OG", "OG1"], 2);
+        let mut run = Run::at("2026-12-14T12:00:00Z");
+
+        let replayed = Rotator::replayed(vec![gold.clone()])
+            .request(&mut run.probe)
+            .unwrap();
+        let live = Rotator::live(vec![gold.clone(), gold])
+            .request(&mut run.probe)
+            .unwrap();
+
+        assert!(!replayed);
+        assert!(live);
+        let [(venue, client, params)] = <[_; 1]>::try_from(run.requests()).unwrap();
+        assert_eq!(
+            (venue, client),
+            (Some(Venue::new("GLBX")), Some(ClientId::from("IB")))
+        );
+        let chain = &params["ib_contracts"][0];
+        assert_eq!(
+            [
+                &chain["secType"],
+                &chain["symbol"],
+                &chain["exchange"],
+                &chain["build_options_chain"],
+                &chain["min_expiry_days"],
+                &chain["max_expiry_days"],
+                &params["force_instrument_update"],
+            ],
+            [
+                &json!("CONTFUT"),
+                &json!("GC"),
+                &json!("COMEX"),
+                &json!(true),
+                &json!(0),
+                &json!(105),
+                &json!(true),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn the_start_waits_for_the_last_answer_and_a_failed_one_is_refused_naming_its_reason() {
+        let rotator = Rotator::live(vec![
+            series("GC.GLBX", &["OG"], 1),
+            series("GC.GLBX", &["OG1"], 1),
+        ]);
+        let mut run = Run::at("2026-12-14T12:00:00Z");
+        rotator.request(&mut run.probe).unwrap();
+        let [first, second] = <[UUID4; 2]>::try_from(run.request_ids()).unwrap();
+
+        let other = rotator.answered(&answered(UUID4::new(), None)).unwrap();
+        let one = rotator.answered(&answered(first, None)).unwrap();
+        let failed = rotator
+            .answered(&answered(second, Some("IB is not connected")))
+            .unwrap_err()
+            .to_string();
+        let both = Rotator::live(vec![series("GC.GLBX", &["OG"], 1)]);
+        both.request(&mut run.probe).unwrap();
+        let last = *run.request_ids().last().unwrap();
+
+        assert!(!other && !one);
+        let weeklies = series("GC.GLBX", &["OG1"], 1).to_string();
+        assert!(
+            failed.contains("IB is not connected") && failed.contains(&weeklies),
+            "{failed}"
+        );
+        assert!(both.answered(&answered(last, None)).unwrap());
+    }
+
+    /// The client lists every contract at the start with no time of its listing, so each counts
+    /// from the latest refresh: the late strike, listed at 09:00 that day, is in the set at a start
+    /// at noon, where a backtest counts it from the next refresh.
+    #[rstest]
+    fn at_the_start_every_contract_the_client_lists_counts_from_the_latest_refresh() {
+        let rotator = Rotator::live(vec![series("GC.GLBX", &["OG"], 2)]);
+        let mut run = Run::at("2026-12-15T12:00:00Z");
+        run.answer(&gold());
+
+        let rotation = rotator
+            .start(&mut run.probe, at("2026-12-15T12:00:00Z"))
+            .unwrap();
+
+        let [change] = <[SetChange; 1]>::try_from(rotation.changes.clone()).unwrap();
+        assert_eq!(
+            change.joined,
+            ids(&[
+                "OGF27 C3700.GLBX",
+                "OGF27 P3700.GLBX",
+                "OGG27 C3700.GLBX",
+                "OGG27 C3800.GLBX"
+            ])
+        );
+        let joined: Vec<InstrumentId> = rotation.joined().iter().map(|(_, id)| *id).collect();
+        assert!(
+            joined.contains(&InstrumentId::from("GCG27.GLBX"))
+                && joined.contains(&InstrumentId::from("GCJ27.GLBX")),
+            "{joined:?}"
+        );
+    }
+
+    /// From a start on 14 December the rotator asks for the definitions 15 minutes before each
+    /// midnight. A January strike the client lists in answer to the request before the 15th joins
+    /// at that midnight, and OG's January options leave as they expire, as a backtest's set
+    /// does over definitions known when the client listed them.
+    #[rstest]
+    fn a_strike_listed_before_a_refresh_joins_at_it_and_an_expiry_rotates_as_a_backtest_does() {
+        let gold = series("GC.GLBX", &["OG"], 1);
+        let rotator = Rotator::live(vec![gold.clone()]);
+        let mut run = Run::at("2026-12-14T12:00:00Z");
+        run.answer(&gold_but_the_late_strike());
+        rotator
+            .start(&mut run.probe, at("2026-12-14T12:00:00Z"))
+            .unwrap();
+        let mut rotations = run.until(&rotator, "2026-12-14T23:45:00Z");
+        assert_eq!(run.requests().len(), 1, "the refresh's request at 23:45");
+        run.answer(&[january_late_strike()]);
+        let listed = UnixNanos::from(run.probe.clock().utc_now());
+
+        rotations.extend(run.until(&rotator, "2026-12-29T00:00:00Z"));
+
+        let changed: Vec<(Timestamp, BTreeSet<InstrumentId>, BTreeSet<InstrumentId>)> = rotations
+            .iter()
+            .flat_map(|rotation| {
+                rotation
+                    .changes
+                    .iter()
+                    .map(|change| (rotation.time, change.joined.clone(), change.left.clone()))
+            })
+            .collect();
+        assert_eq!(
+            changed,
+            [
+                (
+                    at("2026-12-15T00:00:00Z"),
+                    ids(&["OGF27 C3800.GLBX"]),
+                    ids(&[])
+                ),
+                (
+                    at(OGF27),
+                    ids(&["OGG27 C3700.GLBX"]),
+                    ids(&["OGF27 C3700.GLBX", "OGF27 P3700.GLBX", "OGF27 C3800.GLBX"])
+                ),
+            ]
+        );
+        let mut backtest = gold_but_the_late_strike();
+        backtest.push(OptionContract {
+            ts_init: listed,
+            ..january_late_strike()
+        });
+
+        for rotation in &rotations {
+            for change in &rotation.changes {
+                assert_eq!(change.set, set_at(&gold, &backtest, rotation.time));
+            }
+        }
+        assert_eq!(run.requests().len(), 15, "a request before each midnight");
+    }
+
+    /// A weekly is listed only some weeks: a product the client lists no contract of now is
+    /// passed over until it is, but a series of which it lists none reads nothing and is refused.
+    #[rstest]
+    #[case::one_product_unlisted(&["OG", "OG2"], None)]
+    #[case::every_product_unlisted(&["OG2", "OG3"], Some("no contract of its products"))]
+    fn at_the_start_a_series_the_client_lists_none_of_is_refused(
+        #[case] products: &[&str],
+        #[case] refused: Option<&str>,
+    ) {
+        let named = series("GC.GLBX", products, 1);
+        let rotator = Rotator::live(vec![named.clone()]);
+        let mut run = Run::at("2026-12-14T12:00:00Z");
+        run.answer(&gold());
+
+        let started = rotator.start(&mut run.probe, at("2026-12-14T12:00:00Z"));
+
+        match (started, refused) {
+            (Ok(rotation), None) => assert_eq!(
+                *rotation.changes[0].set.members(),
+                ids(&["OGF27 C3700.GLBX", "OGF27 P3700.GLBX"])
+            ),
+            (Err(e), Some(refused)) => {
+                let err = format!("{e:#}");
+                assert!(
+                    err.contains(&named.to_string()) && err.contains(refused),
+                    "{err}"
+                );
+            }
+            (started, refused) => panic!("{started:?} for {refused:?}"),
+        }
+    }
+}

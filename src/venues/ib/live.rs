@@ -2,11 +2,18 @@
 //!
 //! This module provides `nautilus_interactive_brokers`' data and execution client factories and
 //! configs, on the gateway for the account's trading mode (`IbGateway`). It also defines what the
-//! data client streams (`streams`) and the IB flags of the live command (`IbLiveArgs`).
+//! data client streams (`streams`), how it is asked for an option series' definitions
+//! (`option_definitions`), and the IB flags of the live command (`IbLiveArgs`).
 
+use std::collections::HashMap;
+
+use anyhow::Context;
 use clap::Args;
+use ibapi::contracts::{Contract, Currency, Exchange, SecurityType, Symbol};
 use jiff::SignedDuration;
+use nautilus_core::Params;
 use nautilus_interactive_brokers::{
+    common::{contracts::ConfiguredContract, symbology::Symbology},
     config::{
         InteractiveBrokersDataClientConfig, InteractiveBrokersExecutionClientConfig,
         InteractiveBrokersInstrumentProviderConfig,
@@ -18,14 +25,16 @@ use nautilus_live::config::RoutingConfig;
 use nautilus_model::{
     data::{BarSpecification, BarType, NautilusDataType},
     enums::{AggregationSource, BarAggregation, BookType, PriceType},
-    identifiers::{InstrumentId, Venue},
+    identifiers::{InstrumentId, Venue, futures::parse_futures_symbol},
 };
+use serde_json::json;
 
 use super::{
     BAR_PRICES, CURRENCY_PAIR_VENUES, FOREX_VENUE, IbAccount, IbGateway, data_client_config,
 };
 use crate::{
     live::node::{Clients, ExecClient},
+    option_series::OptionSeries,
     strategy::requirements::{CatalogSeries, TickSeries},
     venues::BookFormat,
 };
@@ -58,20 +67,27 @@ pub(crate) async fn clients(
     account: &IbAccount,
     client_id: i32,
     instrument_ids: &[InstrumentId],
+    options: &[OptionSeries],
 ) -> anyhow::Result<IbClients> {
     anyhow::ensure!(
         client_id % 1000 != 0,
         "client id {client_id} is a multiple of 1000, which the IB execution client rejects"
     );
     let gateway = IbGateway::of_account(account, client_id).await?;
-    Ok(configs(&gateway, account, instrument_ids))
+    Ok(configs(&gateway, account, instrument_ids, options))
 }
 
 // The data client is the one history uses (`data_client_config`), so its bars are those
 // `fill-catalog` stores, quotes come tick by tick (`batch_quotes: false`, and the adapter falls
 // back to `reqMktData` where IB refuses them), and data and exec share `gateway`'s client id, so
-// they use one connection.
-fn configs(gateway: &IbGateway, account: &IbAccount, instrument_ids: &[InstrumentId]) -> IbClients {
+// they use one connection. It writes the contracts of `options`' chains under their venues
+// (`option_venues`).
+fn configs(
+    gateway: &IbGateway,
+    account: &IbAccount,
+    instrument_ids: &[InstrumentId],
+    options: &[OptionSeries],
+) -> IbClients {
     let instrument_provider = InteractiveBrokersInstrumentProviderConfig {
         load_ids: instrument_ids.iter().copied().collect(),
         ..Default::default()
@@ -79,7 +95,10 @@ fn configs(gateway: &IbGateway, account: &IbAccount, instrument_ids: &[Instrumen
     IbClients {
         data: InteractiveBrokersDataClientConfig {
             batch_quotes: false,
-            instrument_provider: instrument_provider.clone(),
+            instrument_provider: InteractiveBrokersInstrumentProviderConfig {
+                symbol_to_mic_venue: option_venues(options),
+                ..instrument_provider.clone()
+            },
             ..data_client_config(gateway.clone())
         },
         exec: InteractiveBrokersExecutionClientConfig {
@@ -116,6 +135,114 @@ impl IbClients {
             }),
         }
     }
+}
+
+/// The IB exchange of each CME Group futures product whose options an option series on `GLBX` may
+/// read, by its product code, as IB lists the product: the exchange IB's adapter asks for the
+/// future's option chain on (`load_contract_spec`, `fetch_option_chain_by_range`), which a
+/// `GLBX` id does not give. GC's options loaded on COMEX on the paper gateway (28 November 2026).
+const GLBX_EXCHANGES: [(&str, &str); 1] = [("GC", "COMEX")];
+
+/// The days of expiries an option series' chain is loaded over, an expiry and one more each, so
+/// that the next expiry is listed by the time the front one ends: a CME and an OPRA product list
+/// an expiry at least monthly within that span. A product expiring less often holds fewer
+/// expiries live than a backtest's set, which reads every definition the catalog holds.
+const DAYS_AN_EXPIRY: u32 = 35;
+
+/// Returns the params of the definitions request of `series`' contracts to Nautilus' IB data
+/// client (`request_instruments`): the series' underlying as the contract IB's adapter loads the
+/// option chain of (`ib_contracts`, `build_options_chain`), over the next `DAYS_AN_EXPIRY` days
+/// an expiry and one more, and `force_instrument_update`, so that the data engine asks the client
+/// rather than a catalog (`dispatch_instruments_request`).
+///
+/// A futures root (`GC.GLBX`) is IB's continuous future, whose chain IB's adapter loads on every
+/// dated contract of the root: each option sits on its own (`OGF27 C3700` on `GCG27`). A dated
+/// future (`GCG27.GLBX`) is that future, on its product's exchange (`GLBX_EXCHANGES`). An `OPRA`
+/// underlying is a stock on SMART.
+///
+/// The adapter answers with every option of the underlying's symbol it holds, each under the
+/// venue `option_venues` names, and caches what it loaded: asked again, it asks IB for each
+/// expiry anew and adds the strikes listed since (`fetch_option_chain_by_range`).
+///
+/// # Errors
+///
+/// Returns an error if the underlying is on `GLBX` and its product is not one of
+/// `GLBX_EXCHANGES`, or on any venue but `GLBX` and `OPRA`.
+pub(crate) fn option_definitions(series: &OptionSeries) -> anyhow::Result<Params> {
+    let underlying = series.underlying();
+    let contract = match underlying.venue.as_str() {
+        "GLBX" if series.cache_underlying().is_none() => Contract {
+            security_type: SecurityType::ContinuousFuture,
+            symbol: Symbol::from(underlying.symbol.as_str()),
+            exchange: Exchange::from(glbx_exchange(series, underlying.symbol.as_str())?),
+            currency: Currency::from("USD"),
+            ..Default::default()
+        },
+        "GLBX" => {
+            let product = parse_futures_symbol(underlying.symbol.as_str())
+                .map(|future| future.root)
+                .with_context(|| {
+                    format!("{series}: {underlying} is no futures contract IB lists options on")
+                })?;
+            let exchange = glbx_exchange(series, product)?;
+            Symbology::new(InteractiveBrokersInstrumentProviderConfig::default().symbology_method)
+                .contract(underlying, Some(exchange))?
+        }
+        "OPRA" => Contract {
+            security_type: SecurityType::Stock,
+            symbol: Symbol::from(underlying.symbol.as_str()),
+            exchange: Exchange::from("SMART"),
+            currency: Currency::from("USD"),
+            ..Default::default()
+        },
+        venue => anyhow::bail!("{series}: IB's client loads no options under {venue}"),
+    };
+    let chain = ConfiguredContract {
+        build_options_chain: Some(true),
+        min_expiry_days: Some(0),
+        max_expiry_days: Some(DAYS_AN_EXPIRY * (u32::try_from(series.expiries().get())? + 1)),
+        ..ConfiguredContract::from(contract)
+    };
+    Ok(Params::new(
+        [
+            ("ib_contracts".to_string(), json!([chain.to_json_value()])),
+            ("force_instrument_update".to_string(), json!(true)),
+        ]
+        .into(),
+    ))
+}
+
+fn glbx_exchange(series: &OptionSeries, product: &str) -> anyhow::Result<&'static str> {
+    GLBX_EXCHANGES
+        .iter()
+        .find_map(|&(of, exchange)| (of == product).then_some(exchange))
+        .with_context(|| {
+            format!(
+                "{series}: IB's exchange of {product}'s options is not known to helix, which knows \
+                 those of {}",
+                GLBX_EXCHANGES.map(|(product, _)| product).join(", ")
+            )
+        })
+}
+
+/// The venue IB's adapter writes each option series' contracts under, by the IB symbol of their
+/// underlying (`symbol_to_mic_venue`): the series' own, as Databento's decoder writes them.
+///
+/// IB's adapter names an option chain's contracts after their exchange (COMEX, SMART) unless the
+/// map names their symbol's venue (`determine_venue_from_contract`). A future of a root's chain
+/// is written under it too.
+#[must_use]
+pub fn option_venues(options: &[OptionSeries]) -> HashMap<String, String> {
+    options
+        .iter()
+        .map(|series| {
+            let underlying = series.underlying();
+            let symbol = parse_futures_symbol(underlying.symbol.as_str())
+                .filter(|_| underlying.venue.as_str() == "GLBX")
+                .map_or(underlying.symbol.as_str(), |future| future.root);
+            (symbol.to_string(), underlying.venue.to_string())
+        })
+        .collect()
 }
 
 /// IB's book as Nautilus' IB data client streams it (`venues::book_format`).
@@ -244,11 +371,14 @@ pub(in crate::venues) fn offline_clients(instrument_ids: &[InstrumentId]) -> IbC
         port: 4002,
         client_id: 11,
     };
-    configs(&gateway, &"DU1234567".parse().unwrap(), instrument_ids)
+    configs(&gateway, &"DU1234567".parse().unwrap(), instrument_ids, &[])
 }
 
 #[cfg(test)]
 mod tests {
+    use jiff::Timestamp;
+    use nautilus_databento::loader::DatabentoDataLoader;
+    use nautilus_model::instruments::{InstrumentAny, OptionContract};
     use rstest::rstest;
 
     use super::*;
@@ -275,7 +405,7 @@ mod tests {
     /// `Broker::oms_type` copies that setting.
     #[rstest]
     fn drift_the_execution_client_keeps_positions_as_the_broker_answers() {
-        let clients = configs(&gateway(), &paper(), &[sxr8()]);
+        let clients = configs(&gateway(), &paper(), &[sxr8()], &[]);
 
         let created = created_oms_type(clients.into_node_clients(&[]));
 
@@ -285,7 +415,7 @@ mod tests {
     /// Nautilus makes the first data client on no venue the default and refuses another after it.
     #[rstest]
     fn the_data_client_is_routed_its_venues_and_the_execution_client_takes_every_order() {
-        let ibis = || configs(&gateway(), &paper(), &[sxr8()]);
+        let ibis = || configs(&gateway(), &paper(), &[sxr8()], &[]);
 
         let routed = ibis().into_node_clients(&[Venue::new("IBIS")]);
         let none = ibis().into_node_clients(&[]);
@@ -308,7 +438,7 @@ mod tests {
 
     #[rstest]
     fn the_data_client_takes_the_full_session_and_tick_by_tick_quotes() {
-        let data = configs(&gateway(), &paper(), &[sxr8()]).data;
+        let data = configs(&gateway(), &paper(), &[sxr8()], &[]).data;
         assert!(!data.batch_quotes);
         assert!(!data.use_regular_trading_hours);
         assert_eq!(
@@ -320,7 +450,7 @@ mod tests {
 
     #[rstest]
     fn the_exec_client_trades_the_account_on_the_same_connection() {
-        let exec = configs(&gateway(), &paper(), &[sxr8()]).exec;
+        let exec = configs(&gateway(), &paper(), &[sxr8()], &[]).exec;
         assert_eq!(exec.account_id.as_deref(), Some("DU1234567"));
         assert_eq!(
             (exec.host.as_str(), exec.port, exec.client_id),
@@ -331,9 +461,108 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_a_client_id_ib_reserves_before_starting_the_gateway() {
-        let Err(e) = clients(&paper(), 2000, &[sxr8()]).await else {
+        let Err(e) = clients(&paper(), 2000, &[sxr8()], &[]).await else {
             panic!("started");
         };
         assert!(e.to_string().contains("client id 2000"), "{e}");
+    }
+
+    /// The captured definitions of `id`: IB's and Databento's, from `databento`, as Nautilus' adapters
+    /// give them.
+    ///
+    /// The IB definitions are the adapter's instruments as its option chain loaded them on the
+    /// paper gateway on 28 November 2026 (`load_contract_spec` with `build_options_chain`, GC on
+    /// COMEX and AAPL on SMART, `option_venues` naming GLBX and OPRA); Databento's its definitions
+    /// of 26 November (OGF7 C3700) and 25 November (AAPL's).
+    fn defined(id: &str, databento: &str) -> (OptionContract, OptionContract) {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let ib: Vec<InstrumentAny> = serde_json::from_str(include_str!(
+            "test_data/options_ogf27_c3700_aapl_261218c355.json"
+        ))
+        .unwrap();
+        let databento = DatabentoDataLoader::new(Some(
+            format!("{manifest}/src/venues/databento/publishers.json").into(),
+        ))
+        .unwrap()
+        .load_instruments(
+            std::path::Path::new(&format!(
+                "{manifest}/src/venues/databento/test_data/{databento}"
+            )),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let of = |instruments: &[InstrumentAny]| {
+            instruments
+                .iter()
+                .find_map(|instrument| match instrument {
+                    InstrumentAny::OptionContract(option)
+                        if option.id == InstrumentId::from(id) =>
+                    {
+                        Some(option.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no definition of {id}"))
+        };
+        (of(&ib), of(&databento))
+    }
+
+    /// Pins that the live definitions source of GLBX's and OPRA's options, Nautilus' IB adapter,
+    /// and their history definitions source, its Databento decoder, give an option the id,
+    /// strike, right, underlying and multiplier the option series reads, so that a live set is a
+    /// backtest's. Their activations differ, IB's the expiry less 90 days, and neither is read;
+    /// their expiries are pinned apart. Helix relies on it in `option_series::set_at` live.
+    #[rstest]
+    #[case::og_s_3700_call_of_january("OGF27 C3700.GLBX", "definition_ogf7_c3700.dbn.zst")]
+    #[case::aapl_s_355_call_of_december(
+        "AAPL  261218C00355000.OPRA",
+        "definition_aapl_261218c355.dbn.zst"
+    )]
+    fn drift_ib_and_databento_define_an_option_alike(#[case] id: &str, #[case] databento: &str) {
+        let facts = |option: &OptionContract| {
+            (
+                option.id,
+                option.strike_price,
+                option.option_kind,
+                option.underlying,
+                option.multiplier,
+            )
+        };
+
+        let (ib, databento) = defined(id, databento);
+
+        assert_eq!(facts(&ib), facts(&databento));
+    }
+
+    /// Pins the expiry each source gives an option: one instant on GLBX, and on OPRA IB's the
+    /// close of AAPL's session on SMART, 16:15 New York, a quarter of an hour after Databento's,
+    /// OPRA's last trade at 16:00 (`expiry_timestring_to_unix_nanos` takes a session's end where
+    /// IB gives no last trade time). A live set of an OPRA series rotates that much after a
+    /// backtest's; helix does not translate it (see `option_series`'s README).
+    #[rstest]
+    #[case::og_s_at_one_instant(
+        "OGF27 C3700.GLBX",
+        "definition_ogf7_c3700.dbn.zst",
+        SignedDuration::ZERO
+    )]
+    #[case::aapl_s_at_its_session_s_close_on_ib(
+        "AAPL  261218C00355000.OPRA",
+        "definition_aapl_261218c355.dbn.zst",
+        SignedDuration::from_mins(15)
+    )]
+    fn drift_ib_s_expiry_of_an_option_is_databento_s_or_its_session_s_close(
+        #[case] id: &str,
+        #[case] databento: &str,
+        #[case] later: SignedDuration,
+    ) {
+        let (ib, databento) = defined(id, databento);
+
+        assert_eq!(
+            Timestamp::from(ib.expiration_ns)
+                .duration_since(Timestamp::from(databento.expiration_ns)),
+            later
+        );
     }
 }

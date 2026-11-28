@@ -86,12 +86,12 @@ use nautilus_model::{
     identifiers::{InstrumentId, TradeId},
 };
 
-use super::{TASK_FORCE, TASK_GRACE, precisions, send};
+use super::{TASK_FORCE, TASK_GRACE, expiry, precisions, send};
 use crate::{
     common::{
         consts::LseExchange,
         credential::LseCredential,
-        symbol::{CmeContract, LseInstrument, NasdaqStock},
+        symbol::{CmeContract, CmeOption, LseInstrument, NasdaqStock},
     },
     http::{client::LseHttpClient, listing::CmeListings},
     websocket::exchange::{
@@ -174,11 +174,15 @@ pub(super) struct ExchangeAccess {
 
 /// A contract on an exchange stream.
 ///
-/// The stream names a CME Globex contract by its listing's symbol, and a Nasdaq TotalView stock by
-/// its ticker.
+/// The stream names a CME Globex contract or option by its listing's symbol, and a Nasdaq
+/// TotalView stock by its ticker. An option is looked up by the instant it expires.
 #[derive(Debug, Clone)]
 pub(super) enum ExchangeInstrument {
     Cme(CmeContract),
+    CmeOption {
+        option: CmeOption,
+        expiry: Timestamp,
+    },
     Nasdaq(NasdaqStock),
 }
 
@@ -202,18 +206,51 @@ impl ExchangeInstrument {
         }
     }
 
+    /// Returns the contract or option `id` stands for, at `kind`, an option's expiry read from
+    /// its definition in `cache`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `id` is neither a `GLBX` contract or option nor an `XNAS` stock.
+    /// - `id` is a CME option and `kind` is book depth or deltas: Levels 2 and 3 carry the most
+    ///   traded futures alone (LSE's WebSocket documentation, "Contracts").
+    /// - `id` is a CME option with no definition of an expiry in `cache`.
+    fn subscribed(
+        id: InstrumentId,
+        kind: StreamKind,
+        reference_year: i16,
+        cache: &CacheView,
+    ) -> anyhow::Result<Self> {
+        let LseInstrument::CmeOption(option) =
+            LseInstrument::from_instrument_id(id, reference_year)?
+        else {
+            return Self::of(id, reference_year);
+        };
+        anyhow::ensure!(
+            kind.level() == ExchangeLevel::Mbp1,
+            "LSE's CME stream carries {id}, a CME option, at Level 1 alone, its trades and best bid \
+             and offer: Levels 2 and 3 carry the most traded futures"
+        );
+        Ok(Self::CmeOption {
+            option,
+            expiry: expiry(cache, id)?,
+        })
+    }
+
     fn instrument_id(&self) -> InstrumentId {
         match self {
             Self::Cme(contract) => contract.instrument_id(),
+            Self::CmeOption { option, .. } => option.instrument_id(),
             Self::Nasdaq(stock) => stock.instrument_id(),
         }
     }
 
     // A stock's ticker, which names it on the stream without LSE's catalogue, or none for a CME
-    // contract (see `name`).
+    // contract or option (see `name`).
     fn ticker(&self) -> Option<&str> {
         match self {
-            Self::Cme(_) => None,
+            Self::Cme(_) | Self::CmeOption { .. } => None,
             Self::Nasdaq(stock) => Some(stock.ticker()),
         }
     }
@@ -233,6 +270,9 @@ impl ExchangeInstrument {
     /// - `CmeListings::listing` fails.
     async fn name(&self, listings: &CmeListings, http: &LseHttpClient) -> anyhow::Result<String> {
         match self {
+            Self::CmeOption { option, expiry } => {
+                Ok(listings.option_listing(http, option, *expiry).await?.symbol)
+            }
             Self::Cme(contract) => {
                 let listing = listings.listing(http, contract).await?;
                 if listing.delisted_date.is_some() {
@@ -255,6 +295,7 @@ impl Display for ExchangeInstrument {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cme(contract) => Display::fmt(contract, f),
+            Self::CmeOption { option, .. } => Display::fmt(option, f),
             Self::Nasdaq(stock) => Display::fmt(stock, f),
         }
     }
@@ -267,6 +308,8 @@ pub(super) struct ExchangeStreams {
     listings: Arc<CmeListings>,
     url: String,
     streamed: Vec<ExchangeInstrument>,
+    /// The option underlyings whose options the stream carries as they are subscribed.
+    options: Vec<InstrumentId>,
     clients: AHashMap<ExchangeLevel, ExchangeStreamClient>,
     names: Arc<AtomicMap<InstrumentId, String>>,
     subscribed: SubscribedByName,
@@ -309,6 +352,7 @@ impl ExchangeStreams {
             listings,
             url,
             streamed,
+            options: Vec::new(),
             clients: AHashMap::new(),
             names: Arc::default(),
             subscribed: Arc::default(),
@@ -318,10 +362,37 @@ impl ExchangeStreams {
         })
     }
 
+    /// Returns the streams, carrying too the options of `underlyings` as they are subscribed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an underlying is given and the plan has no key. The error names the
+    /// key's variable and the underlyings.
+    pub(super) fn carrying_options(
+        mut self,
+        underlyings: Vec<InstrumentId>,
+    ) -> anyhow::Result<Self> {
+        if self.access.is_none() && !underlyings.is_empty() {
+            let product = self.exchange.product();
+            anyhow::bail!(
+                "streaming the options of {} needs a {product} key: set {}, or give the config's",
+                underlyings
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                product.api_key_var()
+            );
+        }
+        self.options = underlyings;
+        Ok(self)
+    }
+
     /// Names the streamed contracts as the stream takes them, then connects.
     ///
-    /// It names them all in Level 1's first subscription, which LSE checks. It does nothing if no
-    /// contract is streamed.
+    /// It names them all in Level 1's first subscription, which LSE checks. With no contract but
+    /// option underlyings, Level 1's connection is started and connects with its first option
+    /// subscribed. It does nothing if neither is streamed.
     ///
     /// # Errors
     ///
@@ -331,7 +402,7 @@ impl ExchangeStreams {
     ///
     /// The stream stays closed after an error.
     pub(super) async fn open(&mut self) -> anyhow::Result<()> {
-        if self.streamed.is_empty() {
+        if self.streamed.is_empty() && self.options.is_empty() {
             return Ok(());
         }
         let exchange = self.exchange;
@@ -340,6 +411,11 @@ impl ExchangeStreams {
             self.tasks
                 .start_generation()
                 .map_err(|e| anyhow::anyhow!("reopening the LSE {exchange} tasks: {e}"))?;
+        }
+
+        if self.streamed.is_empty() {
+            self.subscriber(ExchangeLevel::Mbp1)?;
+            return Ok(());
         }
         let access = self.access()?;
         let mut symbols = Vec::new();
@@ -555,18 +631,19 @@ impl ExchangeStreams {
         kind: StreamKind,
         cache: &CacheView,
     ) -> anyhow::Result<()> {
-        // `open` opens Level 1 for the contracts the config streams
+        // `open` opens Level 1 for the contracts and option underlyings the config streams
         if !self.clients.contains_key(&ExchangeLevel::Mbp1) {
             anyhow::bail!(
-                "{id} is not streamed: LSE's {} stream opens only for the contracts of its \
-                 venue the LSE client's config streams (its stream_ids)",
+                "{id} is not streamed: LSE's {} stream opens only for the contracts and option \
+                 underlyings of its venue the LSE client's config streams (its stream_ids and \
+                 option_underlyings)",
                 self.exchange
             );
         }
         let year = Timestamp::from(self.clock.get_time_ns())
             .to_zoned(TimeZone::UTC)
             .year();
-        let instrument = ExchangeInstrument::of(id, year)?;
+        let instrument = ExchangeInstrument::subscribed(id, kind, year, cache)?;
         let (price_precision, _) = precisions(cache, id)?;
         let subscriber = self.subscriber(kind.level())?;
         let reopen = kind.reopens();

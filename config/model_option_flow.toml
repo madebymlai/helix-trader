@@ -6,8 +6,9 @@
 #   cargo run --release -- train model_option_flow --config config/model_option_flow.toml --from ... --to ...
 #   cargo run --release -- backtest model_option_flow --config config/model_option_flow.toml ...
 # A backtest trains nothing: train the retrain times of its span first. A
-# live run reads no option series yet. Every field is described in
-# `src/strategy/README.md`; option series in `src/option_series/README.md`.
+# live run reads the options IB lists and streams their trades from LSE.
+# Every field is described in `src/strategy/README.md`; option series in
+# `src/option_series/README.md`.
 
 # Defaults to MODEL_OPTION_FLOW-001 when left out. The strategy id keys the
 # model's store.

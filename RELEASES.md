@@ -15,6 +15,8 @@ Released on TBD (UTC).
 - Added LSE's aggressor side to the trades of `GLBX` contracts and options and `XNAS` stocks; trades LSE gives no side keep none
 - Added option series to `fill-catalog`: each product's definitions from Databento by parent symbol, then each contract's trades over its slices in the set
 - Added the example strategy `model_option_flow`: gold options' premium signed by side and weighted by Nautilus' delta (`config/model_option_flow.toml`)
+- Added option series to live runs: definitions from IB's option chain at the start and before each refresh, trades from LSE as each contract joins the set
+- Added `option_underlyings` to LSE's client config: an OPRA underlying's chain and a GLBX underlying's options at Level 1, trades with their aggressor side
 
 ### Breaking Changes
 
@@ -23,6 +25,7 @@ Released on TBD (UTC).
 - Changed a model target ATR without `bar_interval` to be refused on a decision interval under one minute; set its `bar_interval`
 - Changed `Backtest` and `DataRequirements` to take `options` and `Series` to have `Options`; set `options: vec![]` where no option series is read
 - Changed `Subscriptions::roll` to take what the option series read, kept on the pre contract; pass `Rotator::reads`, or `&[]` with no option series
+- Changed `Rotator` to be built `replayed` or `live`, its live start waiting on `Rotator::request` and `Rotator::answered`; build it as the run's mode is
 
 ### Fixes
 
@@ -36,6 +39,7 @@ Released on TBD (UTC).
 - Changed `replayed_quotes` to document its batch read as Nautilus' own API rather than a `Temporary` workaround
 - Changed the Nautilus pin to `067cfa2`
 - Added gated live tests filling a day of a CME option's trades and of an option series from LSE, their definitions from Databento
+- Added drift tests of IB's and Databento's definitions of a GLBX and an OPRA option, and a gated test of IB loading GC's option chain under GLBX ids
 
 ### Documentation Updates
 

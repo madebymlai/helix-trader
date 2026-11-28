@@ -809,6 +809,7 @@ fn config(lse: &MockLse) -> LseDataClientConfig {
         cme_calls_per_minute: NonZeroU32::new(6000).unwrap(),
         nasdaq_calls_per_minute: NonZeroU32::new(6000).unwrap(),
         stream_ids: vec![],
+        option_underlyings: vec![],
     }
 }
 
