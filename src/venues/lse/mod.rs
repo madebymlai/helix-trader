@@ -1520,10 +1520,10 @@ mod tests {
         (market.to_string(), instrument.to_string())
     }
 
-    /// Each product is asked of Databento by its parent symbol over the day, Databento's end
-    /// exclusive, and every contract it defines is stored. The set's contracts are filled from
-    /// LSE alone, their definitions answered from the catalog, and OG's put, out of the set, is
-    /// not asked.
+    /// Each product is asked of Databento by its parent symbol a day at a time from the last
+    /// weekday before the window, Tuesday the 24th, Databento's end exclusive, and every contract
+    /// it defines is stored. The set's contracts are filled from LSE alone, their definitions
+    /// answered from the catalog, and OG's put, out of the set, is not asked.
     #[rstest]
     fn an_option_series_fill_stores_its_products_definitions_and_fills_its_set_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1559,16 +1559,20 @@ mod tests {
                     .map(|param| call.param(param).unwrap().to_string())
             })
             .collect();
-        let parent = |symbols: &str| {
-            [
-                symbols,
-                "parent",
-                "1795564800000000000",
-                "1795651200000000000",
-            ]
-            .map(String::from)
+        let parent = |symbols: &str, (start, end): (&str, &str)| {
+            [symbols, "parent", start, end].map(String::from)
         };
-        assert_eq!(definitions, [parent("OG.OPT"), parent("OG3.OPT")]);
+        let the_24th = ("1795478400000000000", "1795564800000000000");
+        let the_25th = ("1795564800000000000", "1795651200000000000");
+        assert_eq!(
+            definitions,
+            [
+                parent("OG.OPT", the_24th),
+                parent("OG.OPT", the_25th),
+                parent("OG3.OPT", the_24th),
+                parent("OG3.OPT", the_25th),
+            ]
+        );
         assert_eq!(
             asked_of_lse(&lse),
             [

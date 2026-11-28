@@ -28,7 +28,8 @@
 //! environment or `.env`. The free LSE key serves the derived series, the bond yield and the
 //! option. It counts exports against its rows a day. CME Group Lite+ serves Level 1 of the CME
 //! contract and options. Databento charges about $0.000001 for the CME definition, $0.000001 for
-//! the CME option's, $0.00014 for OG3's options of a day and $0.000002 for the US option's.
+//! the CME option's, $0.00014 for each day of OG3's options, the day before the window among
+//! them, and $0.000002 for the US option's.
 //!
 //! The test is gated like `okx_demo.rs`, by `NAUTILUS_LSE_RUN=1` in the shell. Run it with:
 //!

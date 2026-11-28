@@ -154,10 +154,11 @@ impl DatabentoHistory {
     ///
     /// Each product is asked by its parent symbol in Databento's parent symbology (`OG.OPT` of
     /// `GLBX.MDP3`, `SPXW.OPT` of `OPRA.PILLAR`), a UTC day of the window an ask, within its
-    /// dataset's end (`within_datasets`). Databento snapshots every listed contract each day, so a
+    /// dataset's end (`within_datasets`). Databento defines every listed contract each weekday, so a
     /// contract is written once, as it is first defined in the window: a contract listed before
-    /// the window from its first day, a strike listed mid-life from its listing. A contract the
-    /// catalog holds is left as stored. Instruments of a product other than option contracts,
+    /// the window from the window's first definitions, a strike listed mid-life from its listing.
+    /// A fill asks from before its own window (`definitions_from`). A contract the catalog holds
+    /// is left as stored. Instruments of a product other than option contracts,
     /// such as its user-defined spreads, are not written.
     ///
     /// Temporary until Nautilus' Databento client answers an instrument request of a parent
@@ -257,6 +258,34 @@ impl DatabentoHistory {
     }
 }
 
+/// Returns the start of the option definitions asked for a window from `start`: midnight UTC of
+/// the last weekday before `start`'s UTC day.
+///
+/// Databento defines every listed contract each weekday: GLBX.MDP3 in its snapshot at midnight
+/// UTC, OPRA.PILLAR as OPRA's session opens (06:30 UTC on 25 November 2026, its captured SPX and
+/// SPXW definitions). A contract counts from the first refresh at or after its definition
+/// (`option_series::REFRESH`, midnight UTC), so the window's own days would define a contract
+/// listed before it too late: on OPRA always, on GLBX from a start past midnight, and on both from
+/// a weekend, which has no snapshot. The last weekday's definitions are stamped before the start's
+/// day, so such a contract counts from the window's start.
+#[must_use]
+pub fn definitions_from(start: Timestamp) -> Timestamp {
+    let mut day = start
+        .to_zoned(TimeZone::UTC)
+        .start_of_day()
+        .expect("a fill's days are within jiff's range");
+
+    loop {
+        day = day
+            .yesterday()
+            .expect("a fill's days are within jiff's range");
+
+        if day.weekday().to_monday_one_offset() <= 5 {
+            return day.timestamp();
+        }
+    }
+}
+
 // `GLBX` instruments sit on `GLBX`, not on their exchanges' MICs, as IB maps them
 fn config(api_key: &str) -> DatabentoDataClientConfig {
     DatabentoDataClientConfig::new(api_key, PathBuf::from(PUBLISHERS), false, true)
@@ -338,10 +367,15 @@ fn within(request: FillRequest, available_end: Timestamp) -> FillRequest {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::identifiers::InstrumentId;
+    use std::num::NonZeroUsize;
+
+    use nautilus_model::{
+        data::NautilusDataType, identifiers::InstrumentId, instruments::OptionContract,
+    };
     use rstest::rstest;
 
     use super::*;
+    use crate::option_series::{self, OptionProduct};
 
     fn ts(s: &str) -> Timestamp {
         s.parse().unwrap()
@@ -439,6 +473,101 @@ mod tests {
         };
         assert_eq!(end_of("GLBX.MDP3", &range).unwrap(), ts(instant));
     }
+
+    /// Databento's definition of `id` in `captured` (`test_data/`), as Nautilus' decoder gives it.
+    fn captured(file: &str, id: &str) -> OptionContract {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        datasets()
+            .unwrap()
+            .load_instruments(
+                std::path::Path::new(&format!("{manifest}/src/venues/databento/test_data/{file}")),
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+            .into_iter()
+            .find_map(|instrument| match instrument {
+                InstrumentAny::OptionContract(contract)
+                    if contract.id == InstrumentId::from(id) =>
+                {
+                    Some(contract)
+                }
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// `contract` as Databento first defines it in an ask from `from`: Databento defines every
+    /// listed contract each weekday at the time of day `contract` was captured at, GLBX.MDP3 in
+    /// its snapshot at midnight UTC, OPRA.PILLAR as OPRA's session opens (06:30 UTC).
+    fn first_defined_from(contract: &OptionContract, from: Timestamp) -> OptionContract {
+        let captured = Timestamp::from(contract.ts_init).to_zoned(TimeZone::UTC);
+        let mut day = from.to_zoned(TimeZone::UTC).date();
+        let stamp = loop {
+            let stamp = day
+                .to_datetime(captured.time())
+                .to_zoned(TimeZone::UTC)
+                .unwrap()
+                .timestamp();
+            let weekday = day.weekday().to_monday_one_offset() <= 5;
+            if weekday && stamp >= from {
+                break stamp;
+            }
+            day = day.tomorrow().unwrap();
+        };
+        let mut defined = contract.clone();
+        defined.ts_event = stamp.into();
+        defined.ts_init = stamp.into();
+        defined
+    }
+
+    /// A contract listed before a window counts from its start, whatever its venue's stamp and
+    /// the window's start: OPRA's definitions are stamped as its session opens, a start past
+    /// midnight misses GLBX's snapshot that day, and a weekend has no snapshot. 25 November 2026
+    /// is a Wednesday.
+    #[rstest]
+    #[case::opra_from_a_midnight(OPRA_SPX, "2026-11-26T00:00:00Z")]
+    #[case::opra_from_mid_day(OPRA_SPX, "2026-11-26T12:00:00Z")]
+    #[case::opra_from_a_weekend(OPRA_SPX, "2026-11-29T00:00:00Z")]
+    #[case::opra_from_a_monday(OPRA_SPX, "2026-11-30T00:00:00Z")]
+    #[case::glbx_from_a_midnight(GLBX_OG3, "2026-11-25T00:00:00Z")]
+    #[case::glbx_from_mid_day(GLBX_OG3, "2026-11-25T12:00:00Z")]
+    #[case::glbx_from_a_weekend(GLBX_OG3, "2026-11-28T12:00:00Z")]
+    fn a_contract_listed_before_a_window_is_defined_in_time_for_its_start(
+        #[case] (file, id, underlying, product): (&str, &str, &str, &str),
+        #[case] start: &str,
+    ) {
+        let start = ts(start);
+        let series = OptionSeries::new(
+            NautilusDataType::TradeTick,
+            InstrumentId::from(underlying),
+            vec![OptionProduct::new(product).unwrap()],
+            NonZeroUsize::MIN,
+        )
+        .unwrap();
+        let defined = first_defined_from(&captured(file, id), definitions_from(start));
+
+        let set = option_series::set_at(&series, &[defined], start);
+
+        assert_eq!(
+            set.members().iter().copied().collect::<Vec<_>>(),
+            [InstrumentId::from(id)]
+        );
+    }
+
+    const OPRA_SPX: (&str, &str, &str, &str) = (
+        "definition_spx_spxw_261218c6000.dbn.zst",
+        "SPX   261218C06000000.OPRA",
+        "SPX.OPRA",
+        "SPX",
+    );
+    const GLBX_OG3: (&str, &str, &str, &str) = (
+        "definition_og3z6_c3700_p3700.dbn.zst",
+        "OG3Z26 C3700.GLBX",
+        "GC.GLBX",
+        "OG3",
+    );
 
     /// GLBX's history comes from LSE, and IB defines XCEC's instruments.
     #[rstest]
