@@ -1,0 +1,100 @@
+https://llm.londonstrategicedge.com/v1
+https://llm.londonstrategicedge.com
+setup
+Setting it up
+address | Address and key
+openai-tools | OpenAI-compatible tools
+claude-code | Claude Code
+kimi-code | Kimi Code
+python | Python
+test | Testing the key
+limits | Limits and errors
+not-available | Not available
+default_model = "lse/glm-5.3-flash"
+[providers.lse]
+type = "openai"
+base_url = "https://llm.londonstrategicedge.com/v1"
+api_key = "sk-lse-..."
+[models."lse/glm-5.3-flash"]
+provider = "lse"
+model = "glm-5.3-flash"
+max_context_size = 1000000
+capabilities = [ "thinking", "image_in", "tool_use" ]
+display_name = "GLM 5.3 Flash"
+reasoning_key = "reasoning_content"
+support_efforts = [ "low", "medium", "high" ]
+default_effort = "high"
+off_effort = "none"
+import sys
+from openai import OpenAI
+client = OpenAI(base_url="https://llm.londonstrategicedge.com/v1", api_key="sk-lse-...")
+reply = client.chat.completions.create(
+    model="glm-5.3-flash",
+    messages=[{"role": "user", "content": "Hello"}],
+)
+sys.stdout.write(reply.choices[0].message.content + "\n")
+import sys
+import anthropic
+client = anthropic.Anthropic(base_url="https://llm.londonstrategicedge.com", api_key="sk-lse-...")
+reply = client.messages.create(
+    model="glm-5.3-flash",
+    max_tokens=4000,
+    messages=[{"role": "user", "content": "Hello"}],
+)
+sys.stdout.write(reply.content[-1].text + "\n")
+curl https://llm.londonstrategicedge.com/v1/chat/completions \
+  -H "Authorization: Bearer sk-lse-..." \
+  -H "Content-Type: application/json" \
+  -d '{"model": "glm-5.3-flash", "messages": [{"role": "user", "content": "Hello"}]}'
+Staff AI key | London Strategic Edge | How to use a London Strategic Edge staff AI key: the address and the key in any tool that accepts an OpenAI or Anthropic API key, answered by GLM 5.3 Flash with high thinking. | /staff-ai
+robots | noindex, nofollow
+Staff AI key
+Your key gives you GLM 5.3 Flash, with high thinking, in any AI tool that accepts an OpenAI or Anthropic API key. Set two things: the address and your key. The model and the thinking are set for you.
+The key is yours alone and begins sk-lse-. It is given to you by the London Strategic Edge team.
+setup
+Setting it up
+address
+Address and key
+Address | For
+Tools with an OpenAI-compatible setting, such as Kimi Code and the OpenAI libraries
+Tools with an Anthropic-compatible setting, such as Claude Code and the Anthropic libraries
+Paste your key where the tool asks for an API key. Any model name works, or leave the tool's own: every request is answered by GLM 5.3 Flash with high thinking.
+openai-tools
+OpenAI-compatible tools
+Choose the provider called OpenAI Compatible, Custom OpenAI or OpenAI API. The name differs from tool to tool.
+Set the base URL to .
+Paste your key as the API key.
+Where a model name is required, enter glm-5.3-flash.
+claude-code
+Claude Code
+Set two variables before starting Claude Code. Its own model names are answered by GLM 5.3 Flash.
+Terminal (macOS and Linux) | export ANTHROPIC_BASE_URL=https://llm.londonstrategicedge.com
+export ANTHROPIC_AUTH_TOKEN=sk-lse-...
+claude
+PowerShell (Windows) | $env:ANTHROPIC_BASE_URL = "https://llm.londonstrategicedge.com"
+$env:ANTHROPIC_AUTH_TOKEN = "sk-lse-..."
+claude
+kimi-code
+Kimi Code
+Add these lines to ~/.kimi-code/config.toml, with your key. The first line goes at the top of the file; if the file already has a default_model line, change that line instead of adding a second. In the editor, choose GLM 5.3 Flash in the model picker; if it is not listed, run Kimi Code: Reset Kimi from the command palette.
+TOML
+python
+Python
+With the OpenAI library (pip install openai):
+Python
+With the Anthropic library (pip install anthropic). The answer begins with the model's thinking; the last block is the reply.
+Python
+test
+Testing the key
+One request from a terminal. A working key answers with a short reply in JSON.
+Terminal
+limits
+Limits and errors
+Each key may use 100 million tokens a day, counted from 00:00 UTC, and run 24 requests at once. Keep your key to yourself. A lost key is replaced, not recovered, and the team can stop a key at any time.
+Status | Meaning
+401 | The key is wrong, or it has been stopped.
+429 | The day's tokens are used, or 24 requests are already running. The answer says which.
+502 | The model could not be reached. Try again.
+not-available
+Not available
+The key serves chat: OpenAI's chat completions and Anthropic's messages, with streaming, tools and images. OpenAI's Responses API, which Codex CLI uses, embeddings, image generation and audio are not available.

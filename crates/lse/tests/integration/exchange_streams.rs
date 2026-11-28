@@ -6,10 +6,11 @@
 //! LSE's documented sessions:
 //!
 //! - Level 1 of ESZ6 on the CME stream (looked up in LSE's catalogue with the CME key) opens with
-//!   the best bid and offer, then a change of them and a trade record's quote and trade, with no
-//!   aggressor side and the record's sequence as its id.
+//!   the best bid and offer, then a change of them and a trade record's quote and trade. The trade
+//!   has the record's aggressor side, a seller who took the bid, and the record's sequence as its
+//!   id.
 //! - Level 1 of NVDA on the Nasdaq stream (taken by its ticker, with LSE's catalogue asked nothing)
-//!   follows the same course.
+//!   follows the same course, its trade a buyer's who took the offer.
 //! - Level 2 of GCZ6 and NVDA opens with the last ten levels a side, then the book after each of
 //!   three changes: the best bid's size is cut, an order joins the best ask, the ninth ask level
 //!   is removed.
@@ -231,16 +232,16 @@ fn made_at_nought(data: Data) -> Data {
     esz26_on_cme,
     esz26(),
     [
-        es_quote(("7569.75", 2), ("7570.00", 11), 1_794_272_217_707_781_000, UnixNanos::default()),
-        es_quote(("7569.50", 18), ("7570.00", 12), 1_794_272_218_208_093_000, UnixNanos::default()),
-        es_quote(("7569.50", 18), ("7570.00", 12), 1_794_272_218_213_015_000, UnixNanos::default()),
+        es_quote(("7012.75", 2), ("7013.25", 1), 1_795_388_645_130_182_942, UnixNanos::default()),
+        es_quote(("7012.75", 1), ("7013.25", 1), 1_795_388_645_202_999_061, UnixNanos::default()),
+        es_quote(("7012.75", 1), ("7013.25", 1), 1_795_388_645_203_315_115, UnixNanos::default()),
         Data::Trade(TradeTick::new(
             InstrumentId::from(ESZ26),
-            Price::from("7570.00"),
+            Price::from("7012.75"),
             Quantity::from(1),
-            AggressorSide::NoAggressor,
-            TradeId::new("556"),
-            UnixNanos::from(1_794_272_218_213_015_000),
+            AggressorSide::Sell,
+            TradeId::new("20542"),
+            UnixNanos::from(1_795_388_645_203_315_115),
             UnixNanos::default(),
         )),
     ],
@@ -260,7 +261,7 @@ fn made_at_nought(data: Data) -> Data {
             InstrumentId::from(NVDA),
             Price::from("211.17"),
             Quantity::from(100),
-            AggressorSide::NoAggressor,
+            AggressorSide::Buy,
             TradeId::new("503"),
             on_the_12th("14:30:00.001862"),
             UnixNanos::default(),
@@ -318,7 +319,7 @@ async fn an_instrument_receives_its_opening_best_bid_and_offer_then_its_quotes_a
     assert_eq!(stream.keys(), [Some(key.to_string())]);
 }
 
-/// Synthetic: LSE's documented session without its record 555. The gap is logged and left, and the
+/// Synthetic: LSE's documented session without its record 20541. The gap is logged and left, and the
 /// trade after it comes.
 #[tokio::test]
 async fn the_records_after_a_gap_come_and_nothing_stands_in_for_those_missed() {
@@ -338,7 +339,7 @@ async fn the_records_after_a_gap_come_and_nothing_stands_in_for_those_missed() {
     let Data::Trade(trade) = next(&mut events).await else {
         panic!("not the trade")
     };
-    assert_eq!(trade.trade_id, TradeId::new("556"));
+    assert_eq!(trade.trade_id, TradeId::new("20542"));
     client.disconnect().await.unwrap();
     assert!(events.try_recv().is_err(), "data beside the trade");
 }

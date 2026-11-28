@@ -533,7 +533,9 @@ impl DataClient for LseDataClient {
         })
     }
 
-    /// Streams the trades of each instrument, with no aggressor side (see `LseStreams`).
+    /// Streams the trades of each instrument (see `LseStreams`): a `GLBX` contract's and an `XNAS`
+    /// stock's with the aggressor side of LSE's record, an `OPRA` contract's with none, as LSE's
+    /// ticks give none.
     ///
     /// Each trade uses the precision of the instrument's definition in the cache. An `OPRA`
     /// contract's trades come through one subscription to its underlying's chain, which covers
@@ -663,10 +665,9 @@ impl DataClient for LseDataClient {
     /// if given (see `answer_rows`).
     ///
     /// An `LSEDGE` series' or `OPRA` contract's trades are its tick slices, with no aggressor side
-    /// because LSE records none there. A `GLBX` option's carry the side LSE's trades export records
-    /// (`parse_trades`). A `GLBX` contract's and an `XNAS` stock's have none, though the export
-    /// records one, as LSE's CME and Nasdaq streams give none live. A request for an index fails
-    /// before LSE is asked, naming the index.
+    /// because LSE records none there. A `GLBX` contract's or option's and an `XNAS` stock's carry
+    /// the side LSE's trades export records (`parse_trades`). A request for an index fails before
+    /// LSE is asked, naming the index.
     ///
     /// # Errors
     ///
@@ -692,10 +693,9 @@ impl DataClient for LseDataClient {
                 LseInstrument::Series(_) | LseInstrument::Opra(_) => {
                     Ok((Rows::TradeSlice, parse_trade_slice))
                 }
-                LseInstrument::Cme(_) | LseInstrument::Nasdaq(_) => {
-                    Ok((Rows::Trades, parse_trade_slice))
+                LseInstrument::Cme(_) | LseInstrument::CmeOption(_) | LseInstrument::Nasdaq(_) => {
+                    Ok((Rows::Trades, parse_trades))
                 }
-                LseInstrument::CmeOption(_) => Ok((Rows::Trades, parse_trades)),
             },
             move |trades, ts_init| {
                 DataResponse::Trades(TradesResponse::new(

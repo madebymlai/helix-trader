@@ -38,11 +38,9 @@ use crate::types::LseRow;
 
 const TRADE: &str = "trade";
 
-/// Returns the trades of a tick slice or of a trades export (`time, price, size, kind`), with no
-/// aggressor side.
+/// Returns the trades of a tick slice (`time, price, size, kind`).
 ///
-/// A tick slice records no side. A CME contract's or a Nasdaq stock's trades export records one,
-/// which is not read, as LSE's CME and Nasdaq streams give none live. A trade has an id of its own
+/// A trade has no aggressor side, because a tick slice records none. It has an id of its own
 /// (`trade_id`).
 ///
 /// # Errors
@@ -65,8 +63,7 @@ pub fn parse_trade_slice(
     )
 }
 
-/// Returns the trades of an exchange's trades export (`time, price, size, kind, aggressor`), as a
-/// CME option's are read.
+/// Returns the trades of an exchange's trades export (`time, price, size, kind, aggressor`).
 ///
 /// A trade carries the aggressor side LSE records, the side that took the resting order as the
 /// exchange reports it: `buy`, `sell`, or `unknown` where the exchange gives none, which is no
@@ -328,10 +325,14 @@ pub fn parse_book(
 ///
 /// A delta has no sequence, because LSE gives none, as in Nautilus' Tardis loader.
 ///
-/// LSE's Level 3 actions ("The record" of its CME stream docs) map as in Nautilus' Databento
+/// LSE's Level 3 actions ("Record fields" of its CME stream docs) map as in Nautilus' Databento
 /// decoder (`decode_mbo_msg`, `parse_book_action`):
 /// - A (added), M (changed) and C (removed) each give a delta of the order.
 /// - N (none) gives no delta.
+/// - T (a trade) and F (a resting order it filled), which LSE's CME orders carry, give none: the
+///   trade is the trades export's, and its book changes are the order events (`decode_mbo_msg`
+///   with no trades, as on LSE's stream). A repeated trade's order id, which carries a `#` count,
+///   is not read.
 ///
 /// The last delta of each time ends its event (see `end_events`).
 ///
@@ -341,7 +342,7 @@ pub fn parse_book(
 /// - The file holds no orders.
 /// - An action or a side is not one LSE gives. A cleared book (R), given at Level 2 alone, is such
 ///   an action, as LSE's docs do not say whether its orders open a day with a book.
-/// - An order has no price.
+/// - An order has no price, or no id or one that is no number.
 /// - A price or a size exceeds its precision.
 pub fn parse_orders(
     file: Bytes,
@@ -358,9 +359,10 @@ pub fn parse_orders(
         let times = times(&batch)?;
         let actions = cast_column(&batch, "action", &DataType::Utf8)?;
         let sides = cast_column(&batch, "side", &DataType::Utf8)?;
-        let order_ids = cast_column(&batch, "order_id", &DataType::UInt64)?;
+        // A repeated trade's id carries a `#` count, so the ids are read row by row
+        let order_ids = cast_column(&batch, "order_id", &DataType::Utf8)?;
         let (actions, sides) = (actions.as_string::<i32>(), sides.as_string::<i32>());
-        let order_ids = order_ids.as_primitive::<UInt64Type>();
+        let order_ids = order_ids.as_string::<i32>();
         let prices = nullable_column::<Float64Array>(&batch, "price")?;
         let sizes = column::<Float64Array>(&batch, "size")?;
         for row in 0..batch.num_rows() {
@@ -368,10 +370,11 @@ pub fn parse_orders(
                 "A" => BookAction::Add,
                 "M" => BookAction::Update,
                 "C" => BookAction::Delete,
-                "N" => continue,
+                "N" | "T" | "F" => continue,
                 other => {
                     anyhow::bail!(
-                        "an order of action {other:?}, none of LSE's at Level 3: A, M, C and N"
+                        "an order of action {other:?}, none of LSE's at Level 3: A, M, C, N, T \
+                         and F"
                     )
                 }
             };
@@ -397,7 +400,9 @@ pub fn parse_orders(
                     decimal(sizes.value(row), size_precision, "size")?,
                     size_precision,
                 )?,
-                order_ids.value(row),
+                order_ids.value(row).parse().with_context(|| {
+                    format!("an order id {:?}, not a number", order_ids.value(row))
+                })?,
             );
             deltas.push(OrderBookDelta::new_checked(
                 instrument_id,
@@ -1628,9 +1633,10 @@ mod tests {
         assert_eq!(quotes[0].bid_price.precision, 2);
     }
 
+    /// LSE's capture records 24 trades bought and 14 sold, the first sold, the last bought.
     #[rstest]
-    fn a_cme_contract_s_trades_are_read_as_a_tick_slice_is() {
-        let trades = parse_trade_slice(Bytes::from_static(GCZ26_TRADES), gcz26(), 2, 0).unwrap();
+    fn a_cme_contract_s_trades_carry_the_aggressor_side_lse_records() {
+        let trades = parse_trades(Bytes::from_static(GCZ26_TRADES), gcz26(), 2, 0).unwrap();
 
         assert_eq!(trades.len(), 38);
         let row = |t: &TradeTick| (t.ts_event, t.price, t.size, t.aggressor_side);
@@ -1640,7 +1646,7 @@ mod tests {
                 on_the_12th(1_794_493_800_001_418_191),
                 Price::from("3908.10"),
                 Quantity::from(1),
-                AggressorSide::NoAggressor
+                AggressorSide::Sell
             )
         );
         assert_eq!(
@@ -1649,15 +1655,20 @@ mod tests {
                 on_the_12th(1_794_493_800_985_967_727),
                 Price::from("3909.00"),
                 Quantity::from(1),
-                AggressorSide::NoAggressor
+                AggressorSide::Buy
             )
+        );
+        let sides = |side| trades.iter().filter(|t| t.aggressor_side == side).count();
+        assert_eq!(
+            (sides(AggressorSide::Buy), sides(AggressorSide::Sell)),
+            (24, 14)
         );
         let ids: HashSet<_> = trades.iter().map(|t| t.trade_id).collect();
         assert_eq!(ids.len(), 38);
     }
 
     /// LSE's docs give an exchange's trades three sides: buy, sell, or unknown where the exchange
-    /// gives none. `NVDA_TRADES` is built with all three, so it stands in for an option's export.
+    /// gives none (`NVDA_TRADES`, built so).
     #[rstest]
     fn an_exchange_trade_of_unknown_side_has_no_aggressor() {
         let trades = parse_trades(Bytes::from_static(NVDA_TRADES), nvda(), 2, 0).unwrap();
@@ -1872,7 +1883,9 @@ mod tests {
         );
     }
 
-    fn orders_of(action: &str) -> Bytes {
+    /// Returns an orders export of `rows` (action, side, order id), each of 1 at 3908.10 at one
+    /// time.
+    fn orders_of(rows: &[(&str, &str, &str)]) -> Bytes {
         let schema = Arc::new(Schema::new(vec![
             Field::new(
                 "time",
@@ -1888,12 +1901,12 @@ mod tests {
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(TimestampNanosecondArray::from(vec![1]).with_timezone("UTC")),
-                Arc::new(StringArray::from(vec![action])),
-                Arc::new(StringArray::from(vec!["B"])),
-                Arc::new(StringArray::from(vec!["6411893001"])),
-                Arc::new(Float64Array::from(vec![Some(3908.1)])),
-                Arc::new(Float64Array::from(vec![1.0])),
+                Arc::new(TimestampNanosecondArray::from(vec![1; rows.len()]).with_timezone("UTC")),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.0))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.2))),
+                Arc::new(Float64Array::from(vec![Some(3908.1); rows.len()])),
+                Arc::new(Float64Array::from(vec![1.0; rows.len()])),
             ],
         )
         .unwrap();
@@ -1904,15 +1917,45 @@ mod tests {
         Bytes::from(file)
     }
 
-    /// LSE's docs give R at Level 2 alone, and a trade (T) at Level 1.
+    /// LSE's docs give R at Level 2 alone.
     #[rstest]
     #[case::cleared("R")]
-    #[case::traded("T")]
     #[case::a_word("add")]
     fn an_order_action_lse_does_not_give_at_level_3_is_refused_naming_it(#[case] action: &str) {
-        let err = parse_orders(orders_of(action), gcz26(), 2, 0).unwrap_err();
+        let err =
+            parse_orders(orders_of(&[(action, "B", "6411893001")]), gcz26(), 2, 0).unwrap_err();
 
         assert!(err.to_string().contains(&format!("{action:?}")), "{err:#}");
+    }
+
+    /// LSE's CME orders export carries each trade (T, its side the aggressor's, its order id the
+    /// aggressing order's) and each resting order it filled (F). Neither gives a delta, as
+    /// Nautilus' Databento decoder gives none of either on LSE's stream (`decode_mbo_msg`, no
+    /// trades): the trade is the trades export's, and its book changes are the order events. A
+    /// trade repeating an earlier one's time, sequence and order id has `#` and a count added to
+    /// its order id, `#1` where it names no order (LSE's docs, "Response schemas").
+    #[rstest]
+    #[case::traded(("T", "A", "6411893003"))]
+    #[case::filled(("F", "B", "6411893001"))]
+    #[case::a_repeated_trade(("T", "A", "12345#1"))]
+    #[case::a_repeated_trade_naming_no_order(("T", "A", "#1"))]
+    fn a_trade_or_fill_row_gives_no_delta(#[case] row: (&str, &str, &str)) {
+        let deltas =
+            parse_orders(orders_of(&[("A", "B", "6411893001"), row]), gcz26(), 2, 0).unwrap();
+
+        let rows: Vec<_> = deltas
+            .iter()
+            .map(|d| (d.action, d.order.side, d.order.order_id, d.flags))
+            .collect();
+        assert_eq!(
+            rows,
+            [(
+                BookAction::Add,
+                Some(OrderSide::Buy),
+                6_411_893_001,
+                RecordFlag::F_LAST as u8
+            )]
+        );
     }
 
     #[rstest]

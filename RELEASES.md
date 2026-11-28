@@ -12,7 +12,7 @@ Released on TBD (UTC).
 - Added the dated futures an option series on a futures root sits on to what it reads, so Nautilus' cache holds each underlying's price
 - Added `OptionSetHandler`, a feature's reset hook at each change of an option series' set, and `TickRule`, signing trades that carry no aggressor side
 - Added CME Globex options to LSE's history: a `GLBX` option (`OGF27 P3500.GLBX`) is found in LSE's `cme_options` by name, right and expiry
-- Added LSE's aggressor side to the trades of `GLBX` options; trades LSE gives no side keep none
+- Added LSE's aggressor side to the trades of `GLBX` contracts and options and `XNAS` stocks; trades LSE gives no side keep none
 - Added option series to `fill-catalog`: each product's definitions from Databento by parent symbol, then each contract's trades over its slices in the set
 - Added the example strategy `model_option_flow`: gold options' premium signed by side and weighted by Nautilus' delta (`config/model_option_flow.toml`)
 
@@ -26,6 +26,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed a `GLBX` book deltas fill or warmup from LSE failing at its orders' first trade row; LSE's trade and fill rows give no delta
 - Fixed backtests dropping a fill's P&L when the account cannot book its commission's currency, now refused before the run, naming the pair that converts it
 - Fixed the backtest report listing a converted commission as `Commission outside PnL`; each cost is in the currency its account books it in
 - Fixed a staged file overlapping the catalog failing every later promotion and clean stop; it is set aside as `.feather.refused`

@@ -42,7 +42,8 @@ pub const CME_GCZ6_GCG7: &str = include_str!("../../test_data/cme_stream_gcz6_gc
 pub const CME_GCZ6_JSON: &str = include_str!("../../test_data/cme_stream_gcz6_l1_json.txt");
 
 /// The first six messages of a Level 1 subscription to ESZ6 in the `json` encoding, from LSE's
-/// WebSocket documentation ("What you receive", read 13 November 2026).
+/// WebSocket documentation ("Server messages", read 28 November 2026). The last is a trade in
+/// which a seller took the bid (side `A`).
 pub const CME_ESZ6_DOCUMENTED: &str =
     include_str!("../../test_data/cme_stream_esz6_l1_json_documented.txt");
 
