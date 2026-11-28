@@ -160,18 +160,20 @@ impl CmeListings {
                     .map(ToString::to_string),
             );
         }
-        self.unlisted.lock().expect("not poisoned").insert(id);
-        log::warn!(
-            "LSE lists no listing of {option} expiring at {expiry} on {} in its \
-             {CME_OPTIONS_MARKET}, so its trades are absent though it is defined: of its name it \
-             lists {}",
-            names.join(" or "),
-            if named.is_empty() {
-                "none".to_string()
-            } else {
-                named.join(", ")
-            }
-        );
+        // Warned of by the first lookup to miss it, of any at once
+        if self.unlisted.lock().expect("not poisoned").insert(id) {
+            log::warn!(
+                "LSE lists no listing of {option} expiring at {expiry} on {} in its \
+                 {CME_OPTIONS_MARKET}, so its trades are absent though it is defined: of its name it \
+                 lists {}",
+                names.join(" or "),
+                if named.is_empty() {
+                    "none".to_string()
+                } else {
+                    named.join(", ")
+                }
+            );
+        }
         Ok(None)
     }
 
@@ -222,7 +224,8 @@ impl CmeListings {
         Ok((generation, pairs))
     }
 
-    /// Returns `option`'s listing among `pairs`, if any, keeping it.
+    /// Returns `option`'s listing among `pairs`, if any, keeping it: an option missed before is
+    /// listed from then on.
     fn found(
         &self,
         option: &CmeOption,
@@ -233,7 +236,9 @@ impl CmeListings {
             return Ok(None);
         };
         log::info!("{option} is LSE's listing {listing}");
-        self.listed.insert(option.instrument_id(), listing.clone());
+        let id = option.instrument_id();
+        self.listed.insert(id, listing.clone());
+        self.unlisted.lock().expect("not poisoned").remove(&id);
         Ok(Some(listing.clone()))
     }
 }

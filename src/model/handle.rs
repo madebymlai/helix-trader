@@ -116,8 +116,8 @@ use nautilus_common::{
     timer::TimeEvent,
 };
 use nautilus_model::{
-    data::{CustomData, NautilusDataType},
-    enums::OrderSide,
+    data::{BarType, CustomData, NautilusDataType},
+    enums::{OrderSide, PriceType},
     events::{OrderCanceled, OrderDenied, OrderRejected, PositionClosed},
     identifiers::{InstrumentId, StrategyId},
 };
@@ -256,6 +256,9 @@ pub struct ModelHandle {
     rotator: Rotator,
     /// The tick series the strategy streams, which the start counts against `limits`.
     ticks: Vec<TickSeries>,
+    /// The bar types the strategy subscribes, the ATR's among them, whose sources are counted
+    /// against `limits` too.
+    bar_types: Vec<BarType>,
     limits: StreamLimits,
 }
 
@@ -357,9 +360,14 @@ impl ModelHandle {
             Serving::Deciding(deciding) => deciding.target.atr_bar_type(),
             Serving::Dataset { targets, .. } => targets.atr_bar_type(),
         };
-        let bar_types = requirements.bar_types.iter().copied().chain(atr_bars);
+        let bar_types: Vec<BarType> = requirements
+            .bar_types
+            .iter()
+            .copied()
+            .chain(atr_bars)
+            .collect();
         let subscriptions = Subscriptions::new(
-            bar_types.collect(),
+            bar_types.clone(),
             ticks.clone(),
             requirements.custom.clone(),
         );
@@ -379,6 +387,7 @@ impl ModelHandle {
             roller,
             rotator,
             ticks,
+            bar_types,
             limits,
         }))
     }
@@ -491,19 +500,24 @@ impl ModelHandle {
     }
 
     /// The data kinds and contracts the strategy streams at `time`: its option series' sets' and
-    /// the futures they sit on (`Rotator::reads`), and its tick series, on the contracts standing
-    /// for them.
+    /// the futures they sit on (`Rotator::reads`), its tick series, and the ticks its internal
+    /// bars are built from (`bar_source`), on the contracts standing for them.
     fn streamed<S>(&self, strategy: &S, time: Timestamp) -> Vec<(NautilusDataType, InstrumentId)>
     where
         S: DataActor + DataActorNative,
     {
+        let bars = self.bar_types.iter().filter_map(|&bar_type| {
+            bar_source(bar_type).map(|data| (data, bar_type.instrument_id()))
+        });
         self.rotator
             .reads(strategy, time)
             .into_iter()
             .chain(
                 self.ticks
                     .iter()
-                    .map(|tick| (tick.data.clone(), rolls::front(tick.instrument_id, time))),
+                    .map(|tick| (tick.data.clone(), tick.instrument_id))
+                    .chain(bars)
+                    .map(|(data, instrument_id)| (data, rolls::front(instrument_id, time))),
             )
             .collect()
     }
@@ -702,6 +716,25 @@ impl ModelHandle {
             targets.on_stop();
         }
     }
+}
+
+/// The ticks Nautilus' data engine subscribes on the live data to build `bar_type`, if any: an
+/// internal bar's trades if priced LAST, else its quotes, and a composite's those of its source,
+/// an external source subscribing none (`DataEngine::bar_aggregator_source_command`, Nautilus'
+/// `data/src/engine/bar.rs` at the pinned rev).
+fn bar_source(bar_type: BarType) -> Option<NautilusDataType> {
+    let mut built = bar_type;
+    while built.is_internally_aggregated() {
+        if !built.is_composite() {
+            return Some(if built.spec().price_type == PriceType::Last {
+                NautilusDataType::TradeTick
+            } else {
+                NautilusDataType::QuoteTick
+            });
+        }
+        built = built.composite();
+    }
+    None
 }
 
 /// Writes the data hooks of a model strategy.
@@ -3353,6 +3386,7 @@ mod tests {
             Self::started_with(
                 "2026-12-14T12:00:00Z",
                 vec![],
+                vec![],
                 3,
                 &[
                     og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
@@ -3362,11 +3396,12 @@ mod tests {
             )
         }
 
-        /// Starts the handle at `now`, reading `ticks` too, on a plan of `cap` contracts at once,
-        /// IB's client answering with `listed`.
+        /// Starts the handle at `now`, reading `ticks` and `bar_types` too, on a plan of `cap`
+        /// contracts at once, IB's client answering with `listed`.
         fn started_with(
             now: &str,
             ticks: Vec<TickSeries>,
+            bar_types: Vec<BarType>,
             cap: usize,
             listed: &[InstrumentAny],
         ) -> Self {
@@ -3400,6 +3435,7 @@ mod tests {
                 ..requirements()
             };
             requirements.ticks.extend(ticks);
+            requirements.bar_types.extend(bar_types);
             let limits = crate::venues::StreamLimits::new(vec![crate::venues::StreamLimit::new(
                 Venue::new("GLBX"),
                 vec![NautilusDataType::QuoteTick, NautilusDataType::TradeTick],
@@ -3522,6 +3558,7 @@ mod tests {
         let mut options = LiveOptions::started_with(
             "2026-11-25T23:00:00Z",
             vec![gc_trades()],
+            vec![],
             2,
             &[
                 og_option_on(
@@ -3560,6 +3597,43 @@ mod tests {
             !options
                 .subscribed()
                 .contains(&InstrumentId::from("GCG27.GLBX")),
+            "{:?}",
+            options.subscribed()
+        );
+    }
+
+    /// Nautilus builds an internal bar from its instrument's trades if priced LAST, else its
+    /// quotes (`DataEngine::bar_aggregator_source_command`), which it subscribes on the
+    /// instrument's live data. OGF27's call and put and GCG27 are three contracts at Level 1, the
+    /// plan's three, and GCJ27's internal minute bars of its last trades make four, so the start
+    /// is refused naming the four and the three, nothing of the set subscribed.
+    #[rstest]
+    fn a_set_at_the_cap_beside_an_internal_bar_of_another_contract_is_refused_at_the_start() {
+        let options = LiveOptions::started_with(
+            "2026-12-14T12:00:00Z",
+            vec![],
+            vec![BarType::from("GCJ27.GLBX-1-MINUTE-LAST-INTERNAL")],
+            3,
+            &[
+                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+            ],
+        );
+
+        let [reason] = <[String; 1]>::try_from(options.shutdowns.take()).unwrap();
+        let numbers: Vec<&str> = reason
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .collect();
+        assert!(
+            numbers.contains(&"4") && numbers.contains(&"3") && reason.contains("a plan of 3"),
+            "{reason}"
+        );
+        assert!(
+            !options
+                .subscribed()
+                .contains(&InstrumentId::from("OGF27 C3700.GLBX")),
             "{:?}",
             options.subscribed()
         );

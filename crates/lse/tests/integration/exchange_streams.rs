@@ -41,7 +41,8 @@ use lse::{
         CME_GCZ6_L3_DOCUMENTED, CME_LEVEL_REQUIRED, CME_SYMBOL_UNAVAILABLE, ESZ26, GCZ26,
         MockExchangeStream, MockLse, NASDAQ_API_KEY, NASDAQ_NVDA_L1_DOCUMENTED,
         NASDAQ_NVDA_L2_DOCUMENTED, NASDAQ_NVDA_L3_DOCUMENTED, NVDA, OGF27_P3500,
-        PAIRS_CME_OPTIONS_GCG7, PAIRS_ESZ6, PAIRS_GCG7, PAIRS_GCZ6, Reply, StreamAction,
+        PAIRS_CME_OPTIONS_GCG7, PAIRS_CME_OPTIONS_GCG7_WITHOUT_OG3Z6_P3700,
+        PAIRS_CME_OPTIONS_GCG27, PAIRS_ESZ6, PAIRS_GCG7, PAIRS_GCZ6, Reply, StreamAction,
         StreamFrame, dbn_frames, esz26, frames, gcz26, held, nvda, ogf27_p3500, sent,
     },
 };
@@ -401,6 +402,37 @@ async fn a_contract_subscribed_after_the_start_is_looked_up_and_carried_from_a_n
     assert_eq!(looked_up, ["GCZ6", "GCG7"]);
 }
 
+/// LSE counts the contracts of every connection of an account open at once ("Connection and
+/// subscription"), and a level's subscription changes on a new connection, so at the plan's cap
+/// a new connection subscribing beside its old one could be refused for the old set. The client
+/// subscribes on the new connection only once the old one is closed: Nautilus' reconnect closes
+/// the old socket before the new one takes over (`WebSocketClient`'s writer swap), and the
+/// client sends a subscription only on the new connection once it does.
+#[tokio::test]
+async fn a_level_s_new_connection_subscribes_once_its_old_one_is_closed() {
+    let lse = MockLse::start(vec![Reply::json(PAIRS_GCZ6), Reply::json(PAIRS_GCG7)]);
+    let stream = MockExchangeStream::cme(|_, subscription| {
+        let mut frames = frames(CME_GCZ6_GCG7);
+        if subscription["symbols"] == json!(["GCZ6"]) {
+            frames.truncate(4);
+        }
+        sent(frames)
+    });
+    let (mut client, connected, mut events) =
+        streaming(&lse, &stream, &[GCZ26], vec![gcz26(), gcg27()]).await;
+    connected.unwrap();
+    client.subscribe_quotes(quotes_of(&[GCZ26])).unwrap();
+    next(&mut events).await;
+
+    client.subscribe_quotes(quotes_of(&[GCG27])).unwrap();
+    stream.wait_until(|received| received.len() == 2).await;
+
+    assert_eq!(
+        stream.open_beside_subscriptions(),
+        [(0, vec![]), (1, vec![])]
+    );
+}
+
 #[tokio::test]
 async fn a_contract_whose_data_at_a_level_all_ended_is_left_out_of_its_next_connection() {
     let lse = MockLse::start(vec![Reply::json(PAIRS_GCZ6), Reply::json(PAIRS_GCG7)]);
@@ -663,6 +695,95 @@ async fn the_options_of_one_underlying_are_found_in_one_lookup_of_its_listings()
         .map(|call| call.param("underlying").map(ToString::to_string))
         .collect();
     assert_eq!(underlyings, [Some("GCG7".to_string())]);
+}
+
+/// An option on GCG27 as `ogf27_p3500` defines one, under `id` and LSE's `name`, of `right`,
+/// expiring at `expiry`.
+fn option_on_gcg27(id: &str, name: &str, right: OptionKind, expiry: &str) -> InstrumentAny {
+    let InstrumentAny::OptionContract(mut option) = ogf27_p3500() else {
+        unreachable!("an option")
+    };
+    option.id = InstrumentId::from(id);
+    option.raw_symbol = Symbol::from(name);
+    option.option_kind = right;
+    option.expiration_ns = UnixNanos::from(expiry.parse::<Timestamp>().unwrap());
+    InstrumentAny::OptionContract(option)
+}
+
+fn trades_ended(of: &str) -> UnsubscribeTrades {
+    UnsubscribeTrades::new(
+        ids(&[of]),
+        Some(ClientId::from("LSE")),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )
+}
+
+/// OG3Z6 P3700 is not among GCG7's listings when it first joins, asked again once, so it streams
+/// nothing and its drop is no error. Another unlisted option's lookup, OGF7 P3500 moved to the
+/// 29th, asks GCG7's listings again, which now list the put: rejoining, it streams, and dropped
+/// again it is left out of the stream's next connection, which OGF7 C3500 opens.
+#[tokio::test]
+async fn an_option_lse_lists_after_a_lookup_missed_it_streams_and_its_drop_ends_it() {
+    let lse = MockLse::start(vec![
+        Reply::json(PAIRS_CME_OPTIONS_GCG7_WITHOUT_OG3Z6_P3700),
+        Reply::json(PAIRS_CME_OPTIONS_GCG27),
+        Reply::json(PAIRS_CME_OPTIONS_GCG7_WITHOUT_OG3Z6_P3700),
+        Reply::json(PAIRS_CME_OPTIONS_GCG7),
+    ]);
+    let stream = MockExchangeStream::cme(|_, _| sent(ogf7_p3500_session()));
+    let late = "OG3Z26 P3700.GLBX";
+    let instruments = vec![
+        option_on_gcg27(late, "OG3Z6 P3700", OptionKind::Put, "2026-12-18T18:30:00Z"),
+        option_on_gcg27(
+            OGF27_P3500,
+            "OGF7 P3500",
+            OptionKind::Put,
+            "2026-12-29T18:30:00Z",
+        ),
+        option_on_gcg27(
+            OGF27_C3500,
+            "OGF7 C3500",
+            OptionKind::Call,
+            "2026-12-28T18:30:00Z",
+        ),
+    ];
+    let (mut client, connected, _events) =
+        streaming_with(&gold_options_on_cme(&lse, &stream), instruments).await;
+    connected.unwrap();
+    let asked = |count: usize| {
+        let lse = &lse;
+        async move {
+            wait_until_async(
+                || {
+                    let done = lse.calls().len() == count;
+                    async move { done }
+                },
+                Duration::from_secs(10),
+            )
+            .await;
+        }
+    };
+    client.subscribe_trades(trades_of(&[late])).unwrap();
+    asked(3).await;
+    client.unsubscribe_trades(&trades_ended(late)).unwrap();
+    client.subscribe_trades(trades_of(&[OGF27_P3500])).unwrap();
+    asked(4).await;
+    client.subscribe_trades(trades_of(&[late])).unwrap();
+    stream.wait_until(|received| !received.is_empty()).await;
+
+    client.unsubscribe_trades(&trades_ended(late)).unwrap();
+    client.subscribe_trades(trades_of(&[OGF27_C3500])).unwrap();
+    stream.wait_until(|received| received.len() == 2).await;
+
+    assert_eq!(
+        subscribed_symbols(&stream),
+        [json!(["OG3Z6 P3700"]), json!(["OGF7 C3500"])]
+    );
+    assert_eq!(lse.calls().len(), 4);
 }
 
 /// An option dropped while its lookup is pending is never streamed, its drop no error: the

@@ -243,15 +243,17 @@ mod tests {
     };
     use jiff::Timestamp;
     use nautilus_common::{
+        clients::DataClient,
         clock::{Clock, VirtualClock},
         config::ConfigResult,
+        messages::data::{SubscribeQuotes, SubscribeTrades, UnsubscribeTrades},
     };
     use nautilus_core::{UnixNanos, string::secret::SecretString};
     use nautilus_databento::loader::DatabentoDataLoader;
     use nautilus_model::{
         data::{Bar, BarType, Data, DataType, NautilusDataType, TradeTick},
         enums::{AggressorSide, OptionKind, RecordFlag},
-        identifiers::{InstrumentId, StrategyId, Symbol, TradeId},
+        identifiers::{ClientId, InstrumentId, StrategyId, Symbol, TradeId},
         instruments::{IndexInstrument, Instrument, InstrumentAny},
         types::{Currency, Price, Quantity},
     };
@@ -1775,36 +1777,27 @@ mod tests {
         );
     }
 
-    /// A live run's LSE client of GC's options streams the members LSE lists and none of one it
-    /// lists no listing of, OGF27's 3500 put moved to expire on 29 December, which stays defined:
-    /// its subscription asks GCG7's listings again once, warns once naming it, and streams
-    /// nothing; its drop as it leaves the set and its subscription as it joins again are no
-    /// error and ask LSE nothing more, as a fill of the set treats it.
-    #[rstest]
-    fn a_live_member_lse_lists_no_listing_of_warns_once_and_streams_nothing() {
-        use ::lse::testing::{
-            CME_ESZ6_DOCUMENTED, MockExchangeStream, dbn_frames, ogf27_p3500, sent,
-        };
-        use nautilus_common::{
-            cache::Cache,
-            factories::DataClientFactory,
-            live::runner::replace_data_event_sender,
-            messages::data::{SubscribeTrades, UnsubscribeTrades},
-            testing::wait_until_async,
-        };
-        use nautilus_core::UUID4;
-        use nautilus_model::{enums::OptionKind, identifiers::ClientId};
+    /// A live run's LSE client of GC's options, connected to a mock LSE answering GCG7's listings,
+    /// GCG27's, none, and GCG7's again, and a mock CME stream. Its cache defines OGF27's 3500 call,
+    /// which LSE lists, and its 3500 put moved to expire on 29 December, which it lists none of.
+    struct LiveCme {
+        lse: MockLse,
+        stream: ::lse::testing::MockExchangeStream,
+        client: Box<dyn DataClient>,
+        unlisted: InstrumentId,
+        listed: InstrumentId,
+    }
 
-        let name = "a_live_member_lse_lists_no_listing_of_warns_once_and_streams_nothing";
-        if !crate::log_capture::alone(module_path!(), name) {
-            return;
-        }
-        crate::log_capture::capture(log::LevelFilter::Warn);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
+    impl LiveCme {
+        async fn connected() -> Self {
+            use ::lse::testing::{
+                CME_ESZ6_DOCUMENTED, MockExchangeStream, dbn_frames, ogf27_p3500, sent,
+            };
+            use nautilus_common::{
+                cache::Cache, factories::DataClientFactory, live::runner::replace_data_event_sender,
+            };
+            use nautilus_model::enums::OptionKind;
+
             let lse = MockLse::start(vec![
                 Reply::json(PAIRS_CME_OPTIONS_GCG7),
                 Reply::json(PAIRS_CME_OPTIONS_GCG27),
@@ -1850,60 +1843,151 @@ mod tests {
                 )
                 .unwrap();
             client.connect().await.unwrap();
-            let trades = |id: InstrumentId| {
-                SubscribeTrades::new(
-                    vec![id],
-                    Some(ClientId::from("LSE")),
-                    None,
-                    UUID4::new(),
-                    UnixNanos::default(),
-                    None,
-                    None,
-                )
-            };
-            let warnings = || {
-                crate::log_capture::lines()
-                    .into_iter()
-                    .filter(|line| line.contains("no listing"))
-                    .collect::<Vec<_>>()
-            };
+            Self {
+                lse,
+                stream,
+                client,
+                unlisted: unlisted.id,
+                listed: listed.id,
+            }
+        }
 
-            client.subscribe_trades(trades(unlisted.id)).unwrap();
-            wait_until_async(
-                || {
-                    let warned = !warnings().is_empty();
-                    async move { warned }
-                },
-                std::time::Duration::from_secs(10),
-            )
-            .await;
-            let dropped = client.unsubscribe_trades(&UnsubscribeTrades::new(
-                vec![unlisted.id],
+        fn trades(id: InstrumentId) -> SubscribeTrades {
+            SubscribeTrades::new(
+                vec![id],
                 Some(ClientId::from("LSE")),
                 None,
-                UUID4::new(),
+                nautilus_core::UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            )
+        }
+
+        /// The symbols each subscription of the stream named.
+        fn streamed(&self) -> Vec<serde_json::Value> {
+            self.stream
+                .received()
+                .into_iter()
+                .map(|(_, frame)| frame["symbols"].clone())
+                .collect()
+        }
+    }
+
+    /// The warnings logged that LSE lists no listing of an option.
+    fn unlisted_warnings() -> Vec<String> {
+        crate::log_capture::lines()
+            .into_iter()
+            .filter(|line| line.starts_with("WARN") && line.contains("no listing"))
+            .collect()
+    }
+
+    async fn warned() {
+        nautilus_common::testing::wait_until_async(
+            || {
+                let warned = !unlisted_warnings().is_empty();
+                async move { warned }
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+    }
+
+    fn on_its_own_runtime(test: impl std::future::Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test);
+    }
+
+    /// A live run's LSE client of GC's options streams the members LSE lists and none of one it
+    /// lists no listing of, which stays defined: its subscription asks GCG7's listings again once,
+    /// warns once naming it, and streams nothing; its drop as it leaves the set and its
+    /// subscription as it joins again are no error and ask LSE nothing more, as a fill of the set
+    /// treats it.
+    #[rstest]
+    fn a_live_member_lse_lists_no_listing_of_warns_once_and_streams_nothing() {
+        let name = "a_live_member_lse_lists_no_listing_of_warns_once_and_streams_nothing";
+        if !crate::log_capture::alone(module_path!(), name) {
+            return;
+        }
+        crate::log_capture::capture(log::LevelFilter::Warn);
+        on_its_own_runtime(async {
+            let mut live = LiveCme::connected().await;
+
+            live.client
+                .subscribe_trades(LiveCme::trades(live.unlisted))
+                .unwrap();
+            warned().await;
+            let dropped = live.client.unsubscribe_trades(&UnsubscribeTrades::new(
+                vec![live.unlisted],
+                Some(ClientId::from("LSE")),
+                None,
+                nautilus_core::UUID4::new(),
                 UnixNanos::default(),
                 None,
                 None,
             ));
-            client.subscribe_trades(trades(unlisted.id)).unwrap();
-            client.subscribe_trades(trades(listed.id)).unwrap();
-            stream.wait_until(|received| !received.is_empty()).await;
-            client.disconnect().await.unwrap();
+            live.client
+                .subscribe_trades(LiveCme::trades(live.unlisted))
+                .unwrap();
+            live.client
+                .subscribe_trades(LiveCme::trades(live.listed))
+                .unwrap();
+            live.stream
+                .wait_until(|received| !received.is_empty())
+                .await;
+            live.client.disconnect().await.unwrap();
 
             dropped.unwrap();
-            let symbols: Vec<_> = stream
-                .received()
-                .into_iter()
-                .map(|(_, frame)| frame["symbols"].clone())
-                .collect();
-            assert_eq!(symbols, [serde_json::json!(["OGF7 C3500"])]);
-            assert_eq!(lse.calls().len(), 3);
-            let [warning] = <[String; 1]>::try_from(warnings()).unwrap();
-            assert!(
-                warning.starts_with("WARN") && warning.contains(OGF27_P3500),
-                "{warning}"
-            );
+            assert_eq!(live.streamed(), [serde_json::json!(["OGF7 C3500"])]);
+            assert_eq!(live.lse.calls().len(), 3);
+            let [warning] = <[String; 1]>::try_from(unlisted_warnings()).unwrap();
+            assert!(warning.contains(OGF27_P3500), "{warning}");
+        });
+    }
+
+    /// A member's trades and quotes, subscribed at once, look it up twice at once, both missing
+    /// it: the client warns of it once. The listed call subscribed after them streams once both
+    /// lookups are done.
+    #[rstest]
+    fn two_lookups_at_once_of_a_member_lse_lists_no_listing_of_warn_once() {
+        let name = "two_lookups_at_once_of_a_member_lse_lists_no_listing_of_warn_once";
+        if !crate::log_capture::alone(module_path!(), name) {
+            return;
+        }
+        crate::log_capture::capture(log::LevelFilter::Warn);
+        on_its_own_runtime(async {
+            let mut live = LiveCme::connected().await;
+
+            live.client
+                .subscribe_trades(LiveCme::trades(live.unlisted))
+                .unwrap();
+            live.client
+                .subscribe_quotes(SubscribeQuotes::new(
+                    vec![live.unlisted],
+                    Some(ClientId::from("LSE")),
+                    None,
+                    nautilus_core::UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+            warned().await;
+            live.client
+                .subscribe_trades(LiveCme::trades(live.listed))
+                .unwrap();
+            live.stream
+                .wait_until(|received| !received.is_empty())
+                .await;
+            live.client.disconnect().await.unwrap();
+
+            assert_eq!(live.streamed(), [serde_json::json!(["OGF7 C3500"])]);
+            assert_eq!(live.lse.calls().len(), 3);
+            let [warning] = <[String; 1]>::try_from(unlisted_warnings()).unwrap();
+            assert!(warning.contains(OGF27_P3500), "{warning}");
         });
     }
 
