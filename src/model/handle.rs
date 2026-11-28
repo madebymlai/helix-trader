@@ -612,12 +612,12 @@ impl ModelHandle {
     /// Hands `event` to the roller and the rotator.
     ///
     /// At a roll alert, the root's subscriptions and features move to the post contract
-    /// (`Subscriptions::roll`, `FeatureSet::roll`). At a rotation alert, at an expiry or a
-    /// refresh, the option series' subscriptions and features move to their new sets
-    /// (`Subscriptions::rotate`, `FeatureSet::rotate`), unless the sets would stream more contracts
-    /// at once than the live data holds (`StreamLimits::refuse_past`): then the handle shuts the
-    /// system down naming the count and the limit, subscribing nothing more, before the source
-    /// would close the stream. A trade's time alert belongs to the strategy
+    /// (`Subscriptions::roll`, `FeatureSet::roll`), the pre contract kept while an option series
+    /// reads it. At a rotation alert, at an expiry or a refresh, the option series' subscriptions
+    /// and features move to their new sets (`Subscriptions::rotate`, `FeatureSet::rotate`). Either
+    /// is refused if it would stream more contracts at once than the live data holds
+    /// (`StreamLimits::refuse_past`): then the handle shuts the system down naming the count and
+    /// the limit, subscribing nothing more, before the source would close the stream. A trade's time alert belongs to the strategy
     /// (`strategy::orders::on_time_event`).
     ///
     /// # Errors
@@ -628,6 +628,12 @@ impl ModelHandle {
         S: DataActor + DataActorNative + Debug + 'static,
     {
         if let Some(roll) = self.roller.on_time_event(strategy, event)? {
+            if let Err(e) = self.limits.refuse_past(&self.streamed(strategy, roll.time)) {
+                let reason = format!("{e:#}");
+                log::error!("the roll at {} stops the run: {reason}", roll.time);
+                strategy.shutdown_system(Some(reason));
+                return Ok(());
+            }
             let options = self.rotator.reads(strategy, roll.time);
             self.subscriptions.roll(strategy, &roll, &options);
             self.features.roll(&roll);
@@ -3313,13 +3319,17 @@ mod tests {
     }
 
     fn og_option(id: &str, strike: &str, expiry: &str) -> InstrumentAny {
+        og_option_on(id, "GCG27", strike, expiry)
+    }
+
+    fn og_option_on(id: &str, underlying: &str, strike: &str, expiry: &str) -> InstrumentAny {
         let id = InstrumentId::from(id);
         InstrumentAny::OptionContract(
             OptionContract::builder()
                 .instrument_id(id)
                 .raw_symbol(id.symbol)
                 .asset_class(AssetClass::Commodity)
-                .underlying("GCG27".into())
+                .underlying(underlying.into())
                 .option_kind(OptionKind::Call)
                 .strike_price(Price::from(strike))
                 .strike_currency(Currency::USD())
@@ -3340,8 +3350,28 @@ mod tests {
 
     impl LiveOptions {
         fn started() -> Self {
+            Self::started_with(
+                "2026-12-14T12:00:00Z",
+                vec![],
+                3,
+                &[
+                    og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                    og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                    og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+                ],
+            )
+        }
+
+        /// Starts the handle at `now`, reading `ticks` too, on a plan of `cap` contracts at once,
+        /// IB's client answering with `listed`.
+        fn started_with(
+            now: &str,
+            ticks: Vec<TickSeries>,
+            cap: usize,
+            listed: &[InstrumentAny],
+        ) -> Self {
             let models = tempfile::tempdir().unwrap();
-            let (mut probe, clock) = registered(at("2026-12-14T12:00:00Z"));
+            let (mut probe, clock) = registered(at(now));
             let (handler, sent) = get_typed_into_message_saving_handler::<DataCommand>(None);
             msgbus::register_data_command_endpoint(
                 MessagingSwitchboard::data_engine_queue_execute(),
@@ -3365,15 +3395,16 @@ mod tests {
                 std::num::NonZeroUsize::MIN,
             )
             .unwrap();
-            let requirements = DataRequirements {
+            let mut requirements = DataRequirements {
                 options: vec![gold],
                 ..requirements()
             };
+            requirements.ticks.extend(ticks);
             let limits = crate::venues::StreamLimits::new(vec![crate::venues::StreamLimit::new(
                 Venue::new("GLBX"),
                 vec![NautilusDataType::QuoteTick, NautilusDataType::TradeTick],
-                3,
-                "a plan of three",
+                cap,
+                format!("a plan of {cap}"),
             )]);
             let handle = ModelHandle::new(
                 &blueprint_of(&features(), &config(), requirements),
@@ -3393,11 +3424,7 @@ mod tests {
                 shutdowns,
                 _models: models,
             };
-            options.answer(&[
-                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
-            ]);
+            options.answer(listed);
             options
         }
 
@@ -3479,9 +3506,62 @@ mod tests {
             .filter(|part| !part.is_empty())
             .collect();
         assert!(
-            numbers.contains(&"4") && numbers.contains(&"3") && reason.contains("a plan of three"),
+            numbers.contains(&"4") && numbers.contains(&"3") && reason.contains("a plan of 3"),
             "{reason}"
         );
         assert_eq!(options.subscribed(), started);
+    }
+
+    /// GC rolls into GCG27 at 00:00 UTC on 2026-11-26. Before it, the run streams GC's trades on
+    /// GCZ26 and OG's nearest expiry, a call on GCZ26 expiring on the 30th, with GCZ26: two
+    /// contracts, which a plan of two holds. The roll keeps GCZ26, which the option series reads,
+    /// and adds GCG27, three contracts, so the handle shuts the run down naming the three and the
+    /// two and the plan, and subscribes no GCG27, before LSE would close Level 1.
+    #[rstest]
+    fn a_roll_keeping_a_contract_an_option_series_reads_past_the_cap_shuts_the_run_down() {
+        let mut options = LiveOptions::started_with(
+            "2026-11-25T23:00:00Z",
+            vec![gc_trades()],
+            2,
+            &[
+                og_option_on(
+                    "OGZ26 C3700.GLBX",
+                    "GCZ26",
+                    "3700.0",
+                    "2026-11-30T18:30:00Z",
+                ),
+                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+            ],
+        );
+        let started = options.subscribed();
+
+        options.run_to("2026-11-26T00:00:01Z");
+
+        assert!(
+            started.contains(&InstrumentId::from("GCZ26.GLBX"))
+                && started.contains(&InstrumentId::from("OGZ26 C3700.GLBX")),
+            "{started:?}"
+        );
+        let reason = options
+            .shutdowns
+            .take()
+            .into_iter()
+            .next()
+            .expect("a shutdown");
+        let numbers: Vec<&str> = reason
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .collect();
+        assert!(
+            numbers.contains(&"3") && numbers.contains(&"2") && reason.contains("a plan of 2"),
+            "{reason}"
+        );
+        assert!(
+            !options
+                .subscribed()
+                .contains(&InstrumentId::from("GCG27.GLBX")),
+            "{:?}",
+            options.subscribed()
+        );
     }
 }
