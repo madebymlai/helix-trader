@@ -2324,8 +2324,7 @@ fn call(path: &str, instrument: &str, rows: Option<&str>, key: &str) -> Asked {
     )
 }
 
-/// LSE's capture records each trade's side, but the client gives a contract's none, as LSE's CME
-/// stream gives none live.
+/// LSE's capture records 24 trades bought and 14 sold, the first sold.
 #[tokio::test]
 async fn a_cme_contract_s_trades_are_asked_by_its_listing_with_the_cme_key() {
     let lse = MockLse::start(vec![Reply::json(PAIRS_GCZ6), Reply::file(GCZ26_TRADES)]);
@@ -2340,13 +2339,21 @@ async fn a_cme_contract_s_trades_are_asked_by_its_listing_with_the_cme_key() {
     let response = trades_of(&envelope);
     assert_eq!(response.correlation_id, id);
     assert_eq!(response.data.len(), 38);
-    assert_eq!(response.data[0].price, Price::from("3908.10"));
-    let sided = response
-        .data
-        .iter()
-        .filter(|trade| trade.aggressor_side != AggressorSide::NoAggressor)
-        .count();
-    assert_eq!(sided, 0);
+    assert_eq!(
+        (response.data[0].price, response.data[0].aggressor_side),
+        (Price::from("3908.10"), AggressorSide::Sell)
+    );
+    let sides = |side| {
+        response
+            .data
+            .iter()
+            .filter(|trade| trade.aggressor_side == side)
+            .count()
+    };
+    assert_eq!(
+        (sides(AggressorSide::Buy), sides(AggressorSide::Sell)),
+        (24, 14)
+    );
     assert_eq!(
         asked(&lse),
         [
@@ -3086,8 +3093,8 @@ fn on_the_12th(time: &str) -> UnixNanos {
     UnixNanos::from(at(&format!("2026-11-12T{time}Z")))
 }
 
-/// As LSE's docs record a paid market's trades (`test_data/README.md`). The four trades have no
-/// aggressor side, and their ids tell the two alike apart.
+/// As LSE's docs record a paid market's trades (`test_data/README.md`). The four trades carry the
+/// sides LSE records, the last `unknown`, which is none, and their ids tell the two alike apart.
 #[tokio::test]
 async fn an_xnas_stock_s_trades_are_asked_of_lse_s_nasdaq_by_its_ticker_with_the_nasdaq_key() {
     let lse = MockLse::start(vec![Reply::file(NVDA_TRADES)]);
@@ -3113,22 +3120,27 @@ async fn an_xnas_stock_s_trades_are_asked_of_lse_s_nasdaq_by_its_ticker_with_the
             )
         })
         .collect();
-    let trade = |time: &str, price: &str, size: u64| {
+    let trade = |time: &str, price: &str, size: u64, side| {
         (
             InstrumentId::from(NVDA),
             on_the_12th(time),
             Price::from(price),
             Quantity::from(size),
-            AggressorSide::NoAggressor,
+            side,
         )
     };
     assert_eq!(
         trades,
         [
-            trade("14:30:00.001418191", "211.15", 100),
-            trade("14:30:00.001418191", "211.15", 100),
-            trade("14:30:00.027098067", "211.14", 200),
-            trade("14:30:00.998844133", "211.17", 50),
+            trade("14:30:00.001418191", "211.15", 100, AggressorSide::Buy),
+            trade("14:30:00.001418191", "211.15", 100, AggressorSide::Buy),
+            trade("14:30:00.027098067", "211.14", 200, AggressorSide::Sell),
+            trade(
+                "14:30:00.998844133",
+                "211.17",
+                50,
+                AggressorSide::NoAggressor
+            ),
         ]
     );
     assert_ne!(response.data[0].trade_id, response.data[1].trade_id);

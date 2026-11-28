@@ -409,10 +409,16 @@ async fn a_day_of_a_gc_contract_s_trades_and_quotes_fills_from_lse_its_definitio
     assert!(!trades.is_empty() && !quotes.is_empty());
     assert!(
         trades.iter().all(|t| (from..=to).contains(&t.ts_event)
-            && t.aggressor_side == AggressorSide::NoAggressor
             && t.price.precision == definition.price_precision),
-        "a trade outside the day, with a side or off the definition's precision"
+        "a trade outside the day or off the definition's precision"
     );
+
+    for side in [AggressorSide::Buy, AggressorSide::Sell] {
+        assert!(
+            trades.iter().any(|t| t.aggressor_side == side),
+            "no trade of LSE's side {side}"
+        );
+    }
     assert!(
         quotes
             .iter()
