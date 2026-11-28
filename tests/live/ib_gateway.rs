@@ -218,7 +218,8 @@ async fn ib_answers_an_option_series_definitions_with_its_contracts_and_their_fu
         port: 4002,
         client_id: 45,
         instrument_provider: InteractiveBrokersInstrumentProviderConfig {
-            symbol_to_mic_venue: venues::ib::option_venues(std::slice::from_ref(&series)).unwrap(),
+            symbol_to_mic_venue: venues::ib::option_venues(std::slice::from_ref(&series), &[])
+                .unwrap(),
             ..Default::default()
         },
         ..Default::default()
