@@ -75,12 +75,14 @@ const CONFIG: &str = r#"
     decision = { every = "1h" }
     target = { limit = "30m", atr = { period = 1 } }
     retrain = "24h"
+    dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
+
+    [model.primary]
     window = "46h"
     calibration = "12h"
-    margins = { long = "-1e9R" }
+    label = { net_r = { margins = { long = "-1e9R" } } }
     min_rows = 1
     learner = { kind = "fake" }
-    dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
 "#;
 
 fn replaced(line: &str, with: &str) -> String {
@@ -99,7 +101,7 @@ fn with_meta_section(lines: &str) -> String {
 const META: &str = r#"
     window = "24h"
     calibration = "6h"
-    margin = "-1e9R"
+    label = { net_r = { margin = "-1e9R" } }
     min_rows = 1
     learner = { kind = "fake" }
 "#;
@@ -365,7 +367,7 @@ fn a_train_reports_its_model_set_run_figures_dataset_days_and_rows_of_each_slice
             &report,
             &[
                 &format!("  Dataset days: {days}"),
-                &format!("  Rows of the sides: {rows}, min_rows 1"),
+                &format!("  Rows of the primary: {rows}, min_rows 1"),
             ],
         );
         assert_no_performance(&report);
@@ -374,7 +376,7 @@ fn a_train_reports_its_model_set_run_figures_dataset_days_and_rows_of_each_slice
 
 /// The train at t builds the 20th to the 22nd, from the window of its out-of-fold pair.
 #[rstest]
-fn a_train_with_a_meta_reports_the_rows_of_its_sides_out_of_fold_pair_and_meta() {
+fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta() {
     let catalog = walk(
         ic::at("00:00:00") - SignedDuration::from_hours(27),
         t() + SignedDuration::from_hours(4),
@@ -392,7 +394,7 @@ fn a_train_with_a_meta_reports_the_rows_of_its_sides_out_of_fold_pair_and_meta()
         &report,
         &[
             "  Dataset days: 3 built, 0 cached",
-            "  Rows of the sides: 34 fit, 12 calibration, min_rows 1",
+            "  Rows of the primary: 34 fit, 12 calibration, min_rows 1",
             "  Rows of the out-of-fold pair: 34 fit, 12 calibration, min_rows 1",
             "  Rows of the meta: 18 fit, 6 calibration, min_rows 1",
         ],
@@ -402,10 +404,10 @@ fn a_train_with_a_meta_reports_the_rows_of_its_sides_out_of_fold_pair_and_meta()
 
 /// When the meta fails, no sides are fitted, as the meta trains first.
 #[rstest]
-#[case::sides(
+#[case::primary(
     of_min_rows(35),
     "34 rows in the fit slice",
-    &["  Dataset days: 2 built, 0 cached", "  Rows of the sides: 34 fit, 12 calibration, min_rows 35"],
+    &["  Dataset days: 2 built, 0 cached", "  Rows of the primary: 34 fit, 12 calibration, min_rows 35"],
 )]
 #[case::meta(
     with_meta_section(&META.replace("min_rows = 1", "min_rows = 19")),
@@ -697,7 +699,7 @@ fn the_binarys_backtest_stops_new_entries_on_a_model_set_failing_a_check_naming_
     let refusal = format!("no new entry until the model set valid from {next} loads");
     assert!(output.contains(&refusal), "{output}");
     assert!(
-        output.contains("the long model: its fingerprint ffff"),
+        output.contains("the primary's long model: its fingerprint ffff"),
         "{output}"
     );
     assert!(
@@ -744,8 +746,9 @@ fn refused(
 }
 
 /// A config is refused at load, naming the key, if it declares the holdout or its minimums, lacks
-/// `min_rows`, sets it below one, or leaves no fit slice in the window once the calibration and the
-/// target's limit are taken out. `train` refuses it before any replay, so no store is made.
+/// `min_rows`, sets it below one, leaves no fit slice in the window once the calibration and the
+/// target's limit are taken out, sets a level's key of the flat layout, naming where it now goes, or
+/// pairs a primary with a meta's rule. `train` refuses it before any replay, so no store is made.
 #[rstest]
 #[case::a_holdout(
     replaced("min_rows = 1", "min_rows = 1\n    holdout = \"12h\""),
@@ -760,10 +763,22 @@ fn refused(
     "unknown field `min_expectancy`"
 )]
 #[case::no_minimum_of_rows(replaced("min_rows = 1\n", ""), "missing field `min_rows`")]
-#[case::a_minimum_of_no_row(of_min_rows(0), "model.min_rows")]
+#[case::a_minimum_of_no_row(of_min_rows(0), "model.primary.min_rows")]
 #[case::a_calibration_leaving_no_fit_slice(
     replaced("calibration = \"12h\"", "calibration = \"45h30m\""),
-    "model.calibration"
+    "model.primary.calibration"
+)]
+#[case::a_flat_window(
+    replaced("retrain = \"24h\"", "retrain = \"24h\"\n    window = \"46h\""),
+    "[model.primary]"
+)]
+#[case::a_primary_with_a_margin(
+    replaced("margins = { long = \"-1e9R\" }", "margin = \"-1e9R\""),
+    "model.primary.label.net_r.margin"
+)]
+#[case::a_metas_flat_margin(
+    with_meta_section(&META.replace("label = { net_r = { margin = \"-1e9R\" } }", "margin = \"-1e9R\"")),
+    "label = { net_r = { margin"
 )]
 #[case::a_meta_holdout(with_meta_section(&format!("{META}    holdout = \"6h\"\n")), "unknown field `holdout`")]
 #[case::a_meta_minimum_of_trades(

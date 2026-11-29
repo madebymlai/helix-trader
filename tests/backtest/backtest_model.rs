@@ -36,7 +36,7 @@ use crate::{
     common::{
         dataset::{
             baseline_of, blueprint, config, features, hourly_trades, model_set, r, replay_of,
-            requirements, target, trade, walk,
+            requirements, target, trade, walk, with_margins,
         },
         ic,
     },
@@ -59,14 +59,14 @@ fn each_decision_uses_the_latest_model_valid_at_or_before_it() {
         ic::at("07:00:00"),
     );
     let models = tempfile::tempdir().unwrap();
-    let config = ModelConfig {
-        learner: LearnerConfig::Baseline {},
-        margins: Margins {
+    let mut config = with_margins(
+        hourly_trades(),
+        Margins {
             long: Some(R::new(0.0)),
             short: None,
         },
-        ..hourly_trades()
-    };
+    );
+    config.levels.primary.learner = LearnerConfig::Baseline {};
 
     for (valid_from, tenths) in [
         ("02:00:00", 7),
@@ -130,19 +130,20 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
             .min_data_in_leaf(20)
             .build(),
     );
-    let config = ModelConfig {
-        learner: learner.clone(),
-        window: SignedDuration::from_hours(72),
-        margins: Margins {
+    let mut config = with_margins(
+        hourly_trades(),
+        Margins {
             long: Some(R::new(f64::MIN)),
             short: None,
         },
-        ..hourly_trades()
-    };
-    let holdout = t - config.calibration;
+    );
+    config.levels.primary.learner = learner.clone();
+    config.levels.primary.window = SignedDuration::from_hours(72);
+    let primary = &config.levels.primary;
+    let holdout = t - primary.calibration;
     let rows = std::thread::scope(|scope| {
         scope
-            .spawn(|| replay_of(&catalog, features(), &config, t - config.window, t).unwrap())
+            .spawn(|| replay_of(&catalog, features(), &config, t - primary.window, t).unwrap())
             .join()
             .unwrap()
     });
@@ -219,20 +220,21 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
             .min_data_in_leaf(20)
             .build(),
     );
-    let config = ModelConfig {
-        learner: learner.clone(),
-        window: SignedDuration::from_hours(72),
-        // Every decision a long, to record its prediction
-        margins: Margins {
+    // Every decision a long, to record its prediction
+    let mut config = with_margins(
+        hourly_trades(),
+        Margins {
             long: Some(R::new(f64::MIN)),
             short: None,
         },
-        ..hourly_trades()
-    };
-    let holdout = t - config.calibration;
+    );
+    config.levels.primary.learner = learner.clone();
+    config.levels.primary.window = SignedDuration::from_hours(72);
+    let primary = &config.levels.primary;
+    let holdout = t - primary.calibration;
     let rows: Vec<DatasetRow> = std::thread::scope(|scope| {
         scope
-            .spawn(|| replay_of(&catalog, features(), &config, t - config.window, t).unwrap())
+            .spawn(|| replay_of(&catalog, features(), &config, t - primary.window, t).unwrap())
             .join()
             .unwrap()
     })
@@ -304,6 +306,8 @@ pub(crate) fn hand_worked(side: Side) -> ModelConfig {
         },
     };
     let bps = Distance::BasisPoints(Decimal::new(75, 1));
+    let mut config = with_margins(config(), margins);
+    config.levels.primary.learner = LearnerConfig::Baseline {};
     ModelConfig {
         target: TargetConfig {
             spec: Target::builder()
@@ -316,9 +320,7 @@ pub(crate) fn hand_worked(side: Side) -> ModelConfig {
                 .build(),
             ..target()
         },
-        learner: LearnerConfig::Baseline {},
-        margins,
-        ..config()
+        ..config
     }
 }
 

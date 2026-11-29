@@ -733,9 +733,9 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            config::{Margins, ModelConfig},
+            config::{Levels, Margins, ModelConfig, NetR},
             decide::FeatureRow,
-            learner::LearnerConfig,
+            deciding::testing::net_r,
             targets::{BracketSpec, Distance, Exit, Outcome, Outcomes, Target},
         },
         strategy::{
@@ -834,14 +834,13 @@ mod tests {
             .decision(rule)
             .target(target)
             .dataset(venue)
-            .window(SignedDuration::from_hours(24))
-            .calibration(SignedDuration::from_hours(6))
-            .margins(Margins {
-                long: Some(R::new(0.0)),
-                short: Some(R::new(0.0)),
+            .levels(Levels {
+                primary: net_r(NetR::Margins(Margins {
+                    long: Some(R::new(0.0)),
+                    short: Some(R::new(0.0)),
+                })),
+                meta: None,
             })
-            .min_rows(1)
-            .learner(LearnerConfig::Fake {})
             .build();
         ModelBlueprint::new(StrategyId::from(strategy), features, config, requirements).unwrap()
     }

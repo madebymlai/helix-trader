@@ -18,12 +18,12 @@ use crate::{
     model::{
         blueprint::ModelBlueprint,
         calibration::{Ksplit, Line},
-        config::{Margins, MetaConfig, ModelConfig},
+        config::{Label, LevelConfig, Levels, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         decide::DecisionRule,
         features::{FeatureSet, meta_names, side_names, testing::last_mid},
         learner::{LearnerConfig, TrainingSet},
-        store::{ModelManifest, ModelStore, Probe, StoredModel, StoredModelSet},
+        store::{ModelManifest, ModelStore, Probe, StoredLevel, StoredModel, StoredModelSet},
         targets::{DEFAULT_ATR, Side, Target, TargetConfig},
     },
     strategy::{
@@ -81,8 +81,27 @@ pub(crate) fn unchanged(config: &ModelConfig) -> Ksplit {
             alpha: 0.0,
             beta: 1.0,
         },
-        side_call: (config.margins.sides().count() == 2).then_some(1.0),
+        side_call: (margins_of(config).sides().count() == 2).then_some(1.0),
     }
+}
+
+/// The margins of `config`'s primary.
+pub(crate) fn margins_of(config: &ModelConfig) -> Margins {
+    let Label::NetR(NetR::Margins(margins)) = config.levels.primary.label else {
+        panic!("{:?}", config.levels.primary.label);
+    };
+    margins
+}
+
+/// A level labeled with the net R `rule`, its window 48 hours, the last 12 its calibration.
+pub(crate) fn net_r(rule: NetR) -> LevelConfig {
+    LevelConfig::builder()
+        .label(Label::NetR(rule))
+        .window(SignedDuration::from_hours(48))
+        .calibration(SignedDuration::from_hours(12))
+        .min_rows(1)
+        .learner(LearnerConfig::Baseline {})
+        .build()
 }
 
 pub(crate) fn at(time: &str) -> Timestamp {
@@ -114,42 +133,34 @@ pub(crate) fn config() -> ModelConfig {
         )
         .retrain(SignedDuration::from_hours(24))
         .dataset(venue())
-        .window(SignedDuration::from_hours(48))
-        .calibration(SignedDuration::from_hours(12))
-        .margins(Margins {
-            long: Some(R::new(0.0)),
-            short: None,
+        .levels(Levels {
+            primary: net_r(NetR::Margins(Margins {
+                long: Some(R::new(0.0)),
+                short: None,
+            })),
+            meta: None,
         })
-        .min_rows(1)
-        .learner(LearnerConfig::Baseline {})
         .build()
 }
 
 pub(crate) fn both_sides() -> ModelConfig {
-    ModelConfig {
-        margins: Margins {
-            long: Some(R::new(0.0)),
-            short: Some(R::new(0.0)),
-        },
-        ..config()
-    }
+    let mut config = config();
+    config.levels.primary.label = Label::NetR(NetR::Margins(Margins {
+        long: Some(R::new(0.0)),
+        short: Some(R::new(0.0)),
+    }));
+    config
 }
 
-pub(crate) fn meta() -> MetaConfig {
-    MetaConfig {
-        window: SignedDuration::from_hours(48),
-        calibration: SignedDuration::from_hours(12),
-        margin: R::new(0.15),
-        min_rows: 1,
-        learner: LearnerConfig::Baseline {},
-    }
+/// A filtering meta from 0.15R.
+pub(crate) fn meta() -> LevelConfig {
+    net_r(NetR::Margin(R::new(0.15)))
 }
 
-pub(crate) fn with_meta(meta: MetaConfig) -> ModelConfig {
-    ModelConfig {
-        meta: Some(meta),
-        ..config()
-    }
+pub(crate) fn with_meta(meta: LevelConfig) -> ModelConfig {
+    let mut config = config();
+    config.levels.meta = Some(meta);
+    config
 }
 
 pub(crate) fn requirements() -> DataRequirements {
@@ -220,12 +231,16 @@ pub(crate) fn model_set_of(
 ) -> StoredModelSet {
     StoredModelSet {
         valid_from: at(valid_from),
-        sides: sides
-            .into_iter()
-            .map(|(side, tenths)| baseline_for(features, config, side, tenths))
-            .collect(),
-        calibration: unchanged(config),
-        meta,
+        levels: Levels {
+            primary: StoredLevel::Pair {
+                sides: sides
+                    .into_iter()
+                    .map(|(side, tenths)| baseline_for(features, config, side, tenths))
+                    .collect(),
+                calibration: unchanged(config),
+            },
+            meta: meta.map(|meta| StoredLevel::One(Box::new(meta))),
+        },
     }
 }
 
@@ -263,7 +278,7 @@ pub(crate) fn baseline_for(
             calibration: None,
             target: config.target,
             side: Some(side),
-            learner: config.learner,
+            learner: config.levels.primary.learner,
             baseline: r(tenths),
             out_of_fold: None,
             probes: vec![Probe {

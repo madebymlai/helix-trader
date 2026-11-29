@@ -21,6 +21,12 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
+- Changed `[model]` to share `decision`, `target`, `retrain` and `dataset`; move `window`, `calibration`, `min_rows` and `learner` to `[model.primary]`
+- Changed `[model.meta]` to take a `label`; write `margin = "0.2R"` as `label = { net_r = { margin = "0.2R" } }`
+- Changed `[model] margins` to the primary's label; write `label = { net_r = { margins = { long = "0.5R" } } }` in `[model.primary]`
+- Changed the store version to 13 and a model set to a directory per level, `primary/` and `meta/`; train again
+- Changed `ModelConfig`, `StoredModelSet` and `ModelSet` to hold their levels in `Levels`, and replaced `MetaConfig` with `LevelConfig`; read each level there
+- Renamed `Fits::sides`, `Reached::sides` and train's `Rows of the sides` to `primary`; match `Rows of the primary`
 - Changed the dataset version to 11, so every dataset and model store is keyed anew; build the datasets and train again
 - Changed `ModelHandle::decide` to take the decision timer's `TimeEvent` and decide at its scheduled time; pass it the event `on_time_event` gets
 - Changed a model target ATR without `bar_interval` to be refused on a decision interval under one minute; set its `bar_interval`

@@ -33,6 +33,7 @@ use tempfile::TempDir;
 use crate::common::{
     dataset::{
         baseline_of, blueprint, hourly_trades, missing, model_set, r, replay_of, trade_on, walk,
+        with_margins,
     },
     ic,
 };
@@ -42,14 +43,16 @@ fn features() -> Rc<FeatureSet> {
 }
 
 fn config_daily() -> ModelConfig {
-    ModelConfig {
-        retrain: Retrain::Every(SignedDuration::from_hours(24)),
-        margins: Margins {
+    with_margins(
+        ModelConfig {
+            retrain: Retrain::Every(SignedDuration::from_hours(24)),
+            ..hourly_trades()
+        },
+        Margins {
             long: Some(R::new(f64::MIN)),
             short: None,
         },
-        ..hourly_trades()
-    }
+    )
 }
 
 fn catalog() -> TempDir {

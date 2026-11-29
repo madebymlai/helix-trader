@@ -89,12 +89,14 @@ mod tests {
         decision = { every = "1h" }
         target = { limit = "30m", atr = { period = 1 } }
         retrain = "24h"
+        dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
+
+        [model.primary]
         window = "46h"
         calibration = "12h"
-        margins = { long = "0.5R" }
+        label = { net_r = { margins = { long = "0.5R" } } }
         min_rows = 1
         learner = { kind = "baseline" }
-        dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
     "#;
 
     const GOLD_OPTIONS: &str =

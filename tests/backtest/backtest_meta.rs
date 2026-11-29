@@ -15,12 +15,11 @@ use std::{path::Path, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{Margins, MetaConfig, ModelConfig},
+        config::{LevelConfig, Levels, Margins, ModelConfig, NetR},
         features::FeatureSet,
         handle::Decision,
-        learner::LearnerConfig,
         schedule::Retrain,
-        store::{ModelStore, StoredModelSet},
+        store::{ModelStore, StoredLevel, StoredModelSet},
         targets::Side,
         train::{Outcome, Trained},
     },
@@ -34,8 +33,8 @@ use tempfile::TempDir;
 
 use crate::common::{
     dataset::{
-        baseline_of, blueprint, hourly_trades, meta_baseline_of, missing, model_set, r, replay_of,
-        trade_on, unchanged, walk,
+        baseline_of, blueprint, hourly_trades, level, meta_baseline_of, missing, model_set, r,
+        replay_of, trade_on, unchanged, walk, with_margins,
     },
     ic,
 };
@@ -44,26 +43,27 @@ fn features() -> Rc<FeatureSet> {
     missing().build().unwrap()
 }
 
-fn meta() -> MetaConfig {
-    MetaConfig::builder()
-        .window(SignedDuration::from_hours(46))
-        .calibration(SignedDuration::from_hours(6))
-        .margin(R::new(f64::MIN))
-        .min_rows(1)
-        .learner(LearnerConfig::Fake {})
-        .build()
+fn meta() -> LevelConfig {
+    level(
+        SignedDuration::from_hours(46),
+        SignedDuration::from_hours(6),
+        NetR::Margin(R::new(f64::MIN)),
+    )
 }
 
 fn long_only() -> ModelConfig {
-    ModelConfig {
-        retrain: Retrain::Every(SignedDuration::from_hours(24)),
-        margins: Margins {
+    let mut config = with_margins(
+        ModelConfig {
+            retrain: Retrain::Every(SignedDuration::from_hours(24)),
+            ..hourly_trades()
+        },
+        Margins {
             long: Some(R::new(f64::MIN)),
             short: None,
         },
-        meta: Some(meta()),
-        ..hourly_trades()
-    }
+    );
+    config.levels.meta = Some(meta());
+    config
 }
 
 /// Builds the catalog from 03:00 of 19 October 2026 to 03:00 of the 26th.
@@ -117,8 +117,13 @@ fn train_model(catalog: &TempDir, models: &Path) -> Vec<(Timestamp, Trained)> {
         let published = model_store(models).read(at).unwrap();
         model_store(models)
             .publish(&StoredModelSet {
-                sides: vec![baseline_of(&features(), &long_only(), Side::Long, tenths)],
-                calibration: unchanged(&long_only()),
+                levels: Levels {
+                    primary: StoredLevel::Pair {
+                        sides: vec![baseline_of(&features(), &long_only(), Side::Long, tenths)],
+                        calibration: unchanged(&long_only()),
+                    },
+                    ..published.levels
+                },
                 ..published
             })
             .unwrap();
@@ -161,10 +166,17 @@ fn a_meta_model_trains_on_its_out_of_fold_pairs_trades_and_takes_them_in_the_run
     assert_eq!(store.model_sets().unwrap(), retrains);
     for (&at, tenths) in retrains.iter().zip([4, 6, 8]) {
         let published = store.read(at).unwrap();
-        assert!(published.meta.is_some(), "{at}");
+        assert!(published.levels.meta.is_some(), "{at}");
         store
             .publish(&StoredModelSet {
-                meta: Some(meta_baseline_of(&features(), &long_only(), tenths)),
+                levels: Levels {
+                    meta: Some(StoredLevel::One(Box::new(meta_baseline_of(
+                        &features(),
+                        &long_only(),
+                        tenths,
+                    )))),
+                    ..published.levels
+                },
                 ..published
             })
             .unwrap();

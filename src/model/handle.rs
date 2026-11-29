@@ -35,10 +35,10 @@
 //!
 //! With a meta model (`model::meta`), the handle takes the trade of the picked side only if the
 //! meta model's calibrated expected net R on that row is at least its margin
-//! (`MetaConfig::margin`). Every model set of a strategy with a meta holds one.
+//! (`config::NetR::Margin`). Every model set of a strategy with a meta holds one.
 //!
 //! A model set is swapped in only inside `decide`, before it predicts, and always whole. No
-//! decision mixes two model sets, or a meta with the sides of another train. The store must be
+//! decision mixes two model sets, or a meta with the primary of another train. The store must be
 //! readable when the handle is built. The handle lists it again at each decision. A failed listing
 //! is logged and the previous list is kept. So a model set published meanwhile is used from the
 //! first decision at or after its valid-from.
@@ -939,7 +939,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            config::{Margins, ModelConfig},
+            config::{Label, Margins, ModelConfig, NetR},
             decide::FeatureRow,
             deciding::testing::{
                 AUD, GOLD, STRATEGY, at, baseline, blueprint_of, both_sides, config, features,
@@ -1371,10 +1371,10 @@ mod tests {
             limit: SignedDuration::from_hours(2),
             atr: None,
         };
-        config.margins = Margins {
+        config.levels.primary.label = Label::NetR(NetR::Margins(Margins {
             long: Some(R::new(0.3)),
             short: None,
-        };
+        }));
         config
     }
 
@@ -1415,13 +1415,11 @@ mod tests {
     fn a_short_trade_is_on_the_exits_its_decision_sets_on_the_short() {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
-        let config = ModelConfig {
-            margins: Margins {
-                long: Some(R::new(0.3)),
-                short: Some(R::new(0.3)),
-            },
-            ..bracket_config(10)
-        };
+        let mut config = bracket_config(10);
+        config.levels.primary.label = Label::NetR(NetR::Margins(Margins {
+            long: Some(R::new(0.3)),
+            short: Some(R::new(0.3)),
+        }));
         let handle = sides_handle(&probe, models.path(), &config, (Some(6), Some(10)));
         handle.start(&mut probe).unwrap();
 
@@ -1499,10 +1497,8 @@ mod tests {
     fn a_side_expected_to_gain_on_a_half_tick_stop_trades_its_stop_in_the_market() {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = on_a_half_tick(at("2026-10-22T12:00:00Z"));
-        let config = ModelConfig {
-            margins: both_sides().margins,
-            ..half_tick_config()
-        };
+        let mut config = half_tick_config();
+        config.levels.primary.label = both_sides().levels.primary.label;
         let handle = sides_handle(&probe, models.path(), &config, (Some(2), Some(8)));
 
         let decision = decide_now(&handle, &mut probe).unwrap().unwrap();

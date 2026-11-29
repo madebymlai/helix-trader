@@ -74,7 +74,7 @@ pub struct Earnings {
 /// A meta model's decision rule, the same in a decision as in a backtest's scores.
 ///
 /// The trade of the side picked is taken when the meta's expected R is at least the margin
-/// (`MetaConfig::margin`).
+/// (`config::NetR::Margin`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MetaMargin(pub R);
 

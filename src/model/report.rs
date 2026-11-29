@@ -7,7 +7,7 @@
 //! the train failed or not (`train::Reached`):
 //! - The wall time, CPU time (user and system) and peak memory of the train process.
 //! - The dataset days read, built or cached.
-//! - The rows in the fit and calibration slices of the sides, the out-of-fold pair and the meta,
+//! - The rows in the fit and calibration slices of the primary, the out-of-fold pair and the meta,
 //!   beside each level's `min_rows`.
 //!
 //! The process figures are read once at the end of a train (`Meter::lap`). Wall time comes from
@@ -133,7 +133,7 @@ impl Display for Report<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Reached {
             days,
-            sides,
+            primary,
             out_of_fold,
             meta,
         } = self.trained.reached;
@@ -166,7 +166,7 @@ impl Display for Report<'_> {
         }
 
         for (name, slices) in [
-            ("sides", sides),
+            ("primary", primary),
             ("out-of-fold pair", out_of_fold),
             ("meta", meta),
         ] {
@@ -247,7 +247,7 @@ mod tests {
                     built: 1,
                     cached: 2,
                 }),
-                sides: Some(slices(34, 12, 1)),
+                primary: Some(slices(34, 12, 1)),
                 out_of_fold: Some(slices(33, 11, 1)),
                 meta: Some(slices(18, 6, 2)),
             },
@@ -261,7 +261,7 @@ mod tests {
              \x20 CPU time: 1.250 s user, 0.125 s system\n\
              \x20 Peak memory: 150.0 MiB\n\
              \x20 Dataset days: 1 built, 2 cached\n\
-             \x20 Rows of the sides: 34 fit, 12 calibration, min_rows 1\n\
+             \x20 Rows of the primary: 34 fit, 12 calibration, min_rows 1\n\
              \x20 Rows of the out-of-fold pair: 33 fit, 11 calibration, min_rows 1\n\
              \x20 Rows of the meta: 18 fit, 6 calibration, min_rows 2\n"
         );

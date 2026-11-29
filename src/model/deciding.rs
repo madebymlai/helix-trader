@@ -19,29 +19,30 @@
 //! listing keeps the previous list.
 //!
 //! A model set is swapped in only inside a decision, before it predicts (`store::Swap`). So no
-//! decision mixes sets: its sides and its meta come from one train. If a model set fails its
+//! decision mixes sets: its primary and its meta come from one train. If a model set fails its
 //! checks, the decision fails with an error naming the model set and the check. The model set is
 //! read again at the next decision.
 //!
-//! `decide` picks among the sides with the evaluation in `pick_among`. A train's meta also learns
-//! from that evaluation, and its out-of-fold pair is in no store.
-//! - Each side's `E'` (`store::Pair::expect`) is held to its margin in R. `payoff::pick` picks
-//!   among the sides by `E'`.
-//! - The side picked is taken if the meta model expects a net R of at least its margin
+//! `evaluate` decides on the model set's levels by their rules (`store::LoadedLevel`), in one
+//! match. The pairs that load are a primary pair, alone or with a filtering meta (`config`).
+//! - The primary's pair picks among the sides with the evaluation in `pick_among`. A train's meta
+//!   also learns from that evaluation, and its out-of-fold primary is in no store. Each side's `E'`
+//!   (`store::Pair::expect`) is held to its margin in R. `payoff::pick` picks among the sides by
+//!   `E'`.
+//! - The side picked is taken if the filtering meta expects a net R of at least its margin
 //!   (`earnings::MetaMargin`). The meta model reads the features with that side and the decision's
 //!   `C'` and `D'` (`features::meta_row`).
 //! - A model set of a strategy with a meta holds a meta model (`store::ModelStore::load`).
 //! - An expected R that is not finite clears no margin.
 
-use anyhow::Context;
 use jiff::Timestamp;
 
 use super::{
     calibration::Expected,
-    earnings::MetaMargin,
+    config::Margins,
     features::{meta_row, side_row},
     payoff,
-    store::{ModelSet, ModelStore, Pair, Swap},
+    store::{LoadedLevel, ModelSet, ModelStore, Pair, Swap},
     targets::{PerSide, Side},
 };
 use crate::strategy::risk::R;
@@ -178,37 +179,53 @@ impl DecidingModels {
         let Some((_, model_set)) = self.model_sets.at(now, &self.listed)? else {
             return Ok(None);
         };
-        let row = Self::evaluate(&self.models, model_set, features, sides)?;
+        let row = Self::evaluate(model_set, features, sides)?;
         Ok(row.pick.and_then(EvaluatedPick::taken))
     }
 
+    /// Evaluates the decision of `model_set` on `features` and each side's row in `sides`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a model fails to predict.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pair of levels is one the config refuses at load (`config::Levels`).
     pub(super) fn evaluate(
-        models: &ModelStore,
         model_set: &ModelSet,
         features: &[f64],
         sides: &PerSide<SideRow>,
     ) -> anyhow::Result<RowEvaluation> {
-        let SideEvaluation { expected, picked } =
-            Self::evaluate_sides(model_set.pair(), margins(models), sides)?;
+        let levels = model_set.levels();
+        let (pair, margins) = match &levels.primary {
+            LoadedLevel::Pair { pair, margins } => (pair, *margins),
+            LoadedLevel::Filter { .. } => {
+                unreachable!("a primary with a `margin` is refused at load")
+            }
+        };
+        let SideEvaluation { expected, picked } = Self::evaluate_sides(pair, margins, sides)?;
         let Some(picked) = picked else {
             return Ok(RowEvaluation {
                 expected,
                 pick: None,
             });
         };
-        let meta = if let Some(level) = models.meta() {
-            let model = model_set
-                .meta()
-                .context("the model set holds no meta model, and the strategy has a meta")?;
-            let estimate =
-                model.predict(&meta_row(features, picked.side.order_side(), expected))?;
-            let margin = MetaMargin(level.config().margin);
-            Some(match R::finite(estimate).filter(|&r| margin.takes(r)) {
-                Some(r) => MetaVerdict::Accepted(r),
-                None => MetaVerdict::Declined(estimate),
-            })
-        } else {
-            None
+        let meta = match &levels.meta {
+            None => None,
+            Some(LoadedLevel::Filter { model, margin }) => {
+                let estimate =
+                    model.predict(&meta_row(features, picked.side.order_side(), expected))?;
+                Some(match R::finite(estimate).filter(|&r| margin.takes(r)) {
+                    Some(r) => MetaVerdict::Accepted(r),
+                    None => MetaVerdict::Declined(estimate),
+                })
+            }
+            Some(LoadedLevel::Pair { .. }) => {
+                unreachable!(
+                    "a meta with `margins` behind a primary with `margins` is refused at load"
+                )
+            }
         };
         Ok(RowEvaluation {
             expected,
@@ -225,7 +242,7 @@ impl DecidingModels {
     /// Returns an error if a model fails to predict.
     pub fn pick_among(
         pair: &Pair,
-        margins: impl IntoIterator<Item = (Side, R)>,
+        margins: Margins,
         sides: &PerSide<SideRow>,
     ) -> anyhow::Result<Option<Picked>> {
         Ok(Self::evaluate_sides(pair, margins, sides)?.picked)
@@ -233,11 +250,11 @@ impl DecidingModels {
 
     fn evaluate_sides(
         pair: &Pair,
-        margins: impl IntoIterator<Item = (Side, R)>,
+        margins: Margins,
         sides: &PerSide<SideRow>,
     ) -> anyhow::Result<SideEvaluation> {
         let expected = pair.expect(sides)?;
-        let picked = payoff::pick(margins.into_iter().filter_map(|(side, margin)| {
+        let picked = payoff::pick(margins.sides().filter_map(|(side, margin)| {
             let expected_r = R::finite(expected.of(side))?;
             let picked = Picked {
                 side,
@@ -248,13 +265,6 @@ impl DecidingModels {
         }));
         Ok(SideEvaluation { expected, picked })
     }
-}
-
-/// Lists the sides `models` trade, the long first, each with its margin.
-pub(super) fn margins(models: &ModelStore) -> impl Iterator<Item = (Side, R)> + '_ {
-    models
-        .sides()
-        .map(|traded| (traded.side(), traded.margin()))
 }
 
 #[cfg(test)]

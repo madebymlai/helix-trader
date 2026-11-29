@@ -1,23 +1,24 @@
 //! Stores the model sets that a strategy's trains publish, each valid from its retrain time.
 //!
-//! A model set (`StoredModelSet`) holds the models of one train:
-//! - Each side traded, with the calibration of their pair.
-//! - The meta, if the strategy has one. Every model set then holds one.
+//! A model set (`StoredModelSet`) holds the models of one train, level by level
+//! (`config::Levels`): the primary, and the meta if the strategy has one. Every model set then
+//! holds one. A level holds the models of its label's rule (`config::Label`):
+//! - A `margins` rule: each side traded, with the calibration of their pair (`Pair`).
+//! - A `margin` rule: one model, with its level line (`LoadedModel`).
 //!
 //! A model set is self-contained. Its train alone fixes it as of its retrain time, and it derives
-//! nothing from another model set. Its meta is learned from an out-of-fold pair that the train does
-//! not publish (`train`). A decision uses the latest model set valid at or before it, sides and
-//! meta together.
+//! nothing from another model set. Its meta is learned from an out-of-fold primary that the train
+//! does not publish (`train`). A decision uses the latest model set valid at or before it, all its
+//! levels together.
 //!
 //! A strategy's model sets are in one directory, named by:
 //! - The strategy id.
 //! - The dataset's fingerprint (`dataset::fingerprint`).
 //! - The model set key.
 //!
-//! The key covers the store `VERSION` and every training setting of the models:
-//! - The sides' learner and settings, retrain interval, window, calibration and fewest rows.
-//! - The margins of both sides, which decide the meta's rows.
-//! - The meta's settings, or none.
+//! The key covers the store `VERSION`, the retrain interval, and each level's training settings, or
+//! none for a strategy without a meta: its label with its rule and settings (the margins decide the
+//! meta's rows), learner, window, calibration and fewest rows.
 //!
 //! Backtest and live read the same list.
 //!
@@ -30,9 +31,11 @@
 //! decision is made on it or on the one before it. It is read again at the next decision.
 //!
 //! A model set is a directory `<valid from>/` (RFC 3339). It holds:
-//! - Its manifest `model_set.json` (`ModelSetManifest`).
-//! - The directory of the publish that wrote it, with a file per model: `long.json`, `short.json`
-//!   and `meta.json`.
+//! - Its manifest `model_set.json` (`ModelSetManifest`). It holds the calibration of each level
+//!   holding a pair.
+//! - The directory of the publish that wrote it, with a directory per level, `primary/` and
+//!   `meta/`. A level of a `margins` rule holds a file per side, `long.json` and `short.json`. A
+//!   level of a `margin` rule holds `model.json`.
 //!
 //! A publish works in this order:
 //! 1. It writes and syncs the models in a directory named by the process and the publish.
@@ -44,14 +47,18 @@
 //! - Concurrent publishers never write each other's files, and the last manifest names the models
 //!   of one publish.
 //!
+//! The reader reads and loads each level by its label's rule in the config, never by what the
+//! manifests hold.
+//!
 //! A model's file holds its manifest (`ModelManifest`) and the model as its adapter saved it. A
-//! side's model predicts R, and its pair calibrates both sides at once (`Pair::expect`). A meta's
-//! model predicts the R of the trade of the side picked, calibrated by its level line
-//! (`LoadedModel`). Loading refuses a model whose manifest has the other level's calibration. A
+//! side's model predicts R, and its pair calibrates both sides at once (`Pair::expect`). A
+//! one-model level's model predicts the R of the trade of the side picked, calibrated by its level
+//! line (`LoadedModel`). Loading refuses a model whose manifest has the other rule's calibration. A
 //! reloaded model is checked by predicting its probes, never by its bytes. JSON has no NaN, so a
 //! probe row and prediction write NaN and the infinities as strings.
 
 use std::{
+    collections::BTreeMap,
     fmt::Debug,
     fs,
     io::Write,
@@ -67,8 +74,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use super::{
     blueprint::ModelBlueprint,
     calibration::{Expected, Ksplit, Line},
-    config::{Margins, MetaConfig, ModelConfig},
+    config::{Label, Level, LevelConfig, Levels, Margins, ModelConfig, NetR},
     deciding::SideRow,
+    earnings::MetaMargin,
     features::{Fingerprint, meta_names, side_names},
     learner::{LearnerConfig, Model, SavedModel},
     schedule::Retrain,
@@ -78,8 +86,8 @@ use crate::strategy::risk::R;
 
 const MANIFEST: &str = "model_set.json";
 
-/// The name of a meta model's file. A side model's file is named after its side.
-const META: &str = "meta";
+/// The name of the file of a one-model level. A side model's file is named after its side.
+const MODEL: &str = "model";
 
 const EXTENSION: &str = "json";
 
@@ -90,7 +98,7 @@ static PUBLISHES: AtomicU64 = AtomicU64::new(0);
 ///
 /// It is keyed with the model set key (`model_set_directory`). Bump it by hand when they change,
 /// which keys every store anew and trains every model again.
-const VERSION: u32 = 12;
+const VERSION: u32 = 13;
 
 /// A strategy's published model sets, keyed by its dataset's fingerprint and its model set key.
 #[derive(Debug, Clone)]
@@ -98,37 +106,40 @@ pub struct ModelStore {
     directory: PathBuf,
     /// The fingerprint each model is checked against.
     fingerprint: String,
-    /// Each side traded, the long first.
-    sides: Vec<SideLevel>,
-    meta: Option<MetaLevel>,
+    levels: Levels<ModelLevel>,
 }
 
-/// A side of a model store, with its margin and the feature names of its model.
+/// A level of a model store, with its config and the feature names of its models.
 #[derive(Debug, Clone)]
+pub struct ModelLevel {
+    config: LevelConfig,
+    feature_names: Vec<String>,
+}
+
+/// A side that a level's `margins` trade, with its margin.
+#[derive(Debug, Clone, Copy)]
 pub struct SideLevel {
     side: Side,
     margin: R,
-    feature_names: Vec<String>,
 }
 
-/// The meta level of a model store, with its config and feature names.
-#[derive(Debug, Clone)]
-pub struct MetaLevel {
-    config: MetaConfig,
-    feature_names: Vec<String>,
-}
-
-/// One train's models as published and read back.
-///
-/// It holds each side traded, the long first, the calibration of their pair, and a meta model if
-/// and only if the strategy has a meta.
+/// One train's models as published and read back, a level for each of the strategy's.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredModelSet {
     pub valid_from: Timestamp,
-    /// Each side traded, the long first.
-    pub sides: Vec<StoredModel>,
-    pub calibration: Ksplit,
-    pub meta: Option<StoredModel>,
+    pub levels: Levels<StoredLevel>,
+}
+
+/// The models of a level as published and read back, by its label's rule.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StoredLevel {
+    /// A `margins` rule: each side traded, the long first, and the calibration of their pair.
+    Pair {
+        sides: Vec<StoredModel>,
+        calibration: Ksplit,
+    },
+    /// A `margin` rule: one model, with its level line in its manifest.
+    One(Box<StoredModel>),
 }
 
 /// A model set's manifest, written last as its commit marker.
@@ -136,14 +147,26 @@ pub struct StoredModelSet {
 struct ModelSetManifest {
     /// The directory of the publish that holds the model files.
     publish: String,
-    calibration: Ksplit,
+    /// The calibration of the pair of each level that holds one.
+    calibrations: BTreeMap<Level, Ksplit>,
 }
 
 /// A model set loaded and checked, as a decision uses it.
 #[derive(Debug)]
 pub struct ModelSet {
-    pair: Pair,
-    meta: Option<LoadedModel>,
+    levels: Levels<LoadedLevel>,
+}
+
+/// A level of a model set, loaded and checked by its label's rule, with the rule's settings.
+#[derive(Debug)]
+pub enum LoadedLevel {
+    /// A `margins` rule: picks the side.
+    Pair { pair: Pair, margins: Margins },
+    /// A `margin` rule: takes or leaves the side picked.
+    Filter {
+        model: LoadedModel,
+        margin: MetaMargin,
+    },
 }
 
 /// The side models of one model set, loaded and checked together, with their calibration.
@@ -195,7 +218,8 @@ pub struct Probe {
 }
 
 impl StoredModel {
-    /// Returns the meta model, loaded with its level line and checked as `checked` does.
+    /// Returns the model of a one-model level, loaded with its level line and checked as
+    /// `checked` does.
     ///
     /// # Errors
     ///
@@ -204,7 +228,9 @@ impl StoredModel {
     /// - Its manifest has no level line, as a side's.
     pub fn load(&self, feature_names: &[String], fingerprint: &str) -> anyhow::Result<LoadedModel> {
         let Some(calibration) = self.manifest.calibration else {
-            anyhow::bail!("its manifest has no level line, which every meta model has");
+            anyhow::bail!(
+                "its manifest has no level line, which every one-model level's model has"
+            );
         };
         Ok(LoadedModel {
             model: self.checked(feature_names, fingerprint)?,
@@ -218,7 +244,7 @@ impl StoredModel {
     /// # Errors
     ///
     /// Returns an error if the model cannot be loaded or fails a check (see `checked`), or if its
-    /// manifest has a calibration of its own, as a meta model's.
+    /// manifest has a calibration of its own, as a one-model level's.
     fn load_side(&self, feature_names: &[String], fingerprint: &str) -> anyhow::Result<SideModel> {
         anyhow::ensure!(
             self.manifest.calibration.is_none(),
@@ -278,9 +304,9 @@ impl StoredModel {
     }
 }
 
-/// A loaded meta model.
+/// The loaded model of a one-model level.
 ///
-/// It predicts the R of the trade of the side picked, calibrated by its level line.
+/// It returns its calibrated value: a filtering meta's is the R of the trade of the side picked.
 #[derive(Debug)]
 pub struct LoadedModel {
     model: Model,
@@ -359,25 +385,19 @@ impl ModelStore {
         let (features, config) = (blueprint.features(), blueprint.config());
         let directory =
             model_set_directory(root, blueprint.strategy_id(), fingerprint, config, VERSION)?;
-        let side_names = side_names(features.names(), &config.target.payoff_names());
-        let sides = config
-            .margins
-            .sides()
-            .map(|(side, margin)| SideLevel {
-                side,
-                margin,
-                feature_names: side_names.clone(),
-            })
-            .collect();
-        let meta = config.meta.as_ref().map(|meta| MetaLevel {
-            config: meta.clone(),
-            feature_names: meta_names(features.names()),
+        let levels = config.levels.map(|_, level| ModelLevel {
+            feature_names: match level.label {
+                Label::NetR(NetR::Margins(_)) => {
+                    side_names(features.names(), &config.target.payoff_names())
+                }
+                Label::NetR(NetR::Margin(_)) => meta_names(features.names()),
+            },
+            config: level.clone(),
         });
         Ok(Self {
             directory,
             fingerprint: fingerprint.to_string(),
-            sides,
-            meta,
+            levels,
         })
     }
 
@@ -398,21 +418,10 @@ impl ModelStore {
         Ok(self.model_sets()?.iter().any(|&time| time <= now))
     }
 
-    /// Iterates over each side that the margins trade, the long first.
-    pub fn sides(&self) -> impl Iterator<Item = &SideLevel> {
-        self.sides.iter()
-    }
-
-    /// Returns the side `side`, if the margins trade it.
+    /// Returns its levels.
     #[must_use]
-    pub fn side(&self, side: Side) -> Option<&SideLevel> {
-        self.sides.iter().find(|level| level.side == side)
-    }
-
-    /// Returns the meta level, if the config has a meta section.
-    #[must_use]
-    pub const fn meta(&self) -> Option<&MetaLevel> {
-        self.meta.as_ref()
+    pub const fn levels(&self) -> &Levels<ModelLevel> {
+        &self.levels
     }
 
     /// Returns the times its model sets are valid from, in order.
@@ -459,19 +468,21 @@ impl ModelStore {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - The model set holds a meta level and the strategy has no meta, or the reverse.
+    /// - A level holds other models than its label's rule has.
     /// - A side's model names no side.
-    /// - The model set holds a meta model and the strategy has no meta, or the reverse.
     /// - A file or a directory cannot be written or synced.
     pub fn publish(&self, model_set: &StoredModelSet) -> anyhow::Result<PathBuf> {
+        let stored = &model_set.levels;
         anyhow::ensure!(
-            model_set.meta.is_some() == self.meta.is_some(),
+            stored.meta.is_some() == self.levels.meta.is_some(),
             "publishing a model set {} a meta model for a strategy {} a meta",
-            if model_set.meta.is_some() {
+            if stored.meta.is_some() {
                 "holding"
             } else {
                 "without"
             },
-            if self.meta.is_some() {
+            if self.levels.meta.is_some() {
                 "with"
             } else {
                 "without"
@@ -484,19 +495,35 @@ impl ModelStore {
             PUBLISHES.fetch_add(1, Ordering::Relaxed)
         );
         let models = directory.join(&publish);
-        fs::create_dir_all(&models)
-            .with_context(|| format!("creating the model set {}", directory.display()))?;
+        let mut calibrations = BTreeMap::new();
 
-        for model in &model_set.sides {
-            let side = model
-                .manifest
-                .side
-                .context("publishing a side's model that names no side")?;
-            write(&models.join(file(side.name())), model)?;
-        }
+        for ((level, config), (_, stored)) in self.levels.iter().zip(stored.iter()) {
+            let level_models = models.join(level.name());
+            fs::create_dir_all(&level_models)
+                .with_context(|| format!("creating the model set {}", directory.display()))?;
 
-        if let Some(meta) = &model_set.meta {
-            write(&models.join(file(META)), meta)?;
+            match (config.config.label, stored) {
+                (Label::NetR(NetR::Margins(_)), StoredLevel::Pair { sides, calibration }) => {
+                    for model in sides {
+                        let side = model
+                            .manifest
+                            .side
+                            .context("publishing a side's model that names no side")?;
+                        write(&level_models.join(file(side.name())), model)?;
+                    }
+                    calibrations.insert(level, *calibration);
+                }
+                (Label::NetR(NetR::Margin(_)), StoredLevel::One(model)) => {
+                    write(&level_models.join(file(MODEL)), model)?;
+                }
+                (label, _) => anyhow::bail!(
+                    "publishing a model set whose {} level holds other models than its label \
+                     {label:?} has",
+                    level.name()
+                ),
+            }
+            sync_directory(&level_models)
+                .with_context(|| format!("syncing the model set {}", directory.display()))?;
         }
 
         // The models' files are named on disk before the manifest listing them is written
@@ -507,7 +534,7 @@ impl ModelStore {
         let written = manifest.with_extension(format!("{EXTENSION}.{publish}.tmp"));
         let text = serde_json::to_string_pretty(&ModelSetManifest {
             publish,
-            calibration: model_set.calibration,
+            calibrations,
         })?;
         synced(&written, text.as_bytes())
             .and_then(|()| fs::rename(&written, &manifest))
@@ -518,28 +545,37 @@ impl ModelStore {
 
     /// Returns the model set valid from `valid_from`, as published.
     ///
+    /// Each level is read by its label's rule.
+    ///
     /// # Errors
     ///
-    /// Returns an error if there is none, or one of its files cannot be read.
+    /// Returns an error if there is none, one of its files cannot be read, or its manifest lacks
+    /// the calibration of a level's pair.
     pub fn read(&self, valid_from: Timestamp) -> anyhow::Result<StoredModelSet> {
         let manifest = self.manifest(valid_from)?;
         let models = self.model_set(valid_from).join(&manifest.publish);
-        let sides = self
-            .sides
-            .iter()
-            .map(|level| read(&models.join(file(level.side.name()))))
-            .collect::<anyhow::Result<_>>()?;
-        let meta = self
-            .meta
-            .as_ref()
-            .map(|_| read(&models.join(file(META))))
-            .transpose()?;
-        Ok(StoredModelSet {
-            valid_from,
-            sides,
-            calibration: manifest.calibration,
-            meta,
-        })
+        let levels = self.levels.try_map(|level, config| -> anyhow::Result<_> {
+            let level_models = models.join(level.name());
+
+            match config.config.label {
+                Label::NetR(NetR::Margins(margins)) => Ok(StoredLevel::Pair {
+                    sides: margins
+                        .sides()
+                        .map(|(side, _)| read(&level_models.join(file(side.name()))))
+                        .collect::<anyhow::Result<_>>()?,
+                    calibration: *manifest.calibrations.get(&level).with_context(|| {
+                        format!(
+                            "the model set's manifest holds no calibration of the {}'s pair",
+                            level.name()
+                        )
+                    })?,
+                }),
+                Label::NetR(NetR::Margin(_)) => Ok(StoredLevel::One(Box::new(read(
+                    &level_models.join(file(MODEL)),
+                )?))),
+            }
+        })?;
+        Ok(StoredModelSet { valid_from, levels })
     }
 
     /// Returns the model sets as a strategy swaps them in.
@@ -557,41 +593,74 @@ impl ModelStore {
 
     /// Loads the model set valid from `valid_from`.
     ///
-    /// Each model is checked against its level's feature names and the fingerprint.
+    /// Each level is loaded by its label's rule, each model checked against its level's feature
+    /// names and the fingerprint.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The model set cannot be read, including its meta model.
+    /// - The model set cannot be read.
     /// - A model fails its checks, naming its level.
-    /// - The calibration is for a different number of sides than the pair has.
+    /// - A pair's calibration is for a different number of sides than the pair has.
     fn load(&self, valid_from: Timestamp) -> anyhow::Result<ModelSet> {
         let stored = self.read(valid_from)?;
-        let models = stored
-            .sides
-            .iter()
-            .zip(&self.sides)
-            .map(|(model, level)| {
-                let loaded = model
-                    .load_side(&level.feature_names, &self.fingerprint)
-                    .with_context(|| format!("the {} model", level.side.name()))?;
-                Ok((level.side, loaded))
-            })
-            .collect::<anyhow::Result<_>>()?;
-        let meta = stored
-            .meta
-            .as_ref()
-            .zip(self.meta.as_ref())
-            .map(|(model, level)| {
-                model
-                    .load(&level.feature_names, &self.fingerprint)
-                    .context("the meta model")
-            })
-            .transpose()?;
-        Ok(ModelSet {
-            pair: Pair::new(models, stored.calibration)?,
-            meta,
-        })
+        let levels = self.levels.try_map(|level, config| {
+            let stored =
+                match level {
+                    Level::Primary => &stored.levels.primary,
+                    Level::Meta => stored.levels.meta.as_ref().context(
+                        "the model set holds no meta model, and the strategy has a meta",
+                    )?,
+                };
+            self.loaded(level, config, stored)
+        })?;
+        Ok(ModelSet { levels })
+    }
+
+    /// Loads the `stored` models of `level`, configured as `config`, by its label's rule.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a model fails its checks, naming its level, or `stored` holds other
+    /// models than the rule has.
+    fn loaded(
+        &self,
+        level: Level,
+        config: &ModelLevel,
+        stored: &StoredLevel,
+    ) -> anyhow::Result<LoadedLevel> {
+        let names = &config.feature_names;
+        match (config.config.label, stored) {
+            (Label::NetR(NetR::Margins(margins)), StoredLevel::Pair { sides, calibration }) => {
+                let models = sides
+                    .iter()
+                    .zip(margins.sides())
+                    .map(|(model, (side, _))| {
+                        let loaded =
+                            model.load_side(names, &self.fingerprint).with_context(|| {
+                                format!("the {}'s {} model", level.name(), side.name())
+                            })?;
+                        Ok((side, loaded))
+                    })
+                    .collect::<anyhow::Result<_>>()?;
+                Ok(LoadedLevel::Pair {
+                    pair: Pair::new(models, *calibration)?,
+                    margins,
+                })
+            }
+            (Label::NetR(NetR::Margin(margin)), StoredLevel::One(model)) => {
+                Ok(LoadedLevel::Filter {
+                    model: model
+                        .load(names, &self.fingerprint)
+                        .with_context(|| format!("the {} model", level.name()))?,
+                    margin: MetaMargin(margin),
+                })
+            }
+            (label, _) => anyhow::bail!(
+                "the {} level holds other models than its label {label:?} has",
+                level.name()
+            ),
+        }
     }
 
     /// Returns the manifest of the model set valid from `valid_from`.
@@ -652,44 +721,45 @@ impl SideLevel {
         self.side
     }
 
-    /// Returns the expected net R from which the side is traded (`ModelConfig::margins`).
+    /// Returns the expected net R from which the side is traded (`config::NetR::Margins`).
     #[must_use]
     pub const fn margin(&self) -> R {
         self.margin
     }
-
-    /// Returns the feature names of the side model, in the order of its rows
-    /// (`features::side_names`).
-    #[must_use]
-    pub fn feature_names(&self) -> &[String] {
-        &self.feature_names
-    }
 }
 
-impl MetaLevel {
+impl ModelLevel {
     #[must_use]
-    pub const fn config(&self) -> &MetaConfig {
+    pub const fn config(&self) -> &LevelConfig {
         &self.config
     }
 
-    /// Returns the feature names of the meta, in the order of its rows (`features::meta_names`).
+    /// Returns the feature names of the level's models, in the order of their rows
+    /// (`features::side_names` for a `margins` rule, `features::meta_names` for a `margin`).
     #[must_use]
     pub fn feature_names(&self) -> &[String] {
         &self.feature_names
+    }
+
+    /// Iterates over each side that a `margins` rule trades, the long first. A `margin` rule
+    /// trades none of its own.
+    pub fn sides(&self) -> impl Iterator<Item = SideLevel> {
+        let margins = match self.config.label {
+            Label::NetR(NetR::Margins(margins)) => Some(margins),
+            Label::NetR(NetR::Margin(_)) => None,
+        };
+        margins
+            .into_iter()
+            .flat_map(|margins| margins.sides())
+            .map(|(side, margin)| SideLevel { side, margin })
     }
 }
 
 impl ModelSet {
-    /// Returns the pair of its sides.
+    /// Returns its levels.
     #[must_use]
-    pub const fn pair(&self) -> &Pair {
-        &self.pair
-    }
-
-    /// Returns its meta model, or none if the strategy has no meta.
-    #[must_use]
-    pub const fn meta(&self) -> Option<&LoadedModel> {
-        self.meta.as_ref()
+    pub const fn levels(&self) -> &Levels<LoadedLevel> {
+        &self.levels
     }
 }
 
@@ -830,14 +900,11 @@ fn model_set_directory(
     config: &ModelConfig,
     version: u32,
 ) -> anyhow::Result<PathBuf> {
+    let levels = &config.levels;
     let key = Fingerprint::default()
-        .with(serde_json::to_string(&config.learner)?.as_bytes())
         .with(retrain_setting(config.retrain).as_bytes())
-        .with(&config.window.as_nanos().to_le_bytes())
-        .with(&config.calibration.as_nanos().to_le_bytes())
-        .with(&config.min_rows.to_le_bytes())
-        .with(margins_text(config.margins).as_bytes())
-        .with(meta_settings(config.meta.as_ref())?.as_bytes())
+        .with(level_settings(Level::Primary, Some(&levels.primary))?.as_bytes())
+        .with(level_settings(Level::Meta, levels.meta.as_ref())?.as_bytes())
         .with(format!("store version {version}").as_bytes());
     Ok(dataset_directory(root, strategy_id, fingerprint).join(key.to_string()))
 }
@@ -852,34 +919,41 @@ fn retrain_setting(retrain: Retrain) -> String {
     }
 }
 
-/// Returns the margins as the model set key holds them, each in R, as in `long 0.5R short none`.
+/// Returns the label as the model set key holds it, with its rule and settings, each margin in R,
+/// as in `net_r margins long 0.5R short none`.
 ///
 /// Margins in another unit are another store.
-fn margins_text(margins: Margins) -> String {
+fn label_text(label: Label) -> String {
     let margin = |margin: Option<R>| margin.map_or_else(|| "none".to_string(), |r| r.to_string());
-    format!(
-        "long {} short {}",
-        margin(margins.long),
-        margin(margins.short)
-    )
+
+    match label {
+        Label::NetR(NetR::Margins(margins)) => format!(
+            "net_r margins long {} short {}",
+            margin(margins.long),
+            margin(margins.short)
+        ),
+        Label::NetR(NetR::Margin(r)) => format!("net_r margin {r}"),
+    }
 }
 
-/// Returns the meta's training settings as the model set key holds them, or `no meta` for none.
+/// Returns the training settings of `level` as the model set key holds them, or `no <level>` for
+/// none.
 ///
 /// # Errors
 ///
-/// Returns an error if the meta's learner cannot be written as JSON.
-fn meta_settings(meta: Option<&MetaConfig>) -> anyhow::Result<String> {
-    let Some(meta) = meta else {
-        return Ok("no meta".to_string());
+/// Returns an error if the level's learner cannot be written as JSON.
+fn level_settings(level: Level, config: Option<&LevelConfig>) -> anyhow::Result<String> {
+    let Some(config) = config else {
+        return Ok(format!("no {}", level.name()));
     };
     Ok(format!(
-        "meta {} window {} calibration {} margin {} min_rows {}",
-        serde_json::to_string(&meta.learner)?,
-        meta.window.as_nanos(),
-        meta.calibration.as_nanos(),
-        meta.margin,
-        meta.min_rows
+        "{} label {} learner {} window {} calibration {} min_rows {}",
+        level.name(),
+        label_text(config.label),
+        serde_json::to_string(&config.learner)?,
+        config.window.as_nanos(),
+        config.calibration.as_nanos(),
+        config.min_rows
     ))
 }
 
@@ -1069,32 +1143,36 @@ mod tests {
             )
             .retrain(SignedDuration::from_hours(24))
             .dataset(venue())
-            .window(SignedDuration::from_hours(48))
-            .calibration(SignedDuration::from_hours(12))
-            .margins(Margins {
-                long: Some(R::new(0.5)),
-                short: Some(R::new(0.5)),
+            .levels(Levels {
+                primary: LevelConfig::builder()
+                    .label(Label::NetR(NetR::Margins(Margins {
+                        long: Some(R::new(0.5)),
+                        short: Some(R::new(0.5)),
+                    })))
+                    .window(SignedDuration::from_hours(48))
+                    .calibration(SignedDuration::from_hours(12))
+                    .min_rows(30)
+                    .learner(LearnerConfig::Fake {})
+                    .build(),
+                meta: None,
             })
-            .min_rows(30)
-            .learner(LearnerConfig::Fake {})
             .build()
     }
 
-    fn meta_config() -> MetaConfig {
-        MetaConfig::builder()
+    fn meta_config() -> LevelConfig {
+        LevelConfig::builder()
+            .label(Label::NetR(NetR::Margin(R::new(0.55))))
             .window(SignedDuration::from_hours(48))
             .calibration(SignedDuration::from_hours(12))
-            .margin(R::new(0.55))
             .min_rows(20)
             .learner(LearnerConfig::Fake {})
             .build()
     }
 
     fn with_meta() -> ModelConfig {
-        ModelConfig {
-            meta: Some(meta_config()),
-            ..config()
-        }
+        let mut config = config();
+        config.levels.meta = Some(meta_config());
+        config
     }
 
     fn blueprint(config: &ModelConfig) -> ModelBlueprint {
@@ -1176,13 +1254,24 @@ mod tests {
     fn model_set(valid_from: &str, rows: &[Vec<f64>], meta: bool) -> StoredModelSet {
         StoredModelSet {
             valid_from: at(valid_from),
-            sides: Side::BOTH
-                .into_iter()
-                .map(|side| model(Some(side), rows))
-                .collect(),
-            calibration: PAIR,
-            meta: meta.then(|| model(None, rows)),
+            levels: Levels {
+                primary: StoredLevel::Pair {
+                    sides: Side::BOTH
+                        .into_iter()
+                        .map(|side| model(Some(side), rows))
+                        .collect(),
+                    calibration: PAIR,
+                },
+                meta: meta.then(|| StoredLevel::One(Box::new(model(None, rows)))),
+            },
         }
+    }
+
+    fn sides_of(model_set: &mut StoredModelSet) -> &mut Vec<StoredModel> {
+        let StoredLevel::Pair { sides, .. } = &mut model_set.levels.primary else {
+            panic!("no pair");
+        };
+        sides
     }
 
     #[rstest]
@@ -1214,6 +1303,78 @@ mod tests {
         assert_eq!(models.model_sets().unwrap(), []);
     }
 
+    /// The files of a publish, relative to its directory, in order.
+    fn files_of(models: &ModelStore, valid_from: Timestamp) -> Vec<String> {
+        let publish = models
+            .model_set(valid_from)
+            .join(models.manifest(valid_from).unwrap().publish);
+        let mut files = vec![];
+
+        for level in fs::read_dir(&publish).unwrap() {
+            let level = level.unwrap().path();
+            for file in fs::read_dir(&level).unwrap() {
+                let file = file.unwrap().path();
+                files.push(file.strip_prefix(&publish).unwrap().display().to_string());
+            }
+        }
+        files.sort();
+        files
+    }
+
+    #[rstest]
+    fn a_published_model_set_holds_a_directory_per_level_with_the_files_of_its_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = models(dir.path(), &with_meta());
+
+        models
+            .publish(&model_set(MIDNIGHT, &[vec![0.5]], true))
+            .unwrap();
+
+        assert_eq!(
+            files_of(&models, at(MIDNIGHT)),
+            ["meta/model.json", "primary/long.json", "primary/short.json"]
+        );
+        assert_eq!(
+            models.manifest(at(MIDNIGHT)).unwrap().calibrations,
+            BTreeMap::from([(Level::Primary, PAIR)])
+        );
+    }
+
+    #[rstest]
+    fn a_model_set_whose_level_holds_other_models_than_its_rule_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = models(dir.path(), &with_meta());
+        let mut published = model_set(MIDNIGHT, &[vec![0.5]], true);
+        published.levels.meta = Some(published.levels.primary.clone());
+
+        let err = models.publish(&published).unwrap_err().to_string();
+
+        assert!(err.contains("meta"), "{err}");
+        assert_eq!(models.model_sets().unwrap(), []);
+    }
+
+    #[rstest]
+    fn a_long_only_level_reads_its_long_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut long_only = config();
+        long_only.levels.primary.label = Label::NetR(NetR::Margins(Margins {
+            long: Some(R::new(0.5)),
+            short: None,
+        }));
+        let models = models(dir.path(), &long_only);
+        let mut published = model_set(MIDNIGHT, &[vec![0.5]], false);
+        sides_of(&mut published).truncate(1);
+        let StoredLevel::Pair { calibration, .. } = &mut published.levels.primary else {
+            panic!("{published:?}");
+        };
+        calibration.side_call = None;
+
+        models.publish(&published).unwrap();
+
+        assert_eq!(files_of(&models, at(MIDNIGHT)), ["primary/long.json"]);
+        assert_eq!(models.read(at(MIDNIGHT)).unwrap(), published);
+    }
+
     #[rstest]
     fn missing_and_infinite_probe_values_read_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -1229,7 +1390,8 @@ mod tests {
         let read = models.read(at(MIDNIGHT)).unwrap();
 
         let bits = |values: &[f64]| -> Vec<u64> { values.iter().map(|v| v.to_bits()).collect() };
-        let (rows_read, predictions): (Vec<f64>, Vec<f64>) = read.sides[0]
+        let mut read = read;
+        let (rows_read, predictions): (Vec<f64>, Vec<f64>) = sides_of(&mut read)[0]
             .manifest
             .probes
             .iter()
@@ -1285,10 +1447,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let models = models(dir.path(), &config());
         let rows = [vec![0.5]];
-        let stopped = StoredModelSet {
-            sides: vec![model(Some(Side::Long), &rows), model(None, &rows)],
-            ..model_set(MIDNIGHT, &rows, false)
-        };
+        let mut stopped = model_set(MIDNIGHT, &rows, false);
+        *sides_of(&mut stopped) = vec![model(Some(Side::Long), &rows), model(None, &rows)];
 
         let err = models.publish(&stopped).unwrap_err().to_string();
 
@@ -1354,30 +1514,45 @@ mod tests {
         config
     }
 
-    fn meta_changed(change: fn(&mut MetaConfig)) -> ModelConfig {
+    fn meta_changed(change: fn(&mut LevelConfig)) -> ModelConfig {
         let mut config = with_meta();
-        change(config.meta.as_mut().unwrap());
+        change(config.levels.meta.as_mut().unwrap());
+        config
+    }
+
+    fn primary_changed(change: fn(&mut LevelConfig)) -> ModelConfig {
+        let mut config = with_meta();
+        change(&mut config.levels.primary);
+        config
+    }
+
+    fn margins_changed(change: fn(&mut Margins)) -> ModelConfig {
+        let mut config = with_meta();
+        let Label::NetR(NetR::Margins(margins)) = &mut config.levels.primary.label else {
+            panic!("no margins");
+        };
+        change(margins);
         config
     }
 
     /// The reference stake is the config's risk applied to the dataset balance.
     #[rstest]
-    #[case::another_learner(changed(with_meta(), |config| config.learner = LearnerConfig::Baseline {}))]
+    #[case::another_learner(primary_changed(|primary| primary.learner = LearnerConfig::Baseline {}))]
     #[case::retrained_weekly(changed(with_meta(), |config| {
         config.retrain = Retrain::Every(SignedDuration::from_hours(168));
     }))]
     #[case::never_retrained(changed(with_meta(), |config| config.retrain = Retrain::Never))]
-    #[case::another_window(changed(with_meta(), |config| config.window = SignedDuration::from_hours(72)))]
-    #[case::another_calibration(changed(with_meta(), |config| {
-        config.calibration = SignedDuration::from_hours(6);
+    #[case::another_window(primary_changed(|primary| primary.window = SignedDuration::from_hours(72)))]
+    #[case::another_calibration(primary_changed(|primary| {
+        primary.calibration = SignedDuration::from_hours(6);
     }))]
     #[case::another_target(changed(with_meta(), |config| {
         config.target.spec.limit = SignedDuration::from_mins(30);
     }))]
-    #[case::more_rows(changed(with_meta(), |config| config.min_rows = 50))]
-    #[case::another_long_margin(changed(with_meta(), |config| config.margins.long = Some(R::new(0.75))))]
-    #[case::another_short_margin(changed(with_meta(), |config| config.margins.short = Some(R::new(0.75))))]
-    #[case::no_short(changed(with_meta(), |config| config.margins.short = None))]
+    #[case::more_rows(primary_changed(|primary| primary.min_rows = 50))]
+    #[case::another_long_margin(margins_changed(|margins| margins.long = Some(R::new(0.75))))]
+    #[case::another_short_margin(margins_changed(|margins| margins.short = Some(R::new(0.75))))]
+    #[case::no_short(margins_changed(|margins| margins.short = None))]
     #[case::another_risk(changed(with_meta(), |config| config.target.risk = "1%".parse().unwrap()))]
     #[case::another_dataset_balance(changed(with_meta(), |config| {
         config.dataset.balance = Money::from("20000000 USD");
@@ -1388,11 +1563,9 @@ mod tests {
     #[case::another_meta_calibration(meta_changed(|meta| {
         meta.calibration = SignedDuration::from_hours(6);
     }))]
-    #[case::another_meta_margin(meta_changed(|meta| meta.margin = R::new(0.6)))]
+    #[case::another_meta_margin(meta_changed(|meta| meta.label = Label::NetR(NetR::Margin(R::new(0.6)))))]
     #[case::more_meta_rows(meta_changed(|meta| meta.min_rows = 30))]
-    fn any_other_setting_of_the_sides_or_the_meta_lists_none_of_the_model_sets(
-        #[case] other: ModelConfig,
-    ) {
+    fn any_other_setting_of_a_level_lists_none_of_the_model_sets(#[case] other: ModelConfig) {
         let dir = tempfile::tempdir().unwrap();
         models(dir.path(), &with_meta())
             .publish(&model_set(MIDNIGHT, &[vec![0.5]], true))
@@ -1430,11 +1603,11 @@ mod tests {
     #[rstest]
     #[case::without_a_meta(
         config(),
-        "de9488a0af76c9eb1ca60369056a7ed348d14d366627cbb7fb43af5f9861fd6f"
+        "09286b0e418a39315baab739f7103f094d7cb6662a2281e69273b4e5e86916d1"
     )]
     #[case::with_a_meta(
         with_meta(),
-        "03bf2de6d834d3508b955378eb2f8187779466d2951e987b9ef69db7102a00d2"
+        "34864cb87296847dbdcdb241c5b51f9ece5d052d05b51d9a50c94d098a75a474"
     )]
     fn a_fixed_strategys_model_sets_keep_their_directory(
         #[case] config: ModelConfig,
@@ -1483,7 +1656,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_model_is_refused_at_the_other_levels_load() {
+    fn a_model_is_refused_at_the_other_rules_load() {
         let side = model(Some(Side::Long), &[]);
         let meta = model(None, &[]);
         let (names, fingerprint) = (&side.manifest.feature_names, &side.manifest.fingerprint);
@@ -1492,7 +1665,7 @@ mod tests {
         let meta_as_side = meta.load_side(names, fingerprint).unwrap_err().to_string();
 
         assert!(side_as_meta.contains("no level line"), "{side_as_meta}");
-        assert!(side_as_meta.contains("meta"), "{side_as_meta}");
+        assert!(side_as_meta.contains("one-model"), "{side_as_meta}");
         assert!(
             meta_as_side.contains("a level line of its own"),
             "{meta_as_side}"
@@ -1505,9 +1678,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let models = models(dir.path(), &config());
         let fingerprint = blueprint(&config()).fingerprint().unwrap().to_string();
-        let names = models.side(Side::Long).unwrap().feature_names().to_vec();
+        let names = models.levels().primary.feature_names().to_vec();
         let mut published = model_set(MIDNIGHT, &[], false);
-        for stored in &mut published.sides {
+        for stored in sides_of(&mut published) {
             stored.manifest.fingerprint.clone_from(&fingerprint);
             stored.manifest.feature_names.clone_from(&names);
             let set = TrainingSet::new(2, vec![0.2, 0.0], vec![0.0]).unwrap();
@@ -1518,8 +1691,10 @@ mod tests {
         let midnight = at(MIDNIGHT);
 
         let (_, model_set) = model_sets.at(midnight, &[midnight]).unwrap().unwrap();
-        let expected = model_set
-            .pair()
+        let LoadedLevel::Pair { pair, .. } = &model_set.levels().primary else {
+            panic!("{model_set:?}");
+        };
+        let expected = pair
             .expect(&PerSide {
                 long: SideRow::new(&[0.4], &[0.02]),
                 short: SideRow::new(&[0.1], &[0.02]),
@@ -1575,6 +1750,7 @@ mod tests {
         let path = models
             .model_set(at(MIDNIGHT))
             .join(manifest.publish)
+            .join(Level::Primary.name())
             .join(file(Side::Long.name()));
         let current = serde_json::to_value(model(Some(Side::Long), &[])).unwrap();
         fs::write(&path, earlier(current).to_string()).unwrap();

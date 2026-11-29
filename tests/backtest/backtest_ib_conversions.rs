@@ -175,9 +175,11 @@ fn model_config() -> String {
         decision = {{ every = "1h" }}
         target = {{ bracket = {{ take_profit = {{ bps = 7.5 }}, stop = {{ bps = 7.5 }} }}, limit = "45m" }}
         retrain = "24h"
+
+        [model.primary]
         window = "46h"
         calibration = "12h"
-        margins = {{ long = "0R", short = "0R" }}
+        label = {{ net_r = {{ margins = {{ long = "0R", short = "0R" }} }} }}
         min_rows = 1
         learner = {{ kind = "fake" }}
         "#,

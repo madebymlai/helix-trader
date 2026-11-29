@@ -15,7 +15,7 @@
 //! The meta's rows come from its window, which reaches back from its train. Each row is decided
 //! through the code a strategy decides through (`deciding::DecidingModels::pick_among`). The
 //! decider is the out-of-fold pair that the train fits as of the window's start (`train`), so the
-//! rows are out of sample. No store holds the out-of-fold pair. The meta decides beside the sides
+//! rows are out of sample. No store holds the out-of-fold pair. The meta decides beside the primary
 //! that its train fits as of its own time, in the one model set the train publishes. A row with no
 //! side picked is not a row of the meta.
 //!

@@ -16,10 +16,10 @@ use crate::{
     backtest::Commission,
     model::{
         calibration::{Ksplit, Line},
-        config::{Margins, MetaConfig, ModelConfig},
+        config::{Label, LevelConfig, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         learner::{LearnerConfig, LightGbmConfig, TrainingSet},
-        store::{SideModel, StoredModel, StoredModelSet},
+        store::{SideModel, StoredLevel, StoredModel, StoredModelSet},
     },
 };
 
@@ -215,10 +215,9 @@ fn a_store_listing_again_is_listed_again() {
 }
 
 fn with_both_and_meta() -> ModelConfig {
-    ModelConfig {
-        meta: Some(meta()),
-        ..both_sides()
-    }
+    let mut config = both_sides();
+    config.levels.meta = Some(meta());
+    config
 }
 
 /// The short predicts `r(3)` and is never picked. The meta expects 0.25R, which clears its margin
@@ -236,13 +235,14 @@ fn model_set(valid_from: &str, long: usize) -> StoredModelSet {
 }
 
 fn model_of(model_set: &mut StoredModelSet, side: Option<Side>) -> &mut StoredModel {
-    match side {
-        Some(side) => model_set
-            .sides
+    let levels = &mut model_set.levels;
+    match (side, &mut levels.primary, levels.meta.as_mut()) {
+        (Some(side), StoredLevel::Pair { sides, .. }, _) => sides
             .iter_mut()
             .find(|model| model.manifest.side == Some(side))
             .unwrap(),
-        None => model_set.meta.as_mut().unwrap(),
+        (None, _, Some(StoredLevel::One(meta))) => meta,
+        _ => panic!("no such model"),
     }
 }
 
@@ -290,22 +290,34 @@ fn meta_without_a_level_line(model_set: &mut StoredModelSet) {
 }
 
 fn pair_calibrated_as_one_side(model_set: &mut StoredModelSet) {
-    model_set.calibration.side_call = None;
+    let StoredLevel::Pair { calibration, .. } = &mut model_set.levels.primary else {
+        panic!("no pair");
+    };
+    calibration.side_call = None;
 }
 
 /// The 10:00 set has its long `r(7)`, the noon set `r(9)` mutated by `refuse`. Each decision from
 /// noon fails with an error naming the model set and `check`, and enters no trade on either set.
 /// Published again whole, the noon set is read again and used.
 #[rstest]
-#[case::of_the_longs_feature_names(long_of_other_feature_names as Refuse, "the long model: its features")]
-#[case::of_the_longs_fingerprint(long_of_another_fingerprint, "the long model: its fingerprint")]
-#[case::of_the_longs_width(long_of_another_width, "the long model: it takes 3 features")]
-#[case::of_the_longs_probes(long_not_predicting_its_probes, "the long model: it predicts")]
+#[case::of_the_longs_feature_names(long_of_other_feature_names as Refuse, "the primary's long model: its features")]
+#[case::of_the_longs_fingerprint(
+    long_of_another_fingerprint,
+    "the primary's long model: its fingerprint"
+)]
+#[case::of_the_longs_width(long_of_another_width, "the primary's long model: it takes 3 features")]
+#[case::of_the_longs_probes(
+    long_not_predicting_its_probes,
+    "the primary's long model: it predicts"
+)]
 #[case::of_a_long_with_a_level_line(
     long_with_a_level_line,
-    "the long model: its manifest has a level line"
+    "the primary's long model: its manifest has a level line"
 )]
-#[case::of_the_shorts_fingerprint(short_of_another_fingerprint, "the short model: its fingerprint")]
+#[case::of_the_shorts_fingerprint(
+    short_of_another_fingerprint,
+    "the primary's short model: its fingerprint"
+)]
 #[case::of_the_metas_fingerprint(meta_of_another_fingerprint, "the meta model: its fingerprint")]
 #[case::of_a_meta_without_its_level_line(
     meta_without_a_level_line,
@@ -368,12 +380,13 @@ fn a_side_expected_to_clear_its_margin_is_taken_with_its_expected_r_level_and_si
 #[case::the_long_expected_the_more(both_sides(), (7, 6), Some((Side::Long, 7)))]
 #[case::two_expected_alike(both_sides(), (7, 7), None)]
 #[case::neither_clearing_its_margin(
-    ModelConfig {
-        margins: Margins {
+    {
+        let mut config = config();
+        config.levels.primary.label = Label::NetR(NetR::Margins(Margins {
             long: Some(R::new(0.5)),
             short: Some(R::new(0.5)),
-        },
-        ..config()
+        }));
+        config
     },
     (7, 3),
     None
@@ -434,7 +447,10 @@ fn pair_in_hand() -> Pair {
 fn a_pair_in_hand_is_picked_among_on_its_calibrated_expectation() {
     let picked = DecidingModels::pick_among(
         &pair_in_hand(),
-        [(Side::Long, R::new(0.0)), (Side::Short, R::new(0.0))],
+        Margins {
+            long: Some(R::new(0.0)),
+            short: Some(R::new(0.0)),
+        },
         &rows_of_one(),
     )
     .unwrap()
@@ -455,7 +471,10 @@ fn a_pair_in_hand_is_picked_among_on_its_calibrated_expectation() {
 fn a_side_of_a_pair_in_hand_is_held_to_its_own_margin() {
     let picked = DecidingModels::pick_among(
         &pair_in_hand(),
-        [(Side::Long, R::new(0.0)), (Side::Short, R::new(0.35))],
+        Margins {
+            long: Some(R::new(0.0)),
+            short: Some(R::new(0.35)),
+        },
         &rows_of_one(),
     )
     .unwrap();
@@ -579,8 +598,8 @@ fn a_meta_never_decides_beside_the_sides_of_another_model_set() {
     assert_eq!(at_noon, None);
 }
 
-fn lightgbm_meta() -> MetaConfig {
-    MetaConfig {
+fn lightgbm_meta() -> LevelConfig {
+    LevelConfig {
         learner: LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
         ..meta()
     }
@@ -602,7 +621,7 @@ fn learned_meta(config: &ModelConfig) -> StoredModel {
             }
         }
     }
-    let learner = &config.meta.as_ref().unwrap().learner;
+    let learner = &config.levels.meta.as_ref().unwrap().learner;
     let fitted = learner
         .fit(&TrainingSet::new(4, rows, labels).unwrap())
         .unwrap();
@@ -614,10 +633,8 @@ fn learned_meta(config: &ModelConfig) -> StoredModel {
 
 fn learned_meta_decision(side: Side, tenths: usize) -> Option<Taken> {
     let root = tempfile::tempdir().unwrap();
-    let config = ModelConfig {
-        meta: Some(lightgbm_meta()),
-        ..both_sides()
-    };
+    let mut config = both_sides();
+    config.levels.meta = Some(lightgbm_meta());
     let meta = learned_meta(&config);
     let sides = Side::BOTH.map(|traded| (traded, if traded == side { tenths } else { 2 }));
     let mut models = published_with(root.path(), &config, &sides, Some(meta));

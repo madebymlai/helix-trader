@@ -42,12 +42,14 @@ const CONFIG: &str = r#"
     decision = { every = "1h" }
     target = { limit = "30m", atr = { period = 1 } }
     retrain = "24h"
+    dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
+
+    [model.primary]
     window = "46h"
     calibration = "12h"
-    margins = { short = "0R" }
+    label = { net_r = { margins = { short = "0R" } } }
     min_rows = 1
     learner = { kind = "fake" }
-    dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
 "#;
 
 fn day(day: i64) -> Timestamp {
@@ -245,7 +247,7 @@ fn a_train_over_a_span_goes_on_past_a_failed_retrain_time_and_fails_listing_it()
 
     for line in [
         "  Dataset days: 2 built, 0 cached",
-        "  Rows of the sides: 0 fit, 2 calibration, min_rows 1",
+        "  Rows of the primary: 0 fit, 2 calibration, min_rows 1",
     ] {
         assert!(report.contains(&line), "{line}: {report:#?}");
     }
@@ -423,7 +425,7 @@ fn with_meta() -> String {
     [model.meta]
     window = \"24h\"
     calibration = \"12h\"
-    margin = \"-1000R\"
+    label = {{ net_r = {{ margin = \"-1000R\" }} }}
     min_rows = 1
     learner = {{ kind = \"fake\" }}
 "

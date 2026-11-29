@@ -62,12 +62,14 @@ const CONFIG: &str = r#"
     decision = { every = "1h" }
     target = { limit = "30m", atr = { period = 1 } }
     retrain = "24h"
+    dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
+
+    [model.primary]
     window = "46h"
     calibration = "12h"
-    margins = { long = "-1e9R" }
+    label = { net_r = { margins = { long = "-1e9R" } } }
     min_rows = 1
     learner = { kind = "fake" }
-    dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
 "#;
 
 const GCG27: &str = "GCG27.GLBX";
@@ -258,12 +260,14 @@ mod on_october_s_future {
         decision = { every = "1h" }
         target = { limit = "30m", atr = { period = 1 } }
         retrain = "24h"
+        dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
+
+        [model.primary]
         window = "46h"
         calibration = "12h"
-        margins = { long = "-1e9R" }
+        label = { net_r = { margins = { long = "-1e9R" } } }
         min_rows = 1
         learner = { kind = "fake" }
-        dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
     "#;
 
     const GCV26: &str = "GCV26.GLBX";

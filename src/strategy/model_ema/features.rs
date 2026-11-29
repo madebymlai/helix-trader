@@ -95,9 +95,11 @@ mod tests {
         decision = { every = "1h" }
         target = { limit = "30m", atr = { period = 3 } }
         retrain = "24h"
+
+        [model.primary]
         window = "48h"
         calibration = "12h"
-        margins = { long = "0.5R", short = "0.5R" }
+        label = { net_r = { margins = { long = "0.5R", short = "0.5R" } } }
         min_rows = 30
         learner = { kind = "baseline" }
     "#;
