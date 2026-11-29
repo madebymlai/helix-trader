@@ -21,7 +21,7 @@ use nautilus_analysis::{
 use nautilus_core::UnixNanos;
 use serde::{Deserialize, Serialize};
 
-use super::{dataset::DatasetRow, targets::Side};
+use super::{dataset::DatasetRow, features::LevelFeatures, targets::Side};
 use crate::strategy::risk::R;
 
 /// The multiple of the commission that the stressed earnings use.
@@ -128,9 +128,15 @@ impl Earnings {
 }
 
 impl Example {
-    pub(super) fn of_side(row: &DatasetRow, side: Side) -> Self {
+    /// The example of a side model of the level reading `features`, on `side`'s trade at `row`.
+    pub(super) fn of_side(row: &DatasetRow, side: Side, features: &LevelFeatures) -> Self {
+        Self::on(row, side, row.side(side, features).features)
+    }
+
+    /// The example of the model row `features`, on `side`'s trade at `row`.
+    pub(super) fn on(row: &DatasetRow, side: Side, features: Vec<f64>) -> Self {
         Self {
-            features: row.side(side).features,
+            features,
             trade: row.trade(side),
             ts_event: row.ts_event,
             settled_at: row.settled_at,

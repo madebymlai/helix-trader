@@ -23,8 +23,10 @@
 //! Backtest and live read the same list.
 //!
 //! Only a model's blueprint (`blueprint::ModelBlueprint`) builds a `ModelStore`. The blueprint
-//! computes the fingerprint once. The store holds each level's feature names. A train publishes its
-//! models with them, and each model is checked against them.
+//! computes the fingerprint once. The store holds the features each level reads
+//! (`features::LevelFeatures`) and the feature names of its models, those features then its rule's
+//! extras. A train publishes its models with them, and each model is checked against them. A
+//! loaded level holds its features, from which a decision builds the level's rows.
 //!
 //! `Swap` uses the latest valid model set at each decision, loaded and checked as a whole. If a
 //! model set fails a check, `Swap` refuses it with an error naming the model set and the check. No
@@ -77,7 +79,7 @@ use super::{
     config::{Label, Level, LevelConfig, Levels, Margins, ModelConfig, NetR},
     deciding::SideRow,
     earnings::MetaMargin,
-    features::{Fingerprint, meta_names, side_names},
+    features::{Fingerprint, LevelFeatures},
     learner::{LearnerConfig, Model, SavedModel},
     schedule::Retrain,
     targets::{PerSide, Side, TargetConfig},
@@ -109,10 +111,12 @@ pub struct ModelStore {
     levels: Levels<ModelLevel>,
 }
 
-/// A level of a model store, with its config and the feature names of its models.
+/// A level of a model store, with its config, the features it reads and the feature names of its
+/// models.
 #[derive(Debug, Clone)]
 pub struct ModelLevel {
     config: LevelConfig,
+    features: LevelFeatures,
     feature_names: Vec<String>,
 }
 
@@ -157,15 +161,21 @@ pub struct ModelSet {
     levels: Levels<LoadedLevel>,
 }
 
-/// A level of a model set, loaded and checked by its label's rule, with the rule's settings.
+/// A level of a model set, loaded and checked by its label's rule, with the rule's settings and
+/// the features the level reads.
 #[derive(Debug)]
 pub enum LoadedLevel {
     /// A `margins` rule: picks the side.
-    Pair { pair: Pair, margins: Margins },
+    Pair {
+        pair: Pair,
+        margins: Margins,
+        features: LevelFeatures,
+    },
     /// A `margin` rule: takes or leaves the side picked.
     Filter {
         model: LoadedModel,
         margin: MetaMargin,
+        features: LevelFeatures,
     },
 }
 
@@ -385,14 +395,18 @@ impl ModelStore {
         let (features, config) = (blueprint.features(), blueprint.config());
         let directory =
             model_set_directory(root, blueprint.strategy_id(), fingerprint, config, VERSION)?;
-        let levels = config.levels.map(|_, level| ModelLevel {
-            feature_names: match level.label {
-                Label::NetR(NetR::Margins(_)) => {
-                    side_names(features.names(), &config.target.payoff_names())
-                }
-                Label::NetR(NetR::Margin(_)) => meta_names(features.names()),
-            },
-            config: level.clone(),
+        let levels = config.levels.map(|of, level| {
+            let features = features.level(of);
+            ModelLevel {
+                feature_names: match level.label {
+                    Label::NetR(NetR::Margins(_)) => {
+                        features.side_names(&config.target.payoff_names())
+                    }
+                    Label::NetR(NetR::Margin(_)) => features.meta_names(),
+                },
+                features,
+                config: level.clone(),
+            }
         });
         Ok(Self {
             directory,
@@ -646,6 +660,7 @@ impl ModelStore {
                 Ok(LoadedLevel::Pair {
                     pair: Pair::new(models, *calibration)?,
                     margins,
+                    features: config.features.clone(),
                 })
             }
             (Label::NetR(NetR::Margin(margin)), StoredLevel::One(model)) => {
@@ -654,6 +669,7 @@ impl ModelStore {
                         .load(names, &self.fingerprint)
                         .with_context(|| format!("the {} model", level.name()))?,
                     margin: MetaMargin(margin),
+                    features: config.features.clone(),
                 })
             }
             (label, _) => anyhow::bail!(
@@ -734,8 +750,15 @@ impl ModelLevel {
         &self.config
     }
 
+    /// Returns the features the level reads.
+    #[must_use]
+    pub const fn features(&self) -> &LevelFeatures {
+        &self.features
+    }
+
     /// Returns the feature names of the level's models, in the order of their rows
-    /// (`features::side_names` for a `margins` rule, `features::meta_names` for a `margin`).
+    /// (`LevelFeatures::side_names` for a `margins` rule, `LevelFeatures::meta_names` for a
+    /// `margin`).
     #[must_use]
     pub fn feature_names(&self) -> &[String] {
         &self.feature_names
@@ -1696,8 +1719,12 @@ mod tests {
         };
         let expected = pair
             .expect(&PerSide {
-                long: SideRow::new(&[0.4], &[0.02]),
-                short: SideRow::new(&[0.1], &[0.02]),
+                long: SideRow {
+                    features: vec![0.4, 0.02],
+                },
+                short: SideRow {
+                    features: vec![0.1, 0.02],
+                },
             })
             .unwrap();
 

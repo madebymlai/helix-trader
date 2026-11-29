@@ -23,7 +23,7 @@ use helix_trader::{
     backtest::Backtest,
     model::{
         ModelPart, ModelStrategy,
-        features::side_names,
+        config::Level,
         handle::Mode,
         launcher::{Launcher, RetrainActor, Retrained},
         learner::TrainingSet,
@@ -177,7 +177,9 @@ fn publish_with(models: &Path, at: Timestamp, change: impl FnOnce(&mut StoredMod
     let config = ModelEmaConfig::load(CONFIG).unwrap();
     let blueprint = ModelEma::blueprint(&config).unwrap();
     let features = ModelEmaParams::features(&config).unwrap();
-    let names = side_names(features.names(), &config.model().target.payoff_names());
+    let names = features
+        .level(Level::Primary)
+        .side_names(&config.model().target.payoff_names());
     let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![r(6)]).unwrap();
     let mut model = baseline_stored(
         blueprint.fingerprint().unwrap().to_string(),

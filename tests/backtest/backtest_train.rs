@@ -13,8 +13,8 @@ use std::{path::Path, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{Label, LevelConfig, Levels, Margins, ModelConfig, NetR},
-        features::{Feature, FeatureSet, side_names},
+        config::{Label, Level, LevelConfig, Levels, Margins, ModelConfig, NetR},
+        features::{Feature, FeatureSet},
         learner::{LearnerConfig, LightGbmConfig},
         store::{StoredLevel, StoredModelSet},
         targets::Side,
@@ -175,7 +175,9 @@ fn train_at_t_publishes_each_side_whose_probes_reload_to_identical_predictions()
         .to_string();
 
     // A side's model reads the strategy's features, then the bracket's payoff features
-    let names = side_names(features().names(), &target().payoff_names());
+    let names = features()
+        .level(Level::Primary)
+        .side_names(&target().payoff_names());
     let model_set = model_set(models.path(), t());
     assert_eq!(model_set.valid_from, t());
     let StoredLevel::Pair { sides, calibration } = model_set.levels.primary else {

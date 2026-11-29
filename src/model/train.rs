@@ -7,7 +7,8 @@
 //! (`model::meta`). Each level's models follow its label's rule, and the train branches on the pair
 //! of rules in one place (`Training::model_set`). The primary's `margins` give it a model for each
 //! side it trades. A side's model regresses that side's realized net R
-//! (`earnings::Example::realized`) on a row's features, then the side's payoff features
+//! (`earnings::Example::realized`) on a row's values of the primary's features
+//! (`features::LevelFeatures`), then the side's payoff features
 //! (`dataset::DatasetRow::side`). It uses the names its model store checks
 //! (`store::ModelLevel::feature_names`). The sides share rows, window and calibration. The meta's
 //! `margin` gives it one model.
@@ -79,6 +80,7 @@ use super::{
     dataset::{Dataset, DatasetRow, DaysRead, SchemaMismatch},
     deciding::DecidingModels,
     earnings::Example,
+    features::LevelFeatures,
     learner::{LearnerConfig, SavedModel, TrainingSet},
     meta,
     schedule::{Fit, Fits, Plan, Schedule},
@@ -105,6 +107,8 @@ pub struct Training {
 #[derive(Debug)]
 struct Fitting {
     label: Label,
+    /// The features the level reads.
+    features: LevelFeatures,
     feature_names: Vec<String>,
     calibration: SignedDuration,
     min_rows: usize,
@@ -318,8 +322,10 @@ impl Training {
                 at,
             },
         );
-        let examples = meta::examples(&window, |sides| {
-            DecidingModels::pick_among(&pair, margins, sides)
+        let primary = &self.levels.primary.features;
+        let examples = meta::examples(&window, &level.features, |row| {
+            let sides = primary.side_rows(&row.features, row.payoffs());
+            DecidingModels::pick_among(&pair, margins, &sides)
         })
         .context("making the meta model's rows")?;
         let fitted = level
@@ -364,7 +370,7 @@ impl Training {
             .map(|row| {
                 fits.iter()
                     .map(|fit| {
-                        let example = Example::of_side(row, fit.side);
+                        let example = Example::of_side(row, fit.side, &level.features);
                         let prediction = finite_prediction(
                             fit.model.predict(&example.features)?,
                             fit.side.name(),
@@ -393,7 +399,7 @@ impl Training {
         for (i, fit) in fits.into_iter().enumerate() {
             let probes = spread(calibrating.len())
                 .map(|row| Probe {
-                    row: calibrating[row].side(fit.side).features,
+                    row: calibrating[row].side(fit.side, &level.features).features,
                     prediction: predicted[row][i].0,
                 })
                 .collect();
@@ -447,6 +453,7 @@ impl Fitting {
         let config = level.config();
         Self {
             label: config.label,
+            features: level.features().clone(),
             feature_names: level.feature_names().to_vec(),
             calibration: config.calibration,
             min_rows: config.min_rows,
@@ -619,14 +626,18 @@ fn fit_side(
     };
     let fitting: Vec<Example> = fitted
         .iter()
-        .map(|row| Example::of_side(row, side))
+        .map(|row| Example::of_side(row, side, &level.features))
         .collect();
     let model = level
         .learner
         .fit(&set(&fitting).context("fitting on the fit slice")?)?;
     let trained: Vec<Example> = fitting
         .into_iter()
-        .chain(calibrating.iter().map(|row| Example::of_side(row, side)))
+        .chain(
+            calibrating
+                .iter()
+                .map(|row| Example::of_side(row, side, &level.features)),
+        )
         .collect();
     let baseline = baseline(&set(&trained)?, &trained[0].features)?;
     Ok(SideFit {
@@ -726,11 +737,11 @@ mod tests {
         model::{
             blueprint::ModelBlueprint,
             calibration::Line,
-            config::{LevelConfig, Margins, ModelConfig},
+            config::{Level, LevelConfig, Margins, ModelConfig},
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
             deciding::testing::unchanged,
-            features::{FeatureSet, meta_names, side_names, side_row},
+            features::FeatureSet,
             learner::LearnerConfig,
             schedule::Retrain,
             store::ModelStore,
@@ -748,9 +759,16 @@ mod tests {
     const STRATEGY: &str = "TRAIN-001";
 
     const MID: Declared<EmaArgs> = Declared::new("mid_0");
+    const MID_1: Declared<EmaArgs> = Declared::new("mid_1");
 
     fn tables() -> IndicatorsConfig {
-        toml::from_str(r#"mid_0 = { period = 1, price_type = "MID" }"#).unwrap()
+        toml::from_str(
+            r#"
+            mid_0 = { period = 1, price_type = "MID" }
+            mid_1 = { period = 2, price_type = "MID" }
+            "#,
+        )
+        .unwrap()
     }
 
     fn features() -> Rc<FeatureSet> {
@@ -837,26 +855,32 @@ mod tests {
     }
 
     fn blueprint(config: ModelConfig) -> ModelBlueprint {
-        ModelBlueprint::new(
-            StrategyId::from(STRATEGY),
-            features(),
-            config,
-            requirements(),
-        )
-        .unwrap()
+        blueprint_on(features(), config)
+    }
+
+    fn blueprint_on(features: Rc<FeatureSet>, config: ModelConfig) -> ModelBlueprint {
+        ModelBlueprint::new(StrategyId::from(STRATEGY), features, config, requirements()).unwrap()
     }
 
     /// The catalog holds no instrument because none is read.
     fn training(dir: &Path, config: ModelConfig) -> Training {
+        training_on(dir, features(), config)
+    }
+
+    fn training_on(dir: &Path, features: Rc<FeatureSet>, config: ModelConfig) -> Training {
         let catalog = dir.join("catalog");
         std::fs::create_dir_all(&catalog).unwrap();
-        blueprint(config)
+        blueprint_on(features, config)
             .training(&catalog, &dir.join("models"))
             .unwrap()
     }
 
     fn models(dir: &Path, config: &ModelConfig) -> ModelStore {
-        blueprint(config.clone())
+        models_on(dir, features(), config)
+    }
+
+    fn models_on(dir: &Path, features: Rc<FeatureSet>, config: &ModelConfig) -> ModelStore {
+        blueprint_on(features, config.clone())
             .model_store(&dir.join("models"))
             .unwrap()
     }
@@ -1020,7 +1044,7 @@ mod tests {
             let fake = LearnerConfig::Fake {}.load(&stored.model).unwrap();
 
             let payoff = bracket_payoff().of(side).clone();
-            let row = |feature| side_row(&[feature], &payoff);
+            let row = |feature| [&[feature][..], &payoff].concat();
             assert_eq!(fake.predict(&row(f64::NAN)).unwrap(), 0.25, "{side:?}");
             let probes: Vec<(Vec<f64>, f64)> = stored
                 .manifest
@@ -1392,7 +1416,9 @@ mod tests {
                 model: model.save().unwrap(),
             }
         };
-        let names = side_names(features().names(), &config.target.payoff_names());
+        let names = features()
+            .level(Level::Primary)
+            .side_names(&config.target.payoff_names());
         let Label::NetR(NetR::Margins(margins)) = config.levels.primary.label else {
             panic!("{config:?}");
         };
@@ -1408,7 +1434,7 @@ mod tests {
             .collect();
         let meta = config.levels.meta.as_ref().map(|_| {
             StoredLevel::One(Box::new(baseline(
-                meta_names(features().names()),
+                features().level(Level::Meta).meta_names(),
                 None,
                 0.0,
             )))
@@ -1545,6 +1571,112 @@ mod tests {
         close(second[2], 0.725);
         let model = LearnerConfig::Fake {}.load(&meta.model).unwrap();
         assert_eq!(model.predict(&[f64::NAN, -1.0, 0.6, 0.0]).unwrap(), 0.25);
+    }
+
+    /// `mid_0`, which both levels read, then `mid_1` as `declared`.
+    fn with_mid_1(declared: Declared<EmaArgs>) -> Rc<FeatureSet> {
+        let (tables, quotes) = (tables(), [Series::quotes(InstrumentId::from(AUD))]);
+        FeatureSet::builder()
+            .feature(&quotes, MID, &tables)
+            .feature(&quotes, declared, &tables)
+            .build()
+            .unwrap()
+    }
+
+    /// `two_days` with `mid_1` at 9.
+    fn two_days_with_mid_1() -> Vec<TargetRow> {
+        two_days()
+            .into_iter()
+            .map(|mut row| {
+                row.decision.features.push(9.0);
+                row
+            })
+            .collect()
+    }
+
+    /// Trains `day_meta` at the eighth on `features`, `mid_1` declared as `declared`, returning
+    /// the primary's models and the meta's.
+    fn levels_trained_with(declared: Declared<EmaArgs>) -> (Vec<StoredModel>, StoredModel) {
+        let dir = tempfile::tempdir().unwrap();
+        let features = with_mid_1(declared);
+        let models = models_on(dir.path(), Rc::clone(&features), &day_meta());
+        let trained = training_on(dir.path(), features, day_meta())
+            .train_at(at("2026-01-08T00:00:00Z"), |_, _| Ok(two_days_with_mid_1()));
+        assert!(trained.succeeded(), "{trained:?}");
+        let model_set = models.read(at("2026-01-08T00:00:00Z")).unwrap();
+        (
+            primary_of(&model_set).0.to_vec(),
+            meta_of_the_eighth(&models),
+        )
+    }
+
+    const PAYOFF: [&str; 3] = ["take_profit_r", "stop_loss_r", "entry_cost"];
+
+    /// The rows of each of the primary's sides: `mid_0` at a probe of the calibration slice, then
+    /// `with`, then the side's payoff features.
+    fn side_probes(side: Side, with: &[f64]) -> Vec<Vec<f64>> {
+        [0.55, 0.65]
+            .map(|mid| [&[mid][..], with, bracket_payoff().of(side)].concat())
+            .to_vec()
+    }
+
+    fn probe_rows(model: &StoredModel) -> Vec<Vec<f64>> {
+        model
+            .manifest
+            .probes
+            .iter()
+            .map(|p| p.row.clone())
+            .collect()
+    }
+
+    /// The fake reads `mid_0` first at both levels, so the picks and fits are those without
+    /// `mid_1`.
+    #[rstest]
+    fn a_feature_of_the_meta_alone_reaches_the_metas_manifest_and_rows_alone() {
+        let (primary, meta) = levels_trained_with(MID_1.meta());
+
+        for side in &primary {
+            let traded = side.manifest.side.unwrap();
+            assert_eq!(
+                side.manifest.feature_names,
+                [&["mid_0"][..], &PAYOFF].concat()
+            );
+            assert_eq!(probe_rows(side), side_probes(traded, &[]), "{traded:?}");
+        }
+        assert_eq!(
+            meta.manifest.feature_names,
+            ["mid_0", "mid_1", "picked_side", "level", "side_call"]
+        );
+        let probes: Vec<[f64; 3]> = probe_rows(&meta)
+            .iter()
+            .map(|row| [row[0], row[1], row[2]])
+            .collect();
+        assert_eq!(probes, [[0.55, 9.0, -1.0], [0.65, 9.0, -1.0]]);
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 5));
+    }
+
+    #[rstest]
+    fn a_feature_of_the_primary_alone_reaches_the_primarys_manifests_and_rows_alone() {
+        let (primary, meta) = levels_trained_with(MID_1.primary());
+
+        for side in &primary {
+            let traded = side.manifest.side.unwrap();
+            assert_eq!(
+                side.manifest.feature_names,
+                [&["mid_0", "mid_1"][..], &PAYOFF].concat()
+            );
+            assert_eq!(probe_rows(side), side_probes(traded, &[9.0]), "{traded:?}");
+        }
+        assert_eq!(
+            meta.manifest.feature_names,
+            ["mid_0", "picked_side", "level", "side_call"]
+        );
+        let probes: Vec<[f64; 2]> = probe_rows(&meta)
+            .iter()
+            .map(|row| [row[0], row[1]])
+            .collect();
+        assert_eq!(probes, [[0.55, -1.0], [0.65, -1.0]]);
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 4));
     }
 
     #[rstest]
@@ -1756,16 +1888,17 @@ mod tests {
     fn a_meta_prediction_on_its_calibration_slice_that_is_no_finite_number_fails_its_fit() {
         let level = Fitting {
             label: Label::NetR(NetR::Margin(R::new(0.5))),
-            feature_names: meta_names(features().names()),
+            features: features().level(Level::Meta),
+            feature_names: features().level(Level::Meta).meta_names(),
             calibration: SignedDuration::from_hours(12),
             min_rows: 1,
             learner: LearnerConfig::Fake {},
         };
-        let example = |time, p| Example {
-            features: vec![p, -1.0, 0.65, 0.0],
-            ..Example::of_side(
+        let example = |time, p| {
+            Example::on(
                 &DatasetRow::of(&row_of(time, vec![p], (true, true), hour())),
                 Side::Short,
+                vec![p, -1.0, 0.65, 0.0],
             )
         };
         let examples = vec![

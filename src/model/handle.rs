@@ -18,7 +18,7 @@
 //! Then the mode decides what happens:
 //!
 //! - `Mode::Backtest`, `Mode::Live`: takes the latest model set valid at the decision
-//!   (`store::ModelSet`). Each side's model predicts its R on the side's row
+//!   (`store::ModelSet`). Each side's model predicts its R on the side's row of its level
 //!   (`deciding::SideRow`). The pair calibrates the prediction (`calibration::Ksplit`) on the
 //!   target the decision sets (`targets::TargetSetter`). The handle returns the `Decision` of the
 //!   side whose expected R clears its margin, the larger if both do (`payoff::pick`). It returns
@@ -126,7 +126,7 @@ use nautilus_trading::strategy::{Strategy, StrategyNative};
 use super::{
     blueprint::ModelBlueprint,
     decide::{self, DecisionRule},
-    deciding::{DecidingModels, SideRow},
+    deciding::DecidingModels,
     features::FeatureSet,
     targets::{NoTarget, TargetRow, TargetSetter, Targets},
 };
@@ -839,8 +839,8 @@ impl Deciding {
     /// Decides at `now` on the decision's `features`.
     ///
     /// It lists the stores again, then sets the target once for both sides (`TargetSetter::at`).
-    /// With no target there is no decision. Otherwise it decides on the sides' rows
-    /// (`DecidingModels::decide`, `SideRow::new`).
+    /// With no target there is no decision. Otherwise it decides on the features and the sides'
+    /// payoff features (`DecidingModels::decide`).
     fn decide<S>(
         &self,
         strategy: &S,
@@ -871,10 +871,8 @@ impl Deciding {
             }
             Err(_) => return Ok(None),
         };
-        let sides = targets
-            .as_ref()
-            .map(|target| SideRow::new(features, &target.payoff));
-        let Some(taken) = models.decide(now, features, &sides)? else {
+        let payoffs = targets.as_ref().map(|target| target.payoff.as_slice());
+        let Some(taken) = models.decide(now, features, payoffs)? else {
             return Ok(None);
         };
         Ok(Some(Decision {

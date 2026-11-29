@@ -17,10 +17,10 @@ use helix_trader::{
     model::{
         blueprint::ModelBlueprint,
         calibration::{Ksplit, Line},
-        config::{Label, LevelConfig, Levels, Margins, ModelConfig, NetR},
+        config::{Label, Level, LevelConfig, Levels, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         decide::{self, DecisionRule, FeatureRow},
-        features::{Feature, FeatureSet, FeatureSetBuilder, PICKED_FEATURES, side_names},
+        features::{Feature, FeatureSet, FeatureSetBuilder, PICKED_FEATURES},
         handle::{Decision, Mode, ModelHandle, SettledRows},
         learner::{LearnerConfig, TrainingSet},
         store::{ModelManifest, Probe, StoredLevel, StoredModel, StoredModelSet},
@@ -567,7 +567,9 @@ pub(crate) fn baseline_of(
     side: Side,
     tenths: usize,
 ) -> StoredModel {
-    let names = side_names(features.names(), &config.target.payoff_names());
+    let names = features
+        .level(Level::Primary)
+        .side_names(&config.target.payoff_names());
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
     stored_baseline(features, config, names, Some(side), &set)

@@ -175,7 +175,7 @@ impl WalkForward {
             else {
                 continue;
             };
-            let evaluation = DecidingModels::evaluate(model_set, &row.features, &row.sides())?;
+            let evaluation = DecidingModels::evaluate(model_set, &row.features, row.payoffs())?;
             let loaded = model_set.levels();
             let LoadedLevel::Pair { pair, .. } = &loaded.primary else {
                 unreachable!("a primary with a `margin` is refused at load")
@@ -186,7 +186,7 @@ impl WalkForward {
                 if let Some(judged) = judged.side_mut(side) {
                     judged.push(Judged {
                         valid_from,
-                        example: Example::of_side(row, side),
+                        example: Example::of_side(row, side, levels.primary.features()),
                         expected: evaluation.expected.of(side),
                         baseline: pair.side(side).baseline(),
                         taken: evaluation
@@ -197,10 +197,20 @@ impl WalkForward {
                 }
             }
 
-            if let (Some(pick), Some(LoadedLevel::Filter { model: meta, .. }), Some(judged)) =
-                (evaluation.pick, &loaded.meta, judged.meta.as_mut())
+            if let (
+                Some(pick),
+                Some(LoadedLevel::Filter {
+                    model: meta,
+                    features,
+                    ..
+                }),
+                Some(judged),
+            ) = (evaluation.pick, &loaded.meta, judged.meta.as_mut())
                 && let Some(verdict) = pick.meta
             {
+                let side = pick.picked.side;
+                let meta_row =
+                    features.meta_row(&row.features, side.order_side(), pick.picked.expected);
                 let (expected, taken) = match verdict {
                     MetaVerdict::Accepted(r) => (r.as_f64(), true),
                     MetaVerdict::Declined(r) => (r, false),
@@ -210,7 +220,7 @@ impl WalkForward {
                     expected,
                     baseline: meta.baseline(),
                     taken,
-                    example: Example::of_side(row, pick.picked.side),
+                    example: Example::on(row, side, meta_row),
                 });
             }
         }
@@ -362,12 +372,12 @@ mod tests {
         model::{
             blueprint::ModelBlueprint,
             calibration::Line,
-            config::{Label, LevelConfig, Levels, Margins, ModelConfig, NetR},
+            config::{Label, Level, LevelConfig, Levels, Margins, ModelConfig, NetR},
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
             deciding::testing::unchanged,
             earnings::Trades,
-            features::{FeatureSet, meta_names, side_names, testing::last_mid},
+            features::{FeatureSet, testing::last_mid},
             learner::{LearnerConfig, TrainingSet},
             schedule::Retrain,
             store::{ModelManifest, StoredLevel, StoredModel, StoredModelSet},
@@ -560,7 +570,9 @@ mod tests {
         fingerprint: String,
         baseline: f64,
     ) -> StoredModel {
-        let names = side_names(features().names(), &config.target.payoff_names());
+        let names = features()
+            .level(Level::Primary)
+            .side_names(&config.target.payoff_names());
         let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
         let model = LearnerConfig::Fake {}.fit(&set).unwrap();
         StoredModel {
@@ -838,7 +850,9 @@ mod tests {
         let rows = dataset.read(start, end).unwrap();
         let row = &rows[0];
 
-        let taken = deciding.decide(start, &row.features, &row.sides()).unwrap();
+        let taken = deciding
+            .decide(start, &row.features, row.payoffs())
+            .unwrap();
         let scores = walk.scores(start, end).unwrap();
 
         if has_meta {
@@ -1015,7 +1029,7 @@ mod tests {
 
     /// Its R is the first feature of the row, calibrated by `CALIBRATION`. Its baseline is 0.5.
     fn meta_model(fingerprint: String) -> StoredModel {
-        let names = meta_names(features().names());
+        let names = features().level(Level::Meta).meta_names();
         let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
         let mut meta = model_of(&config(), Side::Long, fingerprint, 0.5);
         meta.manifest.side = None;

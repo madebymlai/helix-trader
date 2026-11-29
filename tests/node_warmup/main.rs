@@ -2148,9 +2148,9 @@ mod model_handle {
     use helix_trader::{
         model::{
             blueprint::ModelBlueprint,
-            config::{Label, LevelConfig, Levels, Margins, ModelConfig, NetR},
+            config::{Label, Level, LevelConfig, Levels, Margins, ModelConfig, NetR},
             decide,
-            features::{FeatureSet, side_names},
+            features::FeatureSet,
             handle::{Decision, Mode, ModelHandle},
             learner::{LearnerConfig, TrainingSet},
             targets::Side,
@@ -2295,7 +2295,9 @@ mod model_handle {
     /// Publishes the long model of `blueprint` under `models`, valid from the epoch.
     fn publish_long(blueprint: &ModelBlueprint, models: &Path) {
         let config = config();
-        let names = side_names(features().names(), &config.target.payoff_names());
+        let names = features()
+            .level(Level::Primary)
+            .side_names(&config.target.payoff_names());
         let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![0.4]).unwrap();
         let long = baseline_stored(
             blueprint.fingerprint().unwrap().to_string(),

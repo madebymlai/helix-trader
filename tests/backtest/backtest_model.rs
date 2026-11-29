@@ -12,7 +12,7 @@ use std::{any::Any, cell::RefCell, path::Path, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{Margins, ModelConfig},
+        config::{Level, Margins, ModelConfig},
         dataset::DatasetRow,
         decide::DecisionRule,
         learner::{LearnerConfig, LightGbmConfig, TrainingSet},
@@ -152,7 +152,8 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
         .filter(|row| row.settled_at <= UnixNanos::from(t))
         .map(DatasetRow::of)
         .partition(|row| row.ts_event < UnixNanos::from(holdout));
-    let long = |row: &DatasetRow| row.side(Side::Long).features;
+    let primary = features().level(Level::Primary);
+    let long = |row: &DatasetRow| row.side(Side::Long, &primary).features;
     let set = TrainingSet::new(
         4,
         fitted.iter().flat_map(long).collect(),
@@ -245,7 +246,10 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     // A long's row: the mid, then its take profit's R, its stop's nominal loss and its entry cost
     let long_rows: Vec<Vec<f64>> = rows
         .iter()
-        .map(|row| row.side(Side::Long).features)
+        .map(|row| {
+            row.side(Side::Long, &features().level(Level::Primary))
+                .features
+        })
         .collect();
     let mut take_profits: Vec<f64> = long_rows.iter().map(|row| row[1]).collect();
     take_profits.sort_by(f64::total_cmp);
@@ -277,7 +281,12 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
         let Some(row) = rows.iter().find(|row| row.ts_event == *time) else {
             continue;
         };
-        let expected = fitted.predict(&row.side(Side::Long).features).unwrap();
+        let expected = fitted
+            .predict(
+                &row.side(Side::Long, &features().level(Level::Primary))
+                    .features,
+            )
+            .unwrap();
         assert_eq!(
             decision.level.to_bits(),
             expected.to_bits(),

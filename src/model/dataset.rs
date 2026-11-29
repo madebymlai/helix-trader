@@ -5,8 +5,9 @@
 //! stored as Nautilus custom data, `DatasetRow`. A row holds everything needed to read its trades,
 //! so training, scoring and the meta's examples read nothing else. That is each side's payoff
 //! features (`targets::SideTarget::payoff`), P&L, commission, exit and unit, beside the features
-//! of the decision. The model of a side reads the features of the decision, then the payoff
-//! features of that side (`DatasetRow::side`, `deciding::SideRow`).
+//! of the decision, a value for each feature whatever level reads it. A side model reads its
+//! level's features of the decision, then the payoff features of that side (`DatasetRow::side`,
+//! `deciding::SideRow`).
 //!
 //! Rows are stored under an identifier made of the strategy's id and a fingerprint. The
 //! fingerprint is `decide::fingerprint` extended by `targets::fingerprint`, the `DatasetVenue` of
@@ -85,7 +86,7 @@ use super::{
     decide::{self, DecisionRule},
     deciding::SideRow,
     earnings::Trade,
-    features::{FeatureSet, Fingerprint},
+    features::{FeatureSet, Fingerprint, LevelFeatures},
     targets::{self, PerSide, Side, TargetConfig, TargetRow},
 };
 use crate::{
@@ -631,21 +632,19 @@ impl DatasetRow {
         }
     }
 
-    /// Returns the row of `side` (`deciding::SideRow`).
+    /// Returns the row of `side` that a side model of the level reading `features` reads
+    /// (`LevelFeatures::side_row`).
     #[must_use]
-    pub fn side(&self, side: Side) -> SideRow {
-        match side {
-            Side::Long => SideRow::new(&self.features, &self.long_payoff),
-            Side::Short => SideRow::new(&self.features, &self.short_payoff),
-        }
+    pub fn side(&self, side: Side, features: &LevelFeatures) -> SideRow {
+        features.side_row(&self.features, self.payoffs().of(side))
     }
 
-    /// Returns the row of each side (`side`).
+    /// Returns each side's payoff features.
     #[must_use]
-    pub fn sides(&self) -> PerSide<SideRow> {
+    pub fn payoffs(&self) -> PerSide<&[f64]> {
         PerSide {
-            long: self.side(Side::Long),
-            short: self.side(Side::Short),
+            long: &self.long_payoff,
+            short: &self.short_payoff,
         }
     }
 }
@@ -733,7 +732,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            config::{Levels, Margins, ModelConfig, NetR},
+            config::{Level, Levels, Margins, ModelConfig, NetR},
             decide::FeatureRow,
             deciding::testing::net_r,
             targets::{BracketSpec, Distance, Exit, Outcome, Outcomes, Target},
@@ -1000,7 +999,9 @@ mod tests {
             }
         );
         assert_eq!(
-            row.sides(),
+            features(2)
+                .level(Level::Primary)
+                .side_rows(&row.features, row.payoffs()),
             PerSide {
                 long: SideRow {
                     features: vec![4000.5, -2.0, 1.4, 1.1, 0.07],

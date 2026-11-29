@@ -18,10 +18,10 @@ use crate::{
     model::{
         blueprint::ModelBlueprint,
         calibration::{Ksplit, Line},
-        config::{Label, LevelConfig, Levels, Margins, ModelConfig, NetR},
+        config::{Label, Level, LevelConfig, Levels, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         decide::DecisionRule,
-        features::{FeatureSet, meta_names, side_names, testing::last_mid},
+        features::{FeatureSet, testing::last_mid},
         learner::{LearnerConfig, TrainingSet},
         store::{ModelManifest, ModelStore, Probe, StoredLevel, StoredModel, StoredModelSet},
         targets::{DEFAULT_ATR, Side, Target, TargetConfig},
@@ -251,7 +251,9 @@ pub(crate) fn baseline_for(
     side: Side,
     tenths: usize,
 ) -> StoredModel {
-    let names = side_names(features.names(), &config.target.payoff_names());
+    let names = features
+        .level(Level::Primary)
+        .side_names(&config.target.payoff_names());
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
     let model = LearnerConfig::Baseline {}.fit(&set).unwrap();
@@ -296,7 +298,7 @@ pub(crate) fn meta_baseline(
     config: &ModelConfig,
     tenths: usize,
 ) -> StoredModel {
-    let names = meta_names(features.names());
+    let names = features.level(Level::Meta).meta_names();
     let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![r(tenths)]).unwrap();
     let mut meta = baseline_for(features, config, Side::Long, tenths);
     meta.manifest.side = None;

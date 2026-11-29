@@ -1,13 +1,13 @@
 //! Tests decisions on stores under a temp dir, with no strategy.
 
-use std::path::Path;
+use std::{path::Path, rc::Rc};
 
-use nautilus_model::{enums::OrderSide, types::Money};
+use nautilus_model::{enums::OrderSide, identifiers::InstrumentId, types::Money};
 use rstest::rstest;
 
 use super::{
     testing::{
-        at, baseline, blueprint_of, both_sides, config, features, meta, meta_baseline,
+        AUD, at, baseline, blueprint_of, both_sides, config, features, meta, meta_baseline,
         model_set_of, model_store, r, requirements, store, venue, with_meta,
     },
     *,
@@ -16,11 +16,13 @@ use crate::{
     backtest::Commission,
     model::{
         calibration::{Ksplit, Line},
-        config::{Label, LevelConfig, Margins, ModelConfig, NetR},
+        config::{Label, Level, LevelConfig, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
+        features::{FeatureSet, testing::MID},
         learner::{LearnerConfig, LightGbmConfig, TrainingSet},
         store::{SideModel, StoredLevel, StoredModel, StoredModelSet},
     },
+    strategy::{Declared, EmaArgs, IndicatorsConfig, Series},
 };
 
 const MIDNIGHT: &str = "2026-10-22T00:00:00Z";
@@ -29,11 +31,19 @@ const NOON: &str = "2026-10-22T12:00:00Z";
 /// The mid, which a baseline does not read.
 const ROW: [f64; 1] = [0.7];
 
-fn rows_of_one() -> PerSide<SideRow> {
+/// Each side's payoff feature, the same.
+fn payoffs_of_one() -> PerSide<&'static [f64]> {
     PerSide {
-        long: SideRow::new(&ROW, &[0.23]),
-        short: SideRow::new(&ROW, &[0.23]),
+        long: &[0.23],
+        short: &[0.23],
     }
+}
+
+/// The primary's row of each side, of `ROW` and `payoffs_of_one`.
+fn rows_of_one() -> PerSide<SideRow> {
+    features()
+        .level(Level::Primary)
+        .side_rows(&ROW, payoffs_of_one())
 }
 
 fn listed(models: &Path, config: &ModelConfig) -> DecidingModels {
@@ -56,7 +66,7 @@ fn listed_with(
 }
 
 fn decided(models: &mut DecidingModels, time: &str) -> Option<Taken> {
-    models.decide(at(time), &ROW, &rows_of_one()).unwrap()
+    models.decide(at(time), &ROW, payoffs_of_one()).unwrap()
 }
 
 fn expected(models: &mut DecidingModels, time: &str) -> Option<f64> {
@@ -339,7 +349,7 @@ fn a_model_set_failing_a_check_stops_new_entries_naming_it_and_is_used_once_it_l
     refuse(&mut refused);
     set.publish(&refused).unwrap();
     let mut models = DecidingModels::new(&set).unwrap();
-    let mut decide = |time: &str| models.decide(at(time), &ROW, &rows_of_one());
+    let mut decide = |time: &str| models.decide(at(time), &ROW, payoffs_of_one());
 
     let before = decide("2026-10-22T11:00:00Z").unwrap();
     let errors = ["2026-10-22T12:00:00Z", "2026-10-22T13:00:00Z"]
@@ -675,7 +685,7 @@ fn predicting_nan(mut meta: StoredModel) -> StoredModel {
         .collect::<Vec<_>>()
         .join("\n");
     meta.model = text.into();
-    let row = meta_row(
+    let row = features().level(Level::Meta).meta_row(
         &ROW,
         OrderSide::Buy,
         Expected {
@@ -698,4 +708,67 @@ fn a_nan_meta_expectation_takes_no_trade() {
     let mut models = published_with(root.path(), &config, &[(Side::Long, 8)], Some(meta));
 
     assert_eq!(decided(&mut models, NOON), None);
+}
+
+const ONLY_META: Declared<EmaArgs> = Declared::new("only_meta");
+const ONLY_PRIMARY: Declared<EmaArgs> = Declared::new("only_primary");
+
+/// The last mid of AUD/USD three times: for the meta alone, for both levels, for the primary
+/// alone.
+fn by_level() -> Rc<FeatureSet> {
+    let tables: IndicatorsConfig = toml::from_str(
+        r#"
+        only_meta = { period = 1, price_type = "MID" }
+        mid = { period = 1, price_type = "MID" }
+        only_primary = { period = 1, price_type = "MID" }
+        "#,
+    )
+    .unwrap();
+    let quotes = [Series::quotes(InstrumentId::from(AUD))];
+    FeatureSet::builder()
+        .feature(&quotes, ONLY_META.meta(), &tables)
+        .feature(&quotes, MID, &tables)
+        .feature(&quotes, ONLY_PRIMARY.primary(), &tables)
+        .build()
+        .unwrap()
+}
+
+/// `model` as a fake of its width, which predicts its row's first value, probed on no row.
+fn fake(mut model: StoredModel) -> StoredModel {
+    let width = model.manifest.feature_names.len();
+    let set = TrainingSet::new(width, vec![0.5; width], vec![0.0]).unwrap();
+    model.manifest.learner = LearnerConfig::Fake {};
+    model.manifest.probes.clear();
+    model.model = LearnerConfig::Fake {}.fit(&set).unwrap().save().unwrap();
+    model
+}
+
+/// The primary's row starts at the mid, 0.7, and the meta's at its own feature, 3, which its line
+/// takes to 0.1 + 0.5 * 3.
+#[rstest]
+fn each_level_decides_on_its_own_row_of_the_decisions_features() {
+    let root = tempfile::tempdir().unwrap();
+    let (features, config) = (by_level(), with_meta(meta()));
+    let mut model_set = model_set_of(
+        &features,
+        &config,
+        MIDNIGHT,
+        [(Side::Long, 5)],
+        Some(fake(meta_baseline(&features, &config, 5))),
+    );
+    let StoredLevel::Pair { sides, .. } = &mut model_set.levels.primary else {
+        panic!("{model_set:?}");
+    };
+    sides[0] = fake(sides[0].clone());
+    let store = model_store(root.path(), &features, &config);
+    store.publish(&model_set).unwrap();
+    let mut models = DecidingModels::new(&store).unwrap();
+
+    let taken = models
+        .decide(at(NOON), &[3.0, 0.7, 5.0], payoffs_of_one())
+        .unwrap()
+        .unwrap();
+
+    near(Some(taken.expected_r.as_f64()), Some(0.7));
+    near(taken.meta_expected_r.map(R::as_f64), Some(1.6));
 }
