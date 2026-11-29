@@ -641,6 +641,7 @@ mod tests {
                 bar_types: vec![],
                 ticks: vec![quotes(AUD), quotes(EUR)],
                 custom: vec![],
+                options: vec![],
                 warmup: SignedDuration::ZERO,
             },
             store(&dir.join("models")),

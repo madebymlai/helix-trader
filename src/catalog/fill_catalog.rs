@@ -1023,6 +1023,7 @@ mod tests {
                 tick(NautilusDataType::OrderBookDepth),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let mut asked = Vec::new();

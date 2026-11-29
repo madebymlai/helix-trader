@@ -46,6 +46,7 @@ fn gold_trades() -> DataRequirements {
             instrument_id: InstrumentId::from(GOLD_FUTURES),
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }

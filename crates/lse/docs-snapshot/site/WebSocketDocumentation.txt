@@ -1,24 +1,24 @@
-sockets | The sockets
-symbols | Symbols on each socket
-quickstart | Quickstart
-client | The Python client
+sockets | Connection endpoints
+symbols | Symbol formats
+quickstart | Python example
+client | Python client
 protocol
 Protocol
-send | What you send
-receive | What you receive
-tick | The tick
+send | Client messages
+receive | Server messages
+tick | Tick schema
 options | Option chains
-catalogue | The catalogue
-limits | Limits
+catalogue | Symbol catalogue
+limits | Streaming limits
 connection | Connection handling
 errors | Error codes
 examples | Examples
 cme
-The CME Group stream
-cme-connect | Connect and subscribe
-cme-messages | What you receive
+CME Group stream
+cme-connect | Connection and subscription
+cme-messages | Server messages
 cme-contracts | Contracts
-cme-refusals | Refusals and closes
+cme-refusals | Errors and close codes
 WebSocket Documentation | Live Market Data Feed | London Strategic Edge | The LSE live price WebSockets: which socket streams which market and how to spell its symbols, authentication, subscribe and unsubscribe, option chains, the tick of each feed, the limits of each plan, connection handling and every error code, with Python and JavaScript examples. | /websocket-documentation
 WSS
 JSON
@@ -28,19 +28,20 @@ Live prices arrive over a WebSocket: you authenticate with your API key, subscri
 wss://data-ws.londonstrategicedge.com
 Get your key on the /data#api | Databank. The frames on this page are real, sent by the sockets on 25 October 2026.
 sockets
-The sockets
+Connection endpoints
 A tick is served by the socket that receives it, so connect to the socket that streams the market you want. A subscription to a symbol of another socket is accepted and sends nothing.
 Socket | Streams
 wss://data-ws.londonstrategicedge.com | US stocks and ETFs, US option contracts, forex, commodities, futures, US bond yields
 wss://chicago-ws.londonstrategicedge.com | Futures and the major forex pairs
-wss://london-ws.londonstrategicedge.com | UK stocks, crypto (crypto since 8 November 2026; data-ws before)
+wss://london-ws.londonstrategicedge.com | UK stocks, European stocks, crypto (crypto since 8 November 2026; data-ws before)
 wss://tsx-ws.londonstrategicedge.com | Canadian stocks
 An LSE key, which the free plan and the Global Markets plans issue, authenticates on all four. An exchange key authenticates only on the socket that carries its market: a Nasdaq TotalView key on data-ws, a CME Group key on chicago-ws. Elsewhere it is refused with INVALID_KEY.
 Nasdaq TotalView Level 3 is a separate stream, wss://nasdaq.londonstrategicedge.com/v1/stream, with its own messages, for Nasdaq subscribers whose tier includes Level 3. Other keys are refused there with HTTP 401.
-CME Group contracts stream at Levels 1, 2 and 3 on a separate socket of their own, wss://cme.londonstrategicedge.com/v1/stream, for CME Group subscribers (since 9 November 2026), by their exchange names, such as ESZ6 or CLZ6. It has its own messages, which the Nasdaq stream shares: #cme | The CME Group stream has the address, the subscription, every message, the contracts and the refusals.
+On the days the exchange runs an announced industry test, usually a Saturday, it sends test messages on its production feed, and this stream carries them as the exchange sends them. They are not trading, and the stored history does not hold them.
+CME Group contracts stream at Levels 1, 2 and 3 on a separate socket of their own, wss://cme.londonstrategicedge.com/v1/stream, for CME Group subscribers (since 9 November 2026), by their exchange names, such as ESZ6 or CLZ6. It has its own messages, which the Nasdaq stream shares: #cme | CME Group stream has the address, the subscription, every message, the contracts and the refusals.
 symbols
-Symbols on each socket
-The sockets spell some symbols differently from the HTTP API. Each row below was checked by subscribing on 25 October 2026.
+Symbol formats
+The sockets spell some symbols differently from the HTTP API. Every row below except European stocks was checked by subscribing on 25 October 2026.
 Market | WebSocket symbol | HTTP API symbol | Socket
 US stocks and ETFs | AAPL, SPY | AAPL, SPY | data-ws
 US option contracts | AAPL261120C00100000 | AAPL  261120C00100000 | data-ws
@@ -51,10 +52,11 @@ Futures | SP500.F, CRUDEOIL.F | SP500, CRUDEOIL | data-ws, chicago-ws
 CME Group contracts | ESZ6, CLZ6 | ESZ6, CLZ6 | cme (Levels 1, 2 and 3)
 US bond yields | USB10Y/USD | USB10Y/USD | data-ws
 UK stocks | VOD.L | VOD | london-ws
+European stocks | ASML.EU | ASML | london-ws
 Canadian stocks | RY.TO | RY | tsx-ws
 Symbols are matched in any case. An older spelling is accepted and the acknowledgement carries the current one: ES.F is acknowledged as SP500.F. On chicago-ws the forex pairs are the majors, such as EUR/USD, GBP/USD, USD/JPY, USD/CHF and EUR/JPY. Most index symbols of the HTTP API, such as SPX and DJI, are not streamed.
 quickstart
-Quickstart
+Python example
 Use the Python websockets package to send the messages below. Set LSE_KEY to your key.
 python -m pip install websockets
 import json
@@ -80,7 +82,7 @@ Right after each subscribed reply the socket sends the symbol's last price as a 
 2026-10-23T23:59:53.378856+00:00 NVDA 211.16
 2026-10-23T23:59:57.237585+00:00 AAPL 347.64
 client
-The Python client
+Python client
 The lse-data package wraps the protocol and the HTTP calls in one client. It connects to data-ws unless you pass another socket as url, and it sends {"action": "ping"} every 25 seconds, which keeps the connection open on every socket.
 python -m pip install lse-data
 import sys
@@ -103,7 +105,7 @@ protocol
 Protocol
 Each message is one JSON object. The socket speaks first, with welcome; you answer with your key, then subscribe.
 send
-What you send
+Client messages
 Action | Purpose
 auth
 Authenticate with your key. The same key again repeats the authenticated reply; a different key is refused with ALREADY_AUTHENTICATED.
@@ -126,7 +128,7 @@ Answered with pong.
 {"action": "ping"}
 A message that is not valid JSON answers INVALID_JSON, an action the socket does not know UNKNOWN_ACTION, and both keep the connection. A message that is valid JSON but not an object closes the connection.
 receive
-What you receive
+Server messages
 Type | Fields
 welcome
 On connect: message, symbols_available, options_available
@@ -143,7 +145,7 @@ underlying, active_underlyings, count, max
 symbols
 The answer to list_symbols: symbols, and for options or all also category and count
 tick
-A price update; see #tick | The tick
+A price update; see #tick | Tick schema
 pong
 ts, the socket's time in epoch seconds
 error
@@ -159,9 +161,9 @@ Example
 {"type": "options_unsubscribed", "underlying": "AAPL", "active_underlyings": 0, "count": 1, "max": 16}
 {"type": "error", "code": "LIMIT_REACHED", "message": "Max 16 symbols on this key."}
 tick
-The tick
+Tick schema
 A tick is the feed's record with type added. Every tick has symbol, price and ts; most have bid, ask and volume; some feeds add fields. Read the fields you need by name.
-Field | Meaning
+Field | Description
 symbol | The instrument, as the socket spells it
 price | The latest price
 bid, ask | The best bid and ask; on Canadian stocks both repeat the price, because that feed carries no quotes
@@ -170,7 +172,7 @@ ts
 The source time in UTC, as a string. Its form differs by feed: a T or a space between date and time, no fraction up to nine digits, +00:00 or Z. Python's datetime.fromisoformat from 3.11 reads every form, and so does Date in Chrome and Node.
 event_id, pair_id, seq, ts_ns | Forex majors: the event, the pair's number, its sequence, and the time in nanoseconds
 name | Option contracts: the contract's name
-One tick of each feed
+Tick examples
 {"type": "tick", "symbol": "AAPL", "price": 347.64, "volume": 8, "bid": 347.64, "ask": 347.75, "ts": "2026-10-23T23:59:57.237585+00:00"}
 {"type": "tick", "symbol": "BTC/USD", "ts": "2026-10-25T16:05:34.037000+00:00", "price": 80571.92, "bid": 80571.92, "ask": 80571.93, "volume": 0.00118}
 {"type": "tick", "event_id": "forex:10000000026:20261008:1792721068023492328:quantity:55419", "pair_id": 10000000026, "seq": 55419,
@@ -188,24 +190,24 @@ socket.send(json.dumps({"action": "subscribe_options", "underlying": "AAPL"}))
 # Stop the chain later, on the same connection.
 socket.send(json.dumps({"action": "unsubscribe_options", "underlying": "AAPL"}))
 catalogue
-The catalogue
+Symbol catalogue
 Each socket keeps its own catalogue, and the authenticated reply carries it: on 25 October 2026 data-ws listed 5,248 symbols, chicago-ws 4,199, london-ws 4,169 and tsx-ws 6,909. list_symbols returns it again, or the option contracts with category: "options", or both with category: "all". The options and full lists need an authenticated connection; before that they answer AUTH_REQUIRED. A connection may list the catalogue six times a minute; the seventh answers RATE_LIMITED.
-The catalogue also names symbols that send nothing at present, among them the Hong Kong, Tokyo, Seoul, Taipei, Mumbai and Sydney listings and most index symbols. Use the table under #symbols | Symbols on each socket for what streams.
+The catalogue also names symbols that send nothing at present, among them the Hong Kong, Tokyo, Seoul, Taipei, Mumbai and Sydney listings and most index symbols. Use the table under #symbols | Symbol formats for what streams.
 socket.send(json.dumps({"action": "list_symbols"}))
 socket.send(json.dumps({"action": "list_symbols", "category": "options"}))
 The plain list is about 0.3 MB, like the authenticated reply. The option contracts are about 9.3 MB and the full list about 9.6 MB, more than the 1 MiB that Python's websockets package accepts by default; past it, the package closes the connection with code 1009. Open the connection with connect(url, max_size=None) before asking for either.
 limits
-Limits
-Your plan sets how many symbols your key may stream at once and how many connections it may open on each socket. The authenticated reply reports them as max_subscriptions and max_connections.
-Plan | Symbols per key, across all sockets | Connections per key, on each socket | Monthly streaming allowance
+Streaming limits
+Your plan sets how many symbols your account may stream at once, counted over all its keys together, and how many connections each key may open on each socket. The authenticated reply reports the two figures as max_subscriptions and max_connections.
+Plan | Symbols per account, all keys and sockets | Connections per key, on each socket | Monthly streaming allowance
 Free | 16 | 1 | 50 GiB
 Global Markets Standard | 100 | No cap | None
 Global Markets Standard+ | 500 | No cap | None
 Global Markets Ultimate | 10,000, sold as Unlimited | No cap | None
 CME Group or Nasdaq Lite | 500 | As the account's plan: 1 on a free account | As the account's plan
 CME Group or Nasdaq Lite+, Standard, Standard+, Ultimate | 10,000, sold as Unlimited | As the account's plan | As the account's plan
-A symbol or an option chain takes one slot. The slots are counted for the key across all its connections and all four sockets (data-ws, chicago-ws, london-ws, tsx-ws): a symbol streamed on two connections to one socket counts once, and a symbol streamed on two sockets counts twice. One more than max_subscriptions answers LIMIT_REACHED; unsubscribe one, on any connection, to add another.
-When part of the allowance is in use on other connections, the message says where: Max 16 symbols on this key, counted across all its connections and sockets: 6 on this connection, 10 on other sockets (london-ws 10). A socket learns what the key holds on another connection to the same socket within five seconds, and on another socket within ten seconds. If two connections subscribe in the same moment and take the key past its allowance, the newest connection receives LIMIT_REACHED with max_subscriptions and open_subscriptions and is closed with code 1008; reconnect and subscribe to what the allowance has left.
+A symbol or an option chain takes one slot. Slots are counted for the account, across all its Global Markets keys, all their connections and all four sockets (data-ws, chicago-ws, london-ws, tsx-ws). An account on a plan with 500 symbols and three keys streams 500 symbols in total, divided between its keys in any proportion; it does not stream 500 on each key. A symbol streamed on two connections to one socket counts once, whichever of the account's keys hold those connections, and a symbol streamed on two sockets counts twice. A subscription beyond max_subscriptions is refused with LIMIT_REACHED; unsubscribe from one symbol, on any connection of any of the account's keys, to add another. A CME Group or Nasdaq key has the allowance of its own exchange plan, counted separately from the account's Global Markets keys. A plan agreed with one customer by contract is counted as that contract states.
+When other connections hold part of the allowance, the refusal states where: Max 500 symbols on this account, counted across all its keys, connections and sockets: 200 on this connection, 300 on its other connections to this socket. Across sockets it ends 10 on this connection, 490 on other sockets (data-ws 490). A key that shares its allowance with no other key (a free account's key, a CME Group or Nasdaq key) reads on this key in the same messages. A socket learns what the account holds on another connection to the same socket within five seconds, and on another socket within ten seconds. If connections subscribe within that interval and take the account past its allowance, the newest connection receives LIMIT_REACHED with max_subscriptions and open_subscriptions and is closed with code 1008; reconnect and subscribe to the number of symbols the allowance has left.
 Connections are counted on each socket: a free key may hold one on data-ws and one on london-ws at the same time, sharing its 16 symbols between them. One more on the same socket is refused with TOO_MANY_CONNECTIONS, unless your older connection there has stopped answering pings (see Connection handling).
 On plans with a connection cap, one address may hold two connections and open ten a minute on each socket, across all its keys. Past that the socket answers TOO_MANY_CONNECTIONS_FROM_ADDRESS or ADDRESS_CONNECT_RATE and closes. Only connections that are admitted count towards the ten a minute: a refused attempt does not, so a retry after a refusal is answered for its own reason and is admitted as soon as that reason has passed. ADDRESS_CONNECT_RATE carries retry_after, the seconds until one more connection fits.
 Where the plan has a monthly allowance, the bytes streamed to you count against it. Once it is used up, authentication is refused with QUOTA_EXCEEDED, which carries limit_bytes, used_bytes and resets_at. It resets at the start of the month, UTC.
@@ -223,7 +225,7 @@ The examples on this page do not reconnect by themselves. After a disconnect, op
 errors
 Error codes
 An error is {"type": "error", "code": ..., "message": ...}. Unless the table says it closes, the connection stays open and your other subscriptions continue.
-Code | Meaning | Connection
+Code | Description | Connection
 INVALID_JSON | The message was not valid JSON, or was too large | Stays open
 UNKNOWN_ACTION | An action the socket does not know | Stays open
 MISSING_KEY | `auth` without `api_key` | Stays open
@@ -236,7 +238,7 @@ MISSING_SYMBOL | `subscribe` or `unsubscribe` without a `symbol` | Stays open
 NOT_SUBSCRIBED | `unsubscribe` from a symbol you do not hold | Stays open
 MISSING_UNDERLYING | `subscribe_options` or `unsubscribe_options` without an `underlying` | Stays open
 INVALID_UNDERLYING | An underlying with no listed options | Stays open
-LIMIT_REACHED | `max_subscriptions` reached for this key, counted across all its connections and sockets | Stays open; the newest connection of a key already past its allowance is closed, 1008
+LIMIT_REACHED | `max_subscriptions` reached for this account, counted across all its keys, connections and sockets | Stays open; the newest connection of an account already past its allowance is closed, 1008
 RATE_LIMITED | More than six catalogue listings in a minute | Stays open
 TOO_MANY_CONNECTIONS | `max_connections` already open for this key on this socket; the body gives `max_connections` and `open_connections` | Closes, 1008
 TOO_MANY_CONNECTIONS_FROM_ADDRESS | This address already holds its connections; the body gives `max_connections_from_address` and `open_from_address` | Closes, 1008
@@ -313,21 +315,21 @@ with connect("wss://london-ws.londonstrategicedge.com") as socket:
         elif message["type"] == "tick":
             sys.stdout.write(f"{message['ts']} {message['symbol']} {message['price']}\n")
 cme
-The CME Group stream
+CME Group stream
 CME Group contracts stream on a socket of their own, at three levels of depth, to keys of a CME Group plan. It does not use the protocol above: the key travels with the opening request, one message subscribes, and each update is one record of the level you asked for. The Nasdaq TotalView stream, wss://nasdaq.londonstrategicedge.com/v1/stream, sends the same messages for stocks.
 cme-connect
-Connect and subscribe
+Connection and subscription
 wss://cme.londonstrategicedge.com/v1/stream
 Send your key with the opening request, as the header X-API-Key or as Authorization: Bearer. A browser cannot set headers and adds it to the address as ?key=. Then send one message within five seconds:
 {"op": "subscribe", "symbols": ["ESZ6", "NQZ6"], "level": 1, "encoding": "json"}
-Field | Meaning
+Field | Description
 symbols
 The contracts, by their exchange names in capitals, each named once. #cme-contracts | Contracts says how to list them.
 level
 1, 2 or 3, as in the table below. Left out, it is 3.
 encoding
 json for the messages on this page, or dbn for the same records as binary frames. Left out, it is dbn.
-Level | Carries | Record | Plans
+Level | Description | Record | Plans
 1 | Every trade, and the best bid and offer | mbp1 | Lite for 500 contracts at once; Lite+ and above for 10,000
 2 | The ten best prices of each side, with sizes and order counts | mbp10 | Standard for 50 contracts at once, Standard+ for 200, Ultimate for 10,000, counted together with Level 3
 3 | Order events: an order added, changed or removed | mbo | As Level 2
@@ -370,15 +372,15 @@ ESZ6 trade 7580.5 x 1
 NQZ6 trade 27999.0 x 1
 ESZ6 bid 7580.5 x 1  ask 7580.75 x 9 | Output
 cme-messages
-What you receive
-The stream answers with hello. Each contract then opens between snapshot_begin and snapshot_end, and the live records follow. These are the first six messages of a Level 1 subscription to ESZ6 on 10 November 2026: the opening, a change of the best bid and offer, and a trade.
-{"dataset":"...","encoding":"json","epoch":2,"level":1,"protocol":"L3DB/1","type":"hello"}
-{"count":1,"epoch":2,"instrument_id":151837975,"level":1,"sequence":554,"symbol":"ESZ6","type":"snapshot_begin"}
-{"epoch":2,"record":{"action":"M","depth":0,"flags":128,"instrument_id":151837975,"length":20,"levels":[{"ask_ct":0,"ask_px":"7570000000000","ask_sz":11,"bid_ct":0,"bid_px":"7569750000000","bid_sz":2}],"price":"9223372036854775807","publisher_id":0,"rtype":1,"sequence":0,"side":"N","size":0,"ts_event":"1794272217698936000","ts_in_delta":0,"ts_recv":"1794272217707781000"},"sequence":554,"symbol":"ESZ6","type":"snapshot_book"}
-{"epoch":2,"sequence":554,"symbol":"ESZ6","type":"snapshot_end"}
-{"epoch":2,"record":{"action":"M","depth":0,"flags":128,"instrument_id":151837975,"length":20,"levels":[{"ask_ct":0,"ask_px":"7570000000000","ask_sz":12,"bid_ct":0,"bid_px":"7569500000000","bid_sz":18}],"price":"9223372036854775807","publisher_id":0,"rtype":1,"sequence":0,"side":"N","size":0,"ts_event":"1794272217974523000","ts_in_delta":0,"ts_recv":"1794272218208093000"},"sequence":555,"symbol":"ESZ6","type":"mbp1"}
-{"epoch":2,"record":{"action":"T","depth":0,"flags":128,"instrument_id":151837975,"length":20,"levels":[{"ask_ct":0,"ask_px":"7570000000000","ask_sz":12,"bid_ct":0,"bid_px":"7569500000000","bid_sz":18}],"price":"7570000000000","publisher_id":0,"rtype":1,"sequence":0,"side":"N","size":1,"ts_event":"1794272218208718000","ts_in_delta":0,"ts_recv":"1794272218213015000"},"sequence":556,"symbol":"ESZ6","type":"mbp1"}
-Message | Carries
+Server messages
+The stream answers with hello. Each contract then opens between snapshot_begin and snapshot_end, and the live records follow. These are the first six messages of a Level 1 subscription to ESZ6 on 22 November 2026: the opening, a change of the best bid and offer, and a trade in which a seller took the bid.
+{"dataset":"...","encoding":"json","epoch":24,"level":1,"protocol":"L3DB/1","type":"hello"}
+{"count":1,"epoch":24,"instrument_id":151837975,"level":1,"sequence":20540,"symbol":"ESZ6","type":"snapshot_begin"}
+{"epoch":24,"record":{"action":"M","depth":0,"flags":144,"instrument_id":151837975,"length":20,"levels":[{"ask_ct":0,"ask_px":"7013250000000","ask_sz":1,"bid_ct":0,"bid_px":"7012750000000","bid_sz":2}],"price":"9223372036854775807","publisher_id":0,"rtype":1,"sequence":0,"side":"N","size":0,"ts_event":"1795388645130078399","ts_in_delta":14977,"ts_recv":"1795388645130182942"},"sequence":20540,"symbol":"ESZ6","type":"snapshot_book"}
+{"epoch":24,"sequence":20540,"symbol":"ESZ6","type":"snapshot_end"}
+{"epoch":24,"record":{"action":"M","depth":0,"flags":144,"instrument_id":151837975,"length":20,"levels":[{"ask_ct":0,"ask_px":"7013250000000","ask_sz":1,"bid_ct":0,"bid_px":"7012750000000","bid_sz":1}],"price":"9223372036854775807","publisher_id":0,"rtype":1,"sequence":0,"side":"N","size":0,"ts_event":"1795388645202904933","ts_in_delta":15300,"ts_recv":"1795388645202999061"},"sequence":20541,"symbol":"ESZ6","type":"mbp1"}
+{"epoch":24,"record":{"action":"T","depth":0,"flags":16,"instrument_id":151837975,"length":20,"levels":[{"ask_ct":0,"ask_px":"7013250000000","ask_sz":1,"bid_ct":0,"bid_px":"7012750000000","bid_sz":1}],"price":"7012750000000","publisher_id":0,"rtype":1,"sequence":0,"side":"A","size":1,"ts_event":"1795388645203006957","ts_in_delta":14618,"ts_recv":"1795388645203315115"},"sequence":20542,"symbol":"ESZ6","type":"mbp1"}
+Message | Description
 hello
 First, once: the protocol, the level and encoding you asked for, the feed's name in dataset, and epoch, a number that every later message repeats.
 snapshot_begin
@@ -388,51 +390,54 @@ snapshot_end
 The contract is open. At Level 3 it follows snapshot_begin directly, with a count of 0: the stream carries order events and no opening book.
 mbp1, mbp10, mbo
 One live record of Level 1, 2 or 3. Its sequence is one more than the contract's last; a jump means records you did not receive.
-The record
-Field | Meaning
+Record fields
+Field | Description
 action
-Level 1: T a trade, M a change of the best bid or offer. Level 2: A a price level added, M changed, C removed, R the book cleared. Level 3: A an order added, M changed, C removed. N is none of these.
+Level 1: T a trade, M a change of the best bid or offer. Level 2: A a price level added, M changed, C removed, R the book cleared. Level 3: A an order added, M changed, C removed, T a trade, F a resting order filled by it. N is none of these.
 side
-B the bid, A the ask, N neither. A trade is always N: the feed does not say which side took it.
+B the bid, A the ask, N neither. On a trade it is the aggressor, the side that took the resting order: B a buyer took the offer, A a seller took the bid, N the exchange names none, as on the opening auction's trade. On an F it is the side of the resting order that was filled.
 price, size
-The trade's price and size; the new price and size of the level or the order. A Level 1 change that moved both sides at once has N and no price here: read levels.
+The trade's price and size; the new price and size of the level or the order; on an F, the price and the size that order filled. A Level 1 change that moved both sides at once has N and no price here: read levels.
 levels
 Levels 1 and 2, after the record: the best bid and offer, or the ten best of each side from the best outwards, as bid_px, bid_sz, ask_px, ask_sz. At Level 2 bid_ct and ask_ct count the orders at the price, and depth says which level changed, 0 being the best.
-order_id | Level 3: the exchange's number for the order, as a string.
+order_id
+Level 3: the exchange's number for the order, as a string. On a T, the aggressive order's own number when it is known, otherwise "0".
 ts_event, ts_recv | The exchange's time of the event and the time the feed reached us, in nanoseconds since 1970 UTC, as strings.
 instrument_id
 The number snapshot_begin gave for the contract.
-A price is a whole number of billionths, written as a string: "7570000000000" is 7570.00. "9223372036854775807" means no price. The remaining fields, rtype, length, flags, publisher_id, ts_in_delta and the record's own sequence, belong to the binary record and need no handling; at Level 3 flags 128 marks the last order event of one exchange message.
+A price is a whole number of billionths, written as a string: "7012750000000" is 7012.75. "9223372036854775807" means no price. The remaining fields, rtype, length, flags, publisher_id, ts_in_delta and the record's own sequence, belong to the binary record and need no handling; at Level 3 flags 128 marks the last record of one exchange message, or of one trade with its fills, and on a T flags 2 marks an aggressor's number worked out from the exchange's order numbering rather than shown by the exchange.
+Trades at Level 3, since 24 November 2026: after the order events of a trade, the stream sends a T for each price the aggressive order traded at, with its side, price, size and the exchange's match time in ts_event, then an F for each resting order it filled, with that order's number and the size filled. Every T of one aggressive order carries the same ts_event, so a sweep through several prices groups by it. The aggressive order's own number is in order_id when the book shows it, because part of the order came to rest, or when it can be worked out from the exchange's order numbering (flags 2, right 998 times in 1,000 against the exchange's own records of a session); otherwise it is "0". On contracts that trade mostly against prices made from spreads, such as energy and metals, a trade often has no fills. The exchange's records of every trade, each aggressor's number included, are in the next day's Level 3 download.
 With "encoding": "dbn" the hello and the snapshot markers stay JSON text, and each record arrives as a binary frame: a 24-byte little-endian header (L3DB, version 1, a kind byte that is 1 in a snapshot and 2 live, two unused bytes, the 8-byte sequence, the 4-byte instrument number and a 4-byte record count) followed by the records in the DBN format: Mbp1Msg of 80 bytes at Level 1, Mbp10Msg of 368 at Level 2, MboMsg of 56 at Level 3.
 A reader that falls behind is not disconnected: it misses the records it could not take, and sequence shows the jump. Reconnect for a fresh opening. The stream sends a WebSocket ping every 15 seconds, which your library answers by itself, so a connection stays open while its contracts are quiet, through the daily halt from 22:00 to 23:00 UTC and the weekend.
 cme-contracts
 Contracts
 A contract goes by its exchange name: the product, the month letter and the last digit of the year, so ESZ6 is the E-mini S&P 500 of December 2026. Natural gas carries two digits of the year, as in NGZ26, and so does crude oil from 2030, as in CLZ30; the list below has every name as the stream takes it. The names are in capitals, and they are the names the /api-documentation#cme-market | HTTP API downloads the same contracts by.
-The stream carried 2,526 contracts on 10 November 2026. Ask it for the list, with your key:
+Each level has its own list. Levels 2 and 3 carry the contracts whose order book the stream receives: the most traded futures, a list revised each week, 2,502 of them on 18 November 2026. Level 1 carries every CME Group future, spread and option, about 890,000 names. Ask the stream for a level's list, with your key:
 import json
 import os
 import sys
 import urllib.request
 request = urllib.request.Request(
-    "https://cme.londonstrategicedge.com/v1/symbols",
+    "https://cme.londonstrategicedge.com/v1/symbols?level=3",
     headers={"X-API-Key": os.environ["LSE_KEY"]},
 )
 with urllib.request.urlopen(request) as answer:
     listing = json.load(answer)
 natural_gas = [name for name in listing["symbols"] if name.startswith("NG")]
-sys.stdout.write(f"{listing['count']} contracts, {len(natural_gas)} beginning NG: {natural_gas[:4]}\n")
-2526 contracts, 59 beginning NG: ['NGF27', 'NGF28', 'NGF29', 'NGF31'] | Output
-The answer is {"market", "dataset", "count", "symbols"}, the names in order. A subscription that names a contract not on the list is refused whole, and the close reason names it.
+sys.stdout.write(f"{listing['count']} contracts at Level {listing['level']}, {len(natural_gas)} beginning NG: {natural_gas[:4]}\n")
+2502 contracts at Level 3, 74 beginning NG: ['NGF27', 'NGF28', 'NGF29', 'NGF30'] | Output
+The answer is {"market", "dataset", "level", "count", "symbols"}, the names in order. level is 1, 2 or 3; left out, it is 3, as in a subscription. Levels 2 and 3 share one list. The Level 1 list is about 13 MB.
+Every contract on a level's list opens at that level. One that has not traded since the stream started opens with no price, and its records follow when they come. A subscription that names a contract the level does not carry is refused whole, and the close reason names it.
 cme-refusals
-Refusals and closes
-Answer | When
+Errors and close codes
+Response | Description
 HTTP 401 key-unknown
 No key, or a key that is not a CME Group key. The body is {"code": "key-unknown", "message": "send a valid API key"}.
 HTTP 429 | The stream has no free connection. Try again.
 1008
-The subscription is refused, and the reason says why: subscribe within five seconds; invalid subscription (not JSON); invalid symbols or encoding (no symbols, one named twice, an encoding that is not json or dbn); level must be 1, 2 or 3; symbol unavailable: NGZ6 (a name the stream does not carry); CME Levels 2 and 3 need CME Standard or above; this account's plan allows 50 contracts at once; it would hold 51; reconnect to change subscription (a second message on a connection).
+The subscription is refused, and the reason says why: subscribe within five seconds; invalid subscription (not JSON); invalid symbols or encoding (no symbols, one named twice, an encoding that is not json or dbn); level must be 1, 2 or 3; symbol unavailable: NGZ6 (a name the stream does not carry); symbol unavailable at Level 3: ESH8 (a contract that level's list does not hold); CME Levels 2 and 3 need CME Standard or above; this account's plan allows 50 contracts at once; it would hold 51; reconnect to change subscription (a second message on a connection).
 4003 | The account already holds as many connections as its plan allows.
 4001 | The key was replaced or revoked, or its plan ended, while it was streaming.
 1012
 The feed's connection was reset. Reconnect: the new hello carries a new epoch, and each contract opens again.
-1013 | A contract is not ready yet. Reconnect in a moment.
+1013 | The stream is reconnecting to its feed. Reconnect in a moment.

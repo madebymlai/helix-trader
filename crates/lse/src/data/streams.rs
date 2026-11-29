@@ -31,7 +31,7 @@ use nautilus_core::{collections::AtomicMap, time::AtomicTime};
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
     data::{Data, DataType, NautilusDataType},
-    identifiers::InstrumentId,
+    identifiers::{InstrumentId, Venue},
 };
 
 use super::{
@@ -72,6 +72,8 @@ pub(super) struct LseStreams {
     credential: Option<LseCredential>,
     streamed: Vec<(InstrumentId, LseSocket, String)>,
     options: Vec<(InstrumentId, OpraContract)>,
+    /// The chains of the config's `OPRA` option underlyings, by their names at LSE.
+    chains: Vec<String>,
     urls: Vec<(LseSocket, String)>,
     sockets: AHashMap<LseSocket, LseWebSocketClient>,
     quoted: QuotedBySymbol,
@@ -84,11 +86,13 @@ pub(super) struct LseStreams {
 }
 
 impl LseStreams {
-    /// Creates the streams for the instruments `config` streams. None is open.
+    /// Creates the streams for the instruments and option underlyings `config` streams. None is
+    /// open.
     ///
     /// Each instrument uses one key:
-    /// - `LSEDGE` series and `OPRA` contracts use `credential`.
-    /// - `GLBX` contracts use `cme` (looked up in `listings`).
+    /// - `LSEDGE` series, `OPRA` contracts and `OPRA` underlyings' chains use `credential`.
+    /// - `GLBX` contracts and the options of `GLBX` underlyings use `cme` (looked up in
+    ///   `listings`).
     /// - `XNAS` stocks use `nasdaq`.
     ///
     /// # Errors
@@ -96,8 +100,9 @@ impl LseStreams {
     /// Returns an error if:
     /// - An instrument is neither an `LSEDGE` series, an `OPRA` contract, a `GLBX` contract nor an
     ///   `XNAS` stock.
+    /// - An option underlying is under neither `OPRA` nor `GLBX`.
     /// - An instrument is a series of a market with no socket here.
-    /// - An instrument is streamed with no key of its product.
+    /// - An instrument or an option underlying is streamed with no key of its product.
     pub(super) fn new(
         config: &LseDataClientConfig,
         credential: Option<LseCredential>,
@@ -121,6 +126,10 @@ impl LseStreams {
                 }
                 LseInstrument::Opra(contract) => options.push((id, contract)),
                 LseInstrument::Cme(contract) => contracts.push(ExchangeInstrument::Cme(contract)),
+                LseInstrument::CmeOption(option) => anyhow::bail!(
+                    "{option} is a CME option, which the client streams as it is subscribed, of an \
+                     underlying among the config's option_underlyings, not among its stream_ids"
+                ),
                 LseInstrument::Nasdaq(stock) => stocks.push(ExchangeInstrument::Nasdaq(stock)),
             }
         }
@@ -135,25 +144,53 @@ impl LseStreams {
                 clock,
             )
         };
-        let cme = exchange_streams(LseExchange::Cme, contracts, cme)?;
+        let (mut chained, mut cme_options) = (Vec::new(), Vec::new());
+
+        for &underlying in &config.option_underlyings {
+            if underlying.venue == *OPRA_VENUE {
+                chained.push(underlying);
+            } else if underlying.venue == Venue::GLBX() {
+                cme_options.push(underlying);
+            } else {
+                anyhow::bail!(
+                    "the options of {underlying} stream on none of LSE's streams: it streams \
+                     options of underlyings under {OPRA} and {GLBX}",
+                    OPRA = *OPRA_VENUE,
+                    GLBX = Venue::GLBX()
+                );
+            }
+        }
+        let cme =
+            exchange_streams(LseExchange::Cme, contracts, cme)?.carrying_options(cme_options)?;
         let nasdaq = exchange_streams(LseExchange::Nasdaq, stocks, nasdaq)?;
 
-        if credential.is_none() && !(streamed.is_empty() && options.is_empty()) {
+        if credential.is_none()
+            && !(streamed.is_empty() && options.is_empty() && chained.is_empty())
+        {
             anyhow::bail!(
                 "streaming {} needs the LSE key: set {LSE_API_KEY}, or give the config's",
                 streamed
                     .iter()
-                    .map(|(id, ..)| id)
-                    .chain(options.iter().map(|(id, _)| id))
-                    .map(ToString::to_string)
+                    .map(|(id, ..)| id.to_string())
+                    .chain(options.iter().map(|(id, _)| id.to_string()))
+                    .chain(chained.iter().map(|id| format!("the options of {id}")))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
         }
+        let mut chains: Vec<String> = Vec::new();
+
+        for underlying in &chained {
+            let chain = underlying.symbol.as_str().to_owned();
+            if !chains.contains(&chain) {
+                chains.push(chain);
+            }
+        }
         let sockets = streamed
             .iter()
             .map(|&(_, socket, _)| socket)
-            .chain(options.iter().map(|(_, contract)| contract.stream().0));
+            .chain(options.iter().map(|(_, contract)| contract.stream().0))
+            .chain((!chains.is_empty()).then_some(LseSocket::Data));
         let mut urls: Vec<(LseSocket, String)> = Vec::new();
         for socket in sockets {
             if !urls.iter().any(|(of, _)| *of == socket) {
@@ -164,6 +201,7 @@ impl LseStreams {
             credential,
             streamed,
             options,
+            chains,
             urls,
             sockets: AHashMap::new(),
             quoted: Arc::default(),
@@ -230,6 +268,12 @@ impl LseStreams {
             .iter()
             .filter(|(_, contract)| contract.stream().0 == socket)
             .map(|(_, contract)| contract.root())
+            .chain(
+                self.chains
+                    .iter()
+                    .filter(|_| socket == LseSocket::Data)
+                    .map(String::as_str),
+            )
             .collect();
         chains.sort_unstable();
         chains.dedup();
@@ -551,11 +595,12 @@ impl LseStreams {
         anyhow::ensure!(
             self.options
                 .iter()
-                .any(|(_, of)| of.root() == contract.root()),
+                .any(|(_, of)| of.root() == contract.root())
+                || self.chains.iter().any(|chain| chain == contract.root()),
             "{id} is of an underlying whose chain the LSE client does not stream: its config's \
-             stream_ids name no contract of {}, and its chain would take a subscription beyond \
-             those connect checked",
-            contract.root()
+             stream_ids name no contract of {root} and its option_underlyings name no {root}, and \
+             its chain would take a subscription beyond those connect checked",
+            root = contract.root()
         );
         Ok(contract)
     }

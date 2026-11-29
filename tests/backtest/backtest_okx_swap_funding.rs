@@ -131,6 +131,7 @@ fn backtest(dir: &Path, end: &str) -> Backtest {
     Backtest {
         catalog: dir.to_path_buf(),
         bar_types: vec![BarType::from(HOUR_BARS)],
+        options: vec![],
         start: at("06:30"),
         end: at(end),
         ticks: vec![],

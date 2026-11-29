@@ -94,6 +94,7 @@ impl Source {
                 instrument_id,
             }],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
 
@@ -104,6 +105,7 @@ impl Source {
                 bar_types: vec![bar_type],
                 ticks: vec![],
                 custom: vec![],
+                options: vec![],
                 warmup: SignedDuration::ZERO,
             },
         }
@@ -441,6 +443,7 @@ fn gold_backtest(catalog: PathBuf) -> Backtest {
             instrument_id: InstrumentId::from(ic::INSTRUMENT_ID),
         }],
         custom: vec![],
+        options: vec![],
         start: ic::at("08:30:00"),
         end: ic::at("12:30:00"),
         commission: Commission::Rate(Decimal::new(3, 5)),

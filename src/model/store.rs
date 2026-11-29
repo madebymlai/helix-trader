@@ -1119,6 +1119,7 @@ mod tests {
                 instrument_id: InstrumentId::from(GOLD),
             }],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         }
     }

@@ -138,7 +138,7 @@ impl DataActor for RollProbe {
         };
 
         if let Some(roll) = roller.on_time_event(self, event)? {
-            subscriptions.roll(self, &roll);
+            subscriptions.roll(self, &roll, &[]);
             let now = self.clock().timestamp_ns();
             self.record(Got::Roll(roll, now));
             if let Some(features) = features {
@@ -217,6 +217,7 @@ fn backtest(catalog: &tempfile::TempDir, ticks: Vec<TickSeries>) -> Backtest {
         bar_types: vec![],
         ticks,
         custom: vec![],
+        options: vec![],
         start: tuesday("23:00:00"),
         end: wednesday("01:00:00"),
         commission: Commission::Rate(Decimal::ZERO),

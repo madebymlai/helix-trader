@@ -8,15 +8,29 @@ Released on TBD (UTC).
 - Added `FeatureSetBuilder::event_filter`: a model strategy's indicator that limits its decisions, dataset rows and trades to the grid ticks it marks as events
 - Added `EventTimes`, the times an edge event filter records, so live keeps an event that a later one read before a late decision callback would replace
 - Added the example strategy `model_cross`: `model_ema` with an event filter, a cross of the simple averages of Nautilus' MACD (`config/model_cross.toml`)
+- Added option series to `[data] series`, `{ data, option_underlying, products, expiries }`, replayed by a backtest and a dataset run on GLBX and OPRA
+- Added the dated futures an option series on a futures root sits on to what it reads, so Nautilus' cache holds each underlying's price
+- Added `Rotator`, which moves a strategy's option series through their sets at each expiry and refresh, in a backtest and live
+- Added `OptionSetHandler`, a feature's reset hook at each change of an option series' set, and `TickRule`, signing trades that carry no aggressor side
+- Added CME Globex options to LSE's history: a `GLBX` option (`OGF27 P3500.GLBX`) is found in LSE's `cme_options` by name, right and expiry
+- Added LSE's aggressor side to the trades of `GLBX` contracts and options and `XNAS` stocks; trades LSE gives no side keep none
+- Added option series to `fill-catalog`: each product's definitions from Databento by parent symbol, then each contract's trades over its slices in the set
+- Added the example strategy `model_option_flow`: gold options' premium signed by side and weighted by Nautilus' delta (`config/model_option_flow.toml`)
+- Added option series to live runs: definitions from IB's option chain at the start and before each refresh, trades from LSE as each contract joins the set
+- Added `option_underlyings` to LSE's client config: an OPRA underlying's chain and a GLBX underlying's options at Level 1, trades with their aggressor side
 
 ### Breaking Changes
 
 - Changed the dataset version to 11, so every dataset and model store is keyed anew; build the datasets and train again
 - Changed `ModelHandle::decide` to take the decision timer's `TimeEvent` and decide at its scheduled time; pass it the event `on_time_event` gets
 - Changed a model target ATR without `bar_interval` to be refused on a decision interval under one minute; set its `bar_interval`
+- Changed `Backtest` and `DataRequirements` to take `options` and `Series` to have `Options`; set `options: vec![]` where no option series is read
+- Changed `Subscriptions::roll` to take what the option series read, kept on the pre contract; pass `Rotator::reads`, or `&[]` with no option series
+- Changed `Mode::Live` to take `limits`, the contracts the run's live data streams at once; pass `venues::stream_limits`, or `StreamLimits::default()`
 
 ### Fixes
 
+- Fixed a `GLBX` book deltas fill or warmup from LSE failing at its orders' first trade row; LSE's trade and fill rows give no delta
 - Fixed backtests dropping a fill's P&L when the account cannot book its commission's currency, now refused before the run, naming the pair that converts it
 - Fixed the backtest report listing a converted commission as `Commission outside PnL`; each cost is in the currency its account books it in
 - Fixed a staged file overlapping the catalog failing every later promotion and clean stop; it is set aside as `.feather.refused`
@@ -26,6 +40,8 @@ Released on TBD (UTC).
 
 - Changed `replayed_quotes` to document its batch read as Nautilus' own API rather than a `Temporary` workaround
 - Changed the Nautilus pin to `067cfa2`
+- Added gated live tests filling a day of a CME option's trades and of an option series from LSE, their definitions from Databento
+- Added drift tests of IB's and Databento's definitions of a GLBX and an OPRA option and of IB's weekly expiry against LSE's listing, and a gated IB chain test
 - Changed the files vendored from `nautilus_engineering` to `6d56c40`: markdownlint-cli2 0.24.2 and two rustfmt options
 - Changed the Rust formatting check to `nautilus_engineering`'s `check-rust-formatting`, over whole files and module declaration order
 
@@ -33,6 +49,7 @@ Released on TBD (UTC).
 
 - Added to the model guide the measured cost of a one-second decision grid against one minute, in a train and in a backtest
 - Changed the README's quick-start commands to wrap over several lines, so they read without scrolling
+- Added to the LSE READMEs how Nautilus' `GreeksCalculator` takes a dividend yield for an option's cost of carry
 
 ---
 

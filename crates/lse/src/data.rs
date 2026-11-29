@@ -85,8 +85,8 @@ use nautilus_core::{
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
     data::{CustomData, DEPTH10_LEN},
-    identifiers::{ClientId, InstrumentId, Venue},
-    instruments::Instrument,
+    identifiers::{ClientId, InstrumentId, Symbol, Venue},
+    instruments::{Instrument, InstrumentAny},
 };
 
 use self::{exchange::ExchangeAccess, streams::LseStreams};
@@ -98,7 +98,7 @@ use crate::{
     common::{
         consts::{CME_MARKET, LseExchange},
         credential::{LseCredential, LseProduct},
-        symbol::LseInstrument,
+        symbol::{CmeContract, LseInstrument},
     },
     config::LseDataClientConfig,
     http::{
@@ -107,7 +107,7 @@ use crate::{
         listing::CmeListings,
         parse::{
             parse_book, parse_candles, parse_index_quotes, parse_orders, parse_quotes,
-            parse_trade_slice,
+            parse_trade_slice, parse_trades,
         },
         query::{CandleWidth, ExportQuery, Rows},
         rows::{self, Fetched},
@@ -298,10 +298,18 @@ impl LseDataClient {
             let (rows, read) = select(&instrument)?;
             let http = self.http(instrument.product())?;
             let precisions = precisions(&self.cache, id)?;
+            let defined = match instrument {
+                LseInstrument::CmeOption(_) => Some(OptionDefined::of(
+                    &self.cache,
+                    id,
+                    now.to_zoned(TimeZone::UTC).year(),
+                )?),
+                _ => None,
+            };
             let start = start.with_context(|| format!("a request of {id} needs a start"))?;
-            Ok::<_, anyhow::Error>((instrument, rows, read, http, precisions, start))
+            Ok::<_, anyhow::Error>((instrument, rows, read, http, precisions, defined, start))
         })();
-        let (instrument, rows, read, http, precisions, start) = match checked {
+        let (instrument, rows, read, http, precisions, defined, start) = match checked {
             Ok(checked) => checked,
             Err(e) => {
                 self.fail(request_id, format!("{e:#}"));
@@ -319,6 +327,16 @@ impl LseDataClient {
                 LseInstrument::Series(series) => ExportQuery::series(&series, rows, start, to),
                 LseInstrument::Cme(contract) => {
                     let listing = listings.listing(&lookup, &contract).await?;
+                    ExportQuery::listing(CME_MARKET, listing.pair_id, rows, start, to)
+                }
+                LseInstrument::CmeOption(option) => {
+                    let defined = defined.expect("an option's definition, read above");
+                    let Some(listing) = listings
+                        .option_listing(&lookup, &option, &defined.underlying, defined.expiry)
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
                     ExportQuery::listing(CME_MARKET, listing.pair_id, rows, start, to)
                 }
                 LseInstrument::Nasdaq(stock) => ExportQuery::stock(&stock, rows, start, to),
@@ -529,7 +547,9 @@ impl DataClient for LseDataClient {
         })
     }
 
-    /// Streams the trades of each instrument, with no aggressor side (see `LseStreams`).
+    /// Streams the trades of each instrument (see `LseStreams`): a `GLBX` contract's and an `XNAS`
+    /// stock's with the aggressor side of LSE's record, an `OPRA` contract's with none, as LSE's
+    /// ticks give none.
     ///
     /// Each trade uses the precision of the instrument's definition in the cache. An `OPRA`
     /// contract's trades come through one subscription to its underlying's chain, which covers
@@ -659,7 +679,9 @@ impl DataClient for LseDataClient {
     /// if given (see `answer_rows`).
     ///
     /// An `LSEDGE` series' or `OPRA` contract's trades are its tick slices, with no aggressor side
-    /// because LSE sends none. A request for an index fails before LSE is asked, naming the index.
+    /// because LSE records none there. A `GLBX` contract's or option's and an `XNAS` stock's carry
+    /// the side LSE's trades export records (`parse_trades`). A request for an index fails before
+    /// LSE is asked, naming the index.
     ///
     /// # Errors
     ///
@@ -685,8 +707,8 @@ impl DataClient for LseDataClient {
                 LseInstrument::Series(_) | LseInstrument::Opra(_) => {
                     Ok((Rows::TradeSlice, parse_trade_slice))
                 }
-                LseInstrument::Cme(_) | LseInstrument::Nasdaq(_) => {
-                    Ok((Rows::Trades, parse_trade_slice))
+                LseInstrument::Cme(_) | LseInstrument::CmeOption(_) | LseInstrument::Nasdaq(_) => {
+                    Ok((Rows::Trades, parse_trades))
                 }
             },
             move |trades, ts_init| {
@@ -946,6 +968,10 @@ impl DataClient for LseDataClient {
                     "{bar_type}: the client asks LSE for the candles of LSEDGE series and OPRA \
                      contracts, not of {contract}"
                 ),
+                LseInstrument::CmeOption(option) => anyhow::bail!(
+                    "{bar_type}: the client asks LSE for the candles of LSEDGE series and OPRA \
+                     contracts, not of {option}, a CME option"
+                ),
                 LseInstrument::Nasdaq(stock) => anyhow::bail!(
                     "{bar_type}: the client asks LSE for the candles of LSEDGE series and OPRA \
                      contracts, not of {stock}, a Nasdaq TotalView stock"
@@ -1000,6 +1026,44 @@ fn precisions(cache: &CacheView, id: InstrumentId) -> anyhow::Result<(u8, u8)> {
         )
     })?;
     Ok((instrument.price_precision(), instrument.size_precision()))
+}
+
+/// What a CME option's definition says that LSE's listing of it is found by: the future it sits
+/// on, whose listings hold it, and the instant it expires (`CmeListings::option_listing`).
+#[derive(Debug, Clone)]
+pub(super) struct OptionDefined {
+    pub(super) underlying: CmeContract,
+    pub(super) expiry: Timestamp,
+}
+
+impl OptionDefined {
+    /// Returns what `id`'s definition in `cache` says, its underlying's two-digit year resolved
+    /// against `reference_year` (`CmeContract::from_instrument_id`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `cache` has no option definition of `id`, or its underlying is no CME
+    /// futures contract.
+    pub(super) fn of(
+        cache: &CacheView,
+        id: InstrumentId,
+        reference_year: i16,
+    ) -> anyhow::Result<Self> {
+        let cache = cache.borrow();
+        let Some(InstrumentAny::OptionContract(option)) = cache.instrument(&id) else {
+            anyhow::bail!(
+                "{id} has no option definition in the cache: an option's listing at LSE is found \
+                 by the future it sits on and the instant it expires"
+            );
+        };
+        let underlying = InstrumentId::new(Symbol::new(option.underlying), id.venue);
+        Ok(Self {
+            underlying: CmeContract::from_instrument_id(underlying, reference_year).with_context(
+                || format!("{id}'s definition sits it on {underlying}, no CME futures contract"),
+            )?,
+            expiry: Timestamp::from(option.expiration_ns),
+        })
+    }
 }
 
 fn send(sender: &EventSender<DataEvent>, event: DataEvent) {

@@ -6,18 +6,25 @@
 
 use std::{fmt::Display, str::FromStr};
 
+use anyhow::Context;
 use jiff::{SignedDuration, Timestamp};
 use nautilus_core::{ClosedInterval, Params, UnixNanos, correctness::check_valid_string_utf8};
 use nautilus_model::{
     data::{BarType, DataType, NautilusDataType},
     enums::PriceType,
     identifiers::InstrumentId,
+    instruments::NautilusInstrumentType,
 };
-use nautilus_persistence::common::{
-    coverage::merge_closed_intervals, paths::urisafe_instrument_id,
+use nautilus_persistence::{
+    backend::parquet::catalog::ParquetDataCatalog,
+    catalog::{traits::CatalogReader, types::CatalogInstrumentQuery},
+    common::{coverage::merge_closed_intervals, paths::urisafe_instrument_id},
 };
 
-use crate::rolls::{self, Slice, Transition, TransitionTable, front};
+use crate::{
+    option_series::{self, OptionSeries},
+    rolls::{self, Slice, Transition, TransitionTable, front},
+};
 
 /// What a strategy needs from data, stated by its config.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +49,13 @@ pub struct DataRequirements {
     ///   (`venues::streams_custom`).
     /// - A custom series brings no instrument.
     pub custom: Vec<CustomSeries>,
+    /// The option series read (`option_series`).
+    ///
+    /// A catalog fill fills each contract of a series over the slices it is in the set
+    /// (`option_slices`, `venues::fill_history`), and a backtest and a dataset run replay it over
+    /// them (`backtest::Backtest::options`). A live run asks for their definitions at its start
+    /// and streams each contract as it joins the set (`option_series::Rotator::live`).
+    pub options: Vec<OptionSeries>,
     /// How far back before a live start the warmup history starts. A backtest requests none.
     pub warmup: SignedDuration,
 }
@@ -271,6 +285,7 @@ impl DataRequirements {
                 .cloned()
                 .collect(),
             custom: vec![],
+            options: vec![],
             warmup: self.warmup,
         }
     }
@@ -352,6 +367,68 @@ impl DataRequirements {
             .into_iter()
             .map(|(series, from, to)| CustomSlice { series, from, to })
             .collect()
+    }
+
+    /// Returns the slices of the contracts of each option series over `[start, end]`, in its data
+    /// kind, from the option definitions `catalog` stores, then of the futures they sit on.
+    ///
+    /// Each contract is known from its earliest definition (`OptionSeries::defined`). A series on
+    /// a futures root reads the future each member sits on (`OptionSeries::future_of`) over the
+    /// member's slices, merged per future.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the catalog's definitions cannot be read, or a series names a product
+    /// with no definition on its venue or one whose options are on another underlying
+    /// (`OptionSeries::defined`).
+    pub fn option_slices(
+        &self,
+        catalog: &mut ParquetDataCatalog,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> anyhow::Result<Vec<SeriesSlice>> {
+        if self.options.is_empty() {
+            return Ok(vec![]);
+        }
+        let defined = CatalogReader::instruments(
+            catalog,
+            &CatalogInstrumentQuery::new()
+                .with_instrument_type(Some(NautilusInstrumentType::OptionContract)),
+        )
+        .context("reading the option definitions of the catalog")?;
+        let mut slices = Vec::new();
+        let mut futures = Vec::new();
+
+        for series in &self.options {
+            let contracts = series.defined(&defined)?;
+            let ticks = |instrument_id| TickSeries {
+                data: series.data().clone(),
+                instrument_id,
+            };
+
+            for slice in option_series::slices(series, &contracts, start, end) {
+                slices.push(SeriesSlice {
+                    series: CatalogSeries::Ticks(ticks(slice.instrument_id)),
+                    from: slice.from,
+                    to: slice.to,
+                });
+                let future = contracts
+                    .iter()
+                    .find(|contract| contract.id == slice.instrument_id)
+                    .and_then(|contract| series.future_of(contract));
+                futures.extend(future.map(|future| (ticks(future), slice.from, slice.to)));
+            }
+        }
+        slices.extend(
+            merged(futures)
+                .into_iter()
+                .map(|(ticks, from, to)| SeriesSlice {
+                    series: CatalogSeries::Ticks(ticks),
+                    from,
+                    to,
+                }),
+        );
+        Ok(slices)
     }
 
     pub(crate) fn catalog_series(&self) -> Vec<CatalogSeries> {
@@ -555,6 +632,7 @@ mod tests {
                 tick(NautilusDataType::OrderBookDepth, "GC.v.0.GLBX"),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         }
     }
@@ -568,6 +646,7 @@ mod tests {
             ],
             ticks: vec![],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(720),
         }
     }
@@ -654,6 +733,7 @@ mod tests {
             bar_types: vec![],
             ticks: vec![tick(NautilusDataType::OrderBookDelta, "GC.v.0.GLBX")],
             custom: vec![imbalances("GCZ26.GLBX")],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         assert_eq!(
@@ -720,6 +800,7 @@ mod tests {
                 tick(NautilusDataType::TradeTick, "GCZ26.GLBX"),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
@@ -743,6 +824,7 @@ mod tests {
                 tick(NautilusDataType::OrderBookDepth, "GC.GLBX"),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
@@ -779,6 +861,7 @@ mod tests {
             bar_types: vec![BarType::from("GC.GLBX-1-HOUR-LAST-INTERNAL")],
             ticks: vec![],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(24),
         };
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
@@ -806,6 +889,7 @@ mod tests {
                 tick(NautilusDataType::TradeTick, "GCQ26.GLBX"),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
@@ -829,6 +913,7 @@ mod tests {
             bar_types: vec![BarType::from("GC.GLBX-1-HOUR-LAST-INTERNAL")],
             ticks: vec![tick(NautilusDataType::OrderBookDepth, "GCQ26.GLBX")],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
@@ -935,6 +1020,7 @@ mod tests {
                 imbalances("GCQ26.GLBX"),
                 yields("US10Y"),
             ],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));

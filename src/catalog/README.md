@@ -16,6 +16,8 @@ The direct writer resumes each series 1 ns after its stored end, even if the req
 
 **Coverage is not completeness.** A nonempty answer can mark the entire requested window covered even if the source had only part of it. Check source history depth and availability before relying on a catalog; a rerun will not necessarily retrieve missing observations inside covered windows.
 
+An option series is filled from its products' definitions, which the fill writes first (Databento's, by parent symbology), then over each contract's slices in the set alone, as the [option series](../option_series/README.md#fill) say.
+
 ## Instrument identity
 
 Fill and replay use the same resolved source series: a Nautilus `BarType` for bars, or a data kind and `InstrumentId` for instrument-keyed data. Windows merge only for the same series. If a strategy asks for a futures root and its December contract explicitly, December trades are read once over the combined coverage; its quotes and bars stay separate.

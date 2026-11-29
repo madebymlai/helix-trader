@@ -498,6 +498,7 @@ fn reading(data: NautilusDataType) -> DataRequirements {
             instrument_id: InstrumentId::from(GCZ26),
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }

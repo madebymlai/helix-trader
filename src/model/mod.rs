@@ -104,6 +104,7 @@ pub fn reads<P: ModelPart>(config: &StandardConfig<P>) -> ConfigResult<Vec<Serie
         .map(Series::Bars)
         .chain(features.ticks().into_iter().map(Series::Ticks))
         .chain(features.custom().into_iter().map(Series::Custom))
+        .chain(features.options().into_iter().map(Series::Options))
         .collect();
     let model = config.model();
 
@@ -116,7 +117,7 @@ pub fn reads<P: ModelPart>(config: &StandardConfig<P>) -> ConfigResult<Vec<Serie
         let atr_reads = |series: &Series| match series {
             Series::Bars(bar_type) => *bar_type == atr.bar_type,
             Series::Ticks(ticks) => built_of.contains(&ticks.catalog_key()),
-            Series::Custom(_) => false,
+            Series::Custom(_) | Series::Options(_) => false,
         };
         let by_atr: Vec<Series> = config
             .data
@@ -329,6 +330,10 @@ mod tests {
                         )),
                     },
                     Series::Custom(custom) => Ok(builder.custom(custom, &i.to_string(), |_| 0.0)),
+                    Series::Options(options) => Err(ConfigError::invalid_value(
+                        "features",
+                        format!("the probe reads no {options}"),
+                    )),
                 },
             )?;
             builder

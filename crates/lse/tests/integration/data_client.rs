@@ -25,12 +25,14 @@ use lse::{
         GCZ26_QUOTES, GCZ26_TRADES, GOLD_FACTORS, GOLD_FUTURES, GOLD_FUTURES_4H, GOLD_SPOT_MINUTES,
         GOLD_TRADES, HISTORY_LIMIT, LEVEL_REQUIRED_BOOK, LEVEL_REQUIRED_ORDERS, MockLse,
         MockLseSocket, NASDAQ_API_KEY, NVDA, NVDA_BOOK, NVDA_ORDERS, NVDA_QUOTES, NVDA_TRADES,
-        PAIRS_GCZ6, PLAN_REQUIRED, PLAN_REQUIRED_NASDAQ, REFERENCE_CATALOGUE,
-        REFERENCE_DATA_UNAVAILABLE, Reply, SPX_TICKS, SYMBOL_UNKNOWN, SocketAction,
-        TEAM_INSIDER_TRADES, US_CORE_CPI_CALENDAR, US_CORE_CPI_RELEASES, US10Y_BOND_YIELDS,
-        US10Y_BOND_YIELDS_MINUTE, US10Y_YIELDS, WS_AUTHENTICATED_DATA, WS_AUTHENTICATED_LONDON,
-        WS_AUTHENTICATED_TSX, WS_TICKS_DATA, WS_TICKS_LONDON, WS_TICKS_TSX, ZN_COT, aapl_call,
-        aapl_put_2027, data_ws_answer, gcz26, gold_futures, gold_spot, nvda, socket_answer,
+        OGF27_P3500, OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_GCG7, PAIRS_CME_OPTIONS_GCG7_FIRST,
+        PAIRS_CME_OPTIONS_GCG7_REST, PAIRS_CME_OPTIONS_GCG27, PAIRS_GCZ6, PLAN_REQUIRED,
+        PLAN_REQUIRED_NASDAQ, REFERENCE_CATALOGUE, REFERENCE_DATA_UNAVAILABLE, Reply, SPX_TICKS,
+        SYMBOL_UNKNOWN, SocketAction, TEAM_INSIDER_TRADES, US_CORE_CPI_CALENDAR,
+        US_CORE_CPI_RELEASES, US10Y_BOND_YIELDS, US10Y_BOND_YIELDS_MINUTE, US10Y_YIELDS,
+        WS_AUTHENTICATED_DATA, WS_AUTHENTICATED_LONDON, WS_AUTHENTICATED_TSX, WS_TICKS_DATA,
+        WS_TICKS_LONDON, WS_TICKS_TSX, ZN_COT, aapl_call, aapl_put_2027, data_ws_answer, gcz26,
+        gold_futures, gold_spot, nvda, ogf27_p3500, socket_answer,
     },
 };
 use nautilus_common::{
@@ -808,6 +810,7 @@ fn config(lse: &MockLse) -> LseDataClientConfig {
         cme_calls_per_minute: NonZeroU32::new(6000).unwrap(),
         nasdaq_calls_per_minute: NonZeroU32::new(6000).unwrap(),
         stream_ids: vec![],
+        option_underlyings: vec![],
     }
 }
 
@@ -829,9 +832,19 @@ async fn connected_with(
     config: LseDataClientConfig,
     instruments: Vec<InstrumentAny>,
 ) -> (Box<dyn DataClient>, Events) {
+    connected_at(config, instruments, now()).await
+}
+
+async fn connected_at(
+    config: LseDataClientConfig,
+    instruments: Vec<InstrumentAny>,
+    now: Timestamp,
+) -> (Box<dyn DataClient>, Events) {
     let events = events();
     let factory = LseDataClientFactory::new();
-    let clock = node_clock();
+    let clock = VirtualClock::new();
+    clock.set_time(UnixNanos::from(now));
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
     let mut client = factory
         .create(factory.name(), &config, cache_of(instruments), clock)
         .unwrap();
@@ -2296,7 +2309,9 @@ fn asked(lse: &MockLse) -> Vec<Asked> {
             let param = |name| call.param(name).map(ToString::to_string);
             (
                 call.path.clone(),
-                param("pair_id").or_else(|| param("symbol")),
+                param("pair_id")
+                    .or_else(|| param("symbol"))
+                    .or_else(|| param("underlying")),
                 param("data").or_else(|| param("timeframe")),
                 call.api_key.clone(),
             )
@@ -2313,6 +2328,7 @@ fn call(path: &str, instrument: &str, rows: Option<&str>, key: &str) -> Asked {
     )
 }
 
+/// LSE's capture records 24 trades bought and 14 sold, the first sold.
 #[tokio::test]
 async fn a_cme_contract_s_trades_are_asked_by_its_listing_with_the_cme_key() {
     let lse = MockLse::start(vec![Reply::json(PAIRS_GCZ6), Reply::file(GCZ26_TRADES)]);
@@ -2327,7 +2343,21 @@ async fn a_cme_contract_s_trades_are_asked_by_its_listing_with_the_cme_key() {
     let response = trades_of(&envelope);
     assert_eq!(response.correlation_id, id);
     assert_eq!(response.data.len(), 38);
-    assert_eq!(response.data[0].price, Price::from("3908.10"));
+    assert_eq!(
+        (response.data[0].price, response.data[0].aggressor_side),
+        (Price::from("3908.10"), AggressorSide::Sell)
+    );
+    let sides = |side| {
+        response
+            .data
+            .iter()
+            .filter(|trade| trade.aggressor_side == side)
+            .count()
+    };
+    assert_eq!(
+        (sides(AggressorSide::Buy), sides(AggressorSide::Sell)),
+        (24, 14)
+    );
     assert_eq!(
         asked(&lse),
         [
@@ -2335,6 +2365,191 @@ async fn a_cme_contract_s_trades_are_asked_by_its_listing_with_the_cme_key() {
             call("/v3/export", "4000000002", Some("trades"), CME_API_KEY),
         ]
     );
+}
+
+/// The option's listing is found among LSE's `cme_options` listings of its underlying, GCG27,
+/// named GCG7 there, by its name, right and expiry, and its trades exported by its number from
+/// `cme`, with the CME key, as a contract's are. LSE's capture of 25 November 2026, 14:00 to
+/// 16:00 UTC, records 21 trades, 15 bought and 6 sold.
+#[tokio::test]
+async fn a_cme_option_s_trades_are_asked_by_its_listing_and_carry_lse_s_aggressor_sides() {
+    let lse = MockLse::start(vec![
+        Reply::json(PAIRS_CME_OPTIONS_GCG7),
+        Reply::file(OGF27_P3500_TRADES),
+    ]);
+    let (client, mut events) = connected_at(
+        config(&lse),
+        vec![ogf27_p3500()],
+        at("2026-11-27T12:00:00Z"),
+    )
+    .await;
+
+    client
+        .request_trades(RequestTrades::new(
+            InstrumentId::from(OGF27_P3500),
+            Some(at("2026-11-25T14:00:00Z")),
+            Some(at("2026-11-25T15:59:59.999999999Z")),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let envelope = next_envelope(&mut events).await;
+    assert_eq!(envelope.failure_reason(), None);
+    let response = trades_of(&envelope);
+    let row = |trade: &TradeTick| {
+        (
+            trade.instrument_id,
+            trade.ts_event,
+            trade.price,
+            trade.size,
+            trade.aggressor_side,
+        )
+    };
+    assert_eq!(response.data.len(), 21);
+    assert_eq!(
+        (row(&response.data[0]), row(&response.data[20])),
+        (
+            (
+                InstrumentId::from(OGF27_P3500),
+                UnixNanos::from(at("2026-11-25T14:12:14.005025085Z")),
+                Price::from("131.00"),
+                Quantity::from(1),
+                AggressorSide::Sell
+            ),
+            (
+                InstrumentId::from(OGF27_P3500),
+                UnixNanos::from(at("2026-11-25T15:45:22.185975699Z")),
+                Price::from("154.10"),
+                Quantity::from(1),
+                AggressorSide::Buy
+            )
+        )
+    );
+    let bought = response
+        .data
+        .iter()
+        .filter(|trade| trade.aggressor_side == AggressorSide::Buy)
+        .count();
+    assert_eq!(bought, 15);
+    assert_eq!(
+        asked(&lse),
+        [
+            call("/v3/pairs", "GCG7", None, CME_API_KEY),
+            call("/v3/export", "7000498055", Some("trades"), CME_API_KEY),
+        ]
+    );
+    let markets: Vec<_> = lse
+        .calls()
+        .iter()
+        .map(|call| call.param("market").map(ToString::to_string))
+        .collect();
+    assert_eq!(
+        markets,
+        [Some("cme_options".to_string()), Some("cme".to_string())]
+    );
+}
+
+/// LSE's listing is found by the instant the definition says the option expires. Missing under
+/// either name of its underlying, GCG7 and GCG27, of which LSE lists options under the first, the
+/// listings under GCG7 are asked again once, for an option listed since. Missing still, the option
+/// has no trades from LSE: each request of it is answered with none, not refused, and asks LSE
+/// nothing more.
+#[tokio::test]
+async fn a_cme_option_lse_lists_no_listing_of_is_answered_with_no_trades() {
+    let lse = MockLse::start(vec![
+        Reply::json(PAIRS_CME_OPTIONS_GCG7),
+        Reply::json(PAIRS_CME_OPTIONS_GCG27),
+        Reply::json(PAIRS_CME_OPTIONS_GCG7),
+    ]);
+    let InstrumentAny::OptionContract(mut moved) = ogf27_p3500() else {
+        unreachable!("an option")
+    };
+    moved.expiration_ns = UnixNanos::from(at("2026-12-29T18:30:00Z"));
+    let (client, mut events) = connected_at(
+        config(&lse),
+        vec![InstrumentAny::OptionContract(moved)],
+        at("2026-11-27T12:00:00Z"),
+    )
+    .await;
+    let request = || {
+        RequestTrades::new(
+            InstrumentId::from(OGF27_P3500),
+            Some(at("2026-11-25T14:00:00Z")),
+            Some(at("2026-11-25T15:59:59.999999999Z")),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        )
+    };
+
+    client.request_trades(request()).unwrap();
+    let first = next_envelope(&mut events).await;
+    client.request_trades(request()).unwrap();
+    let second = next_envelope(&mut events).await;
+
+    for envelope in [&first, &second] {
+        assert_eq!(envelope.failure_reason(), None);
+        assert!(trades_of(envelope).data.is_empty());
+    }
+    let lookups: Vec<_> = asked(&lse)
+        .into_iter()
+        .map(|(path, of, ..)| (path, of))
+        .collect();
+    let on = |underlying: &str| ("/v3/pairs".to_string(), Some(underlying.to_string()));
+    assert_eq!(lookups, [on("GCG7"), on("GCG27"), on("GCG7")]);
+}
+
+/// An underlying's listings are read a page of 10,000 at a time, from the offset each page
+/// ends at, until the page's total: OGF7 P3500 is on the second page.
+#[tokio::test]
+async fn a_cme_option_s_listing_is_found_on_any_page_of_its_underlying_s_listings() {
+    let lse = MockLse::start(vec![
+        Reply::json(PAIRS_CME_OPTIONS_GCG7_FIRST),
+        Reply::json(PAIRS_CME_OPTIONS_GCG7_REST),
+        Reply::file(OGF27_P3500_TRADES),
+    ]);
+    let (client, mut events) = connected_at(
+        config(&lse),
+        vec![ogf27_p3500()],
+        at("2026-11-27T12:00:00Z"),
+    )
+    .await;
+
+    client
+        .request_trades(RequestTrades::new(
+            InstrumentId::from(OGF27_P3500),
+            Some(at("2026-11-25T14:00:00Z")),
+            Some(at("2026-11-25T15:59:59.999999999Z")),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    let envelope = next_envelope(&mut events).await;
+    assert_eq!(envelope.failure_reason(), None);
+    assert_eq!(trades_of(&envelope).data.len(), 21);
+    let pages: Vec<_> = lse
+        .calls()
+        .iter()
+        .take(2)
+        .map(|call| {
+            ["underlying", "limit", "offset"].map(|name| call.param(name).map(ToString::to_string))
+        })
+        .collect();
+    let page = |offset: &str| {
+        [Some("GCG7"), Some("10000"), Some(offset)].map(|param| param.map(ToString::to_string))
+    };
+    assert_eq!(pages, [page("0"), page("5")]);
+    assert_eq!(lse.calls()[2].param("pair_id"), Some("7000498055"));
 }
 
 #[tokio::test]
@@ -2942,8 +3157,8 @@ fn on_the_12th(time: &str) -> UnixNanos {
     UnixNanos::from(at(&format!("2026-11-12T{time}Z")))
 }
 
-/// As LSE's docs record a paid market's trades (`test_data/README.md`). The four trades have no
-/// aggressor side, and their ids tell the two alike apart.
+/// As LSE's docs record a paid market's trades (`test_data/README.md`). The four trades carry the
+/// sides LSE records, the last `unknown`, which is none, and their ids tell the two alike apart.
 #[tokio::test]
 async fn an_xnas_stock_s_trades_are_asked_of_lse_s_nasdaq_by_its_ticker_with_the_nasdaq_key() {
     let lse = MockLse::start(vec![Reply::file(NVDA_TRADES)]);
@@ -2969,22 +3184,27 @@ async fn an_xnas_stock_s_trades_are_asked_of_lse_s_nasdaq_by_its_ticker_with_the
             )
         })
         .collect();
-    let trade = |time: &str, price: &str, size: u64| {
+    let trade = |time: &str, price: &str, size: u64, side| {
         (
             InstrumentId::from(NVDA),
             on_the_12th(time),
             Price::from(price),
             Quantity::from(size),
-            AggressorSide::NoAggressor,
+            side,
         )
     };
     assert_eq!(
         trades,
         [
-            trade("14:30:00.001418191", "211.15", 100),
-            trade("14:30:00.001418191", "211.15", 100),
-            trade("14:30:00.027098067", "211.14", 200),
-            trade("14:30:00.998844133", "211.17", 50),
+            trade("14:30:00.001418191", "211.15", 100, AggressorSide::Buy),
+            trade("14:30:00.001418191", "211.15", 100, AggressorSide::Buy),
+            trade("14:30:00.027098067", "211.14", 200, AggressorSide::Sell),
+            trade(
+                "14:30:00.998844133",
+                "211.17",
+                50,
+                AggressorSide::NoAggressor
+            ),
         ]
     );
     assert_ne!(response.data[0].trade_id, response.data[1].trade_id);

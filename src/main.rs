@@ -366,6 +366,7 @@ fn run_backtest(args: &BacktestArgs) -> anyhow::Result<()> {
         end,
         ticks: requirements.ticks,
         custom: requirements.custom,
+        options: requirements.options,
         commission: args.commission.commission(),
         latency: args.latency,
         pairs: pairs.to_vec(),
@@ -566,6 +567,7 @@ async fn live_on_models<S: ModelStrategy>(args: &LiveArgs, live: &Live) -> anyho
     );
     let mode = Mode::Live {
         models: args.models.clone(),
+        limits: venues::stream_limits(&requirements).await?,
     };
     let strategy = S::new(config, mode)?;
     live.run(&requirements, &strategy.warmup(), strategy, retraining)
@@ -633,6 +635,7 @@ impl DatasetRun {
             bar_types: requirements.bar_types,
             ticks: requirements.ticks,
             custom: requirements.custom,
+            options: requirements.options,
             start,
             end,
             commission: venue.commission,

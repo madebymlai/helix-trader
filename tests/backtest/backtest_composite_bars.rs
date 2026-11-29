@@ -163,6 +163,7 @@ fn a_decision_on_hour_bars_reads_the_bar_closing_on_its_grid() {
         bar_types: vec![hour_bars],
         ticks: vec![],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let mut backtest = common::backtest(dir.path(), at("10:30"), at("15:00"), "0 EUR");

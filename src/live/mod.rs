@@ -194,6 +194,7 @@ mod tests {
                 })
                 .collect(),
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         }
     }

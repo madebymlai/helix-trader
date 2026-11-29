@@ -61,6 +61,15 @@
 //!   freshness.
 //! - The custom series (`DataRequirements::custom`). They reach `on_data`.
 //!
+//! An `option_series::Rotator` covers the option series of the requirements, which validation
+//! makes the features' own (`StandardConfig::validate`). At the start and at each change of a series' set, its subscriptions and its features move to the
+//! new set (`Subscriptions::rotate`, `FeatureSet::rotate`). A backtest and a dataset run find each
+//! contract in the cache, registered up front. Live, `start` first asks for the series'
+//! definitions (`Rotator::request`) and starts the rest once they are answered
+//! (`on_data_response`), so the first set and the warmup of its contracts are of the contracts the
+//! venue lists; decisions wait for it, as for any warmup. A start failing there shuts the system
+//! down with its reason.
+//!
 //! A `rolls::Roller` covers the instruments of the ticks and the roots of the custom series
 //! (`Roller::custom_roots`). `start` subscribes each series once, on the contract standing for its
 //! instrument or root, and sets each root's roll alert. The strategy hands the handle its time
@@ -102,12 +111,13 @@ use std::{cell::RefCell, fmt::Debug, path::PathBuf, rc::Rc};
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{
     actor::{DataActor, DataActorNative},
+    messages::data::DataResponseEnvelope,
     msgbus::{self, ShareableMessageHandler, switchboard::get_custom_topic},
     timer::TimeEvent,
 };
 use nautilus_model::{
-    data::CustomData,
-    enums::OrderSide,
+    data::{BarType, CustomData, NautilusDataType},
+    enums::{OrderSide, PriceType},
     events::{OrderCanceled, OrderDenied, OrderRejected, PositionClosed},
     identifiers::{InstrumentId, StrategyId},
 };
@@ -121,14 +131,16 @@ use super::{
     targets::{NoTarget, TargetRow, TargetSetter, Targets},
 };
 use crate::{
-    rolls::Roller,
+    option_series::{Rotation, Rotator},
+    rolls::{self, Roller},
     strategy::{
         orders::{self, Trade},
-        requirements::CustomSeries,
+        requirements::{CustomSeries, TickSeries},
         risk::R,
         subscriptions::Subscriptions,
         warmup::{self, Warmup},
     },
+    venues::StreamLimits,
 };
 
 /// Where a handle runs, and so what it does at a decision.
@@ -139,8 +151,12 @@ pub enum Mode {
     Backtest { models: PathBuf },
     /// As `Backtest`, with a warmup that requests the history up to now (`Warmup::live`) and a
     /// roller that loads each post contract before its roll (`Roller::live`). The node's retrain
-    /// actor runs its retrains (`launcher::RetrainActor`).
-    Live { models: PathBuf },
+    /// actor runs its retrains (`launcher::RetrainActor`). The start refuses to stream more
+    /// contracts at once than `limits` allow (`venues::stream_limits`).
+    Live {
+        models: PathBuf,
+        limits: StreamLimits,
+    },
     /// Opens the target of each decision at the reference stake of the dataset balance. Collects
     /// the rows it settles in `rows`.
     Dataset { rows: SettledRows },
@@ -237,6 +253,13 @@ pub struct ModelHandle {
     warmup: Rc<Warmup>,
     subscriptions: Subscriptions,
     roller: Roller,
+    rotator: Rotator,
+    /// The tick series the strategy streams, which the start counts against `limits`.
+    ticks: Vec<TickSeries>,
+    /// The bar types the strategy subscribes, the ATR's among them, whose sources are counted
+    /// against `limits` too.
+    bar_types: Vec<BarType>,
+    limits: StreamLimits,
 }
 
 #[derive(Debug)]
@@ -279,14 +302,23 @@ impl ModelHandle {
         };
         let warmup = features.warmed(warmup);
         let instrument_ids = ticks.iter().map(|tick| tick.instrument_id).collect();
+        let limits = match mode {
+            Mode::Live { limits, .. } => limits.clone(),
+            Mode::Backtest { .. } | Mode::Dataset { .. } => StreamLimits::default(),
+        };
         let roller = match mode {
             Mode::Live { .. } => Roller::live(instrument_ids),
             Mode::Backtest { .. } | Mode::Dataset { .. } => Roller::replayed(instrument_ids),
         }
         .custom_roots(requirements.custom.iter().filter_map(CustomSeries::root));
+        let options = requirements.options.clone();
+        let rotator = match mode {
+            Mode::Live { .. } => Rotator::live(options),
+            Mode::Backtest { .. } | Mode::Dataset { .. } => Rotator::replayed(options),
+        };
         let delay = warmup::bar_build_delay(&requirements.bar_types);
         let serving = match mode {
-            Mode::Backtest { models } | Mode::Live { models } => {
+            Mode::Backtest { models } | Mode::Live { models, .. } => {
                 let models = blueprint.model_store(models)?;
                 Serving::Deciding(Box::new(Deciding {
                     models: RefCell::new(DecidingModels::new(&models)?),
@@ -324,9 +356,17 @@ impl ModelHandle {
             Serving::Deciding(deciding) => deciding.target.atr_bar_type(),
             Serving::Dataset { targets, .. } => targets.atr_bar_type(),
         };
-        let bar_types = requirements.bar_types.iter().copied().chain(atr_bars);
-        let subscriptions =
-            Subscriptions::new(bar_types.collect(), ticks, requirements.custom.clone());
+        let bar_types: Vec<BarType> = requirements
+            .bar_types
+            .iter()
+            .copied()
+            .chain(atr_bars)
+            .collect();
+        let subscriptions = Subscriptions::new(
+            bar_types.clone(),
+            ticks.clone(),
+            requirements.custom.clone(),
+        );
         let subscriptions = match mode {
             Mode::Live { .. } => subscriptions.live(),
             Mode::Backtest { .. } | Mode::Dataset { .. } => subscriptions,
@@ -341,6 +381,10 @@ impl ModelHandle {
             subscriptions,
             warmup: Rc::new(warmup),
             roller,
+            rotator,
+            ticks,
+            bar_types,
+            limits,
         }))
     }
 
@@ -349,8 +393,12 @@ impl ModelHandle {
     /// It does these steps in order:
     /// - Refuses an inverse traded instrument (`orders::refuse_inverse`).
     /// - Registers the features.
-    /// - Starts the warmup (`Warmup::start`), then the subscriptions (`Subscriptions::start`) from
-    ///   where the warmup ends, and the roller.
+    /// - Live with option series, asks for their definitions (`Rotator::request`) and goes on once
+    ///   they are answered (`on_data_response`).
+    /// - Starts the roller and the rotator, whose first sets the subscriptions and the features
+    ///   take (`Subscriptions::rotate`, `FeatureSet::rotate`), the warmup with the history of the
+    ///   contracts they read (`Warmup::start_reading`), then the subscriptions
+    ///   (`Subscriptions::start`) from where the warmup ends.
     /// - Starts the target's ATR, or in a dataset run the targets.
     /// - Starts the decision cadence.
     ///
@@ -358,9 +406,8 @@ impl ModelHandle {
     ///
     /// Returns an error if:
     /// - The traded instrument is inverse.
-    /// - The warmup fails to start.
-    /// - Nautilus refuses a roll alert or the cadence's timer.
-    /// - In a dataset run, the targets refuse to start (`Targets::start`).
+    /// - A series' definitions cannot be asked for.
+    /// - The rest of the start fails (see `start_reading`).
     pub fn start<S>(&self, strategy: &mut S) -> anyhow::Result<()>
     where
         S: Strategy + StrategyNative + DataActor + DataActorNative + Debug + 'static,
@@ -370,9 +417,69 @@ impl ModelHandle {
         // Registered first, because it sets the contract each feature reads, and the warmup's
         // responses are read against that contract.
         self.features.register(strategy);
-        let now = self.warmup.start(strategy)?;
-        self.subscriptions.start(strategy, now);
+        if self.rotator.request(strategy)? {
+            return Ok(());
+        }
+        self.start_reading(strategy)
+    }
+
+    /// Reads `response`, from the strategy's `on_data_response` (`model_data_hooks!`): the last
+    /// answer to the option series' definitions starts the rest (`start_reading`), and every other
+    /// is the warmup's (`Warmup::on_data_response`).
+    ///
+    /// A start failing here, a series' definitions not answered or `start_reading` failing, shuts
+    /// the system down with its reason (`shutdown_system`), as Nautilus only logs an error
+    /// `on_data_response` returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the warmup fails to read `response`.
+    pub fn on_data_response<S>(
+        &self,
+        strategy: &mut S,
+        response: &DataResponseEnvelope,
+    ) -> anyhow::Result<()>
+    where
+        S: Strategy + StrategyNative + DataActor + DataActorNative + Debug + 'static,
+    {
+        let started = match self.rotator.answered(strategy, response) {
+            Ok(false) => return self.warmup.on_data_response(strategy, response),
+            Ok(true) => self.start_reading(strategy),
+            Err(e) => Err(e),
+        };
+
+        if let Err(e) = started {
+            let reason = format!("{e:#}");
+            log::error!("the strategy's start failed: {reason}");
+            strategy.shutdown_system(Some(reason));
+        }
+        Ok(())
+    }
+
+    /// Starts what reads the data: the rotator, the warmup, the subscriptions, the roller, the
+    /// target's ATR or the targets, and the decision cadence (see `start`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The rotator refuses a series it reads no definition of (`Rotator::start`).
+    /// - The warmup fails to start.
+    /// - Nautilus refuses a roll or rotation alert or the cadence's timer.
+    /// - In a dataset run, the targets refuse to start (`Targets::start`).
+    fn start_reading<S>(&self, strategy: &mut S) -> anyhow::Result<()>
+    where
+        S: Strategy + StrategyNative + DataActor + DataActorNative + Debug + 'static,
+    {
+        let now = strategy.clock().utc_now();
         self.roller.start(strategy, now)?;
+        let rotation = self.rotator.start(strategy, now)?;
+        self.limits.refuse_past(&self.streamed(strategy, now))?;
+        let (read, fed) = self.option_ticks(&rotation);
+        self.warmup.start_reading(strategy, now, &read, &fed)?;
+        self.subscriptions.start(strategy, now);
+        self.subscriptions.rotate(strategy, &rotation);
+        self.features.rotate(&rotation);
+
         if let Serving::Dataset { targets, rows } = &self.serving {
             targets.start(strategy)?;
             let rows = rows.clone();
@@ -385,6 +492,56 @@ impl ModelHandle {
             msgbus::subscribe_any(topic.into(), handler, None);
         }
         decide::start(strategy, self.rule, self.delay)
+    }
+
+    /// The data kinds and contracts the strategy streams at `time`: its option series' sets' and
+    /// the futures they sit on (`Rotator::reads`), its tick series, and the ticks its internal
+    /// bars are built from (`bar_source`), on the contracts standing for them.
+    fn streamed<S>(&self, strategy: &S, time: Timestamp) -> Vec<(NautilusDataType, InstrumentId)>
+    where
+        S: DataActor + DataActorNative,
+    {
+        let bars = self.bar_types.iter().filter_map(|&bar_type| {
+            bar_source(bar_type).map(|data| (data, bar_type.instrument_id()))
+        });
+        self.rotator
+            .reads(strategy, time)
+            .into_iter()
+            .chain(
+                self.ticks
+                    .iter()
+                    .map(|tick| (tick.data.clone(), tick.instrument_id))
+                    .chain(bars)
+                    .map(|(data, instrument_id)| (data, rolls::front(instrument_id, time))),
+            )
+            .collect()
+    }
+
+    /// The tick series of what the option series read at the start's `rotation`, and of those the
+    /// members of the series the features read.
+    fn option_ticks(&self, rotation: &Rotation) -> (Vec<TickSeries>, Vec<TickSeries>) {
+        let tick = |(data, instrument_id): &(NautilusDataType, InstrumentId)| TickSeries {
+            data: data.clone(),
+            instrument_id: *instrument_id,
+        };
+        let read = rotation.joined().iter().map(tick).collect();
+        let options = self.features.options();
+        let fed = rotation
+            .changes
+            .iter()
+            .filter(|change| options.contains(&change.series))
+            .flat_map(|change| {
+                change
+                    .set
+                    .members()
+                    .iter()
+                    .map(|&instrument_id| TickSeries {
+                        data: change.series.data().clone(),
+                        instrument_id,
+                    })
+            })
+            .collect();
+        (read, fed)
     }
 
     /// Returns the strategy's warmup.
@@ -463,22 +620,51 @@ impl ModelHandle {
         }
     }
 
-    /// Hands `event` to the roller.
+    /// Hands `event` to the roller and the rotator.
     ///
     /// At a roll alert, the root's subscriptions and features move to the post contract
-    /// (`Subscriptions::roll`, `FeatureSet::roll`). A trade's time alert belongs to the strategy
+    /// (`Subscriptions::roll`, `FeatureSet::roll`), the pre contract kept while an option series
+    /// reads it. At a rotation alert, at an expiry or a refresh, the option series' subscriptions
+    /// and features move to their new sets (`Subscriptions::rotate`, `FeatureSet::rotate`). Either
+    /// is refused if it would stream more contracts at once than the live data holds
+    /// (`StreamLimits::refuse_past`): then the handle shuts the system down naming the count and
+    /// the limit, subscribing nothing more, before the source would close the stream. A trade's time alert belongs to the strategy
     /// (`strategy::orders::on_time_event`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the clock refuses the next roll alert.
+    /// Returns an error if the clock refuses the next roll or rotation alert.
     pub fn on_time_event<S>(&self, strategy: &mut S, event: &TimeEvent) -> anyhow::Result<()>
     where
         S: DataActor + DataActorNative + Debug + 'static,
     {
         if let Some(roll) = self.roller.on_time_event(strategy, event)? {
-            self.subscriptions.roll(strategy, &roll);
+            if let Err(e) = self.limits.refuse_past(&self.streamed(strategy, roll.time)) {
+                let reason = format!("{e:#}");
+                log::error!("the roll at {} stops the run: {reason}", roll.time);
+                strategy.shutdown_system(Some(reason));
+                return Ok(());
+            }
+            let options = self.rotator.reads(strategy, roll.time);
+            self.subscriptions.roll(strategy, &roll, &options);
             self.features.roll(&roll);
+        }
+
+        if let Some(rotation) = self.rotator.on_time_event(strategy, event)? {
+            if let Err(e) = self
+                .limits
+                .refuse_past(&self.streamed(strategy, rotation.time))
+            {
+                let reason = format!("{e:#}");
+                log::error!(
+                    "the option series' sets at {} stop the run: {reason}",
+                    rotation.time
+                );
+                strategy.shutdown_system(Some(reason));
+                return Ok(());
+            }
+            self.subscriptions.rotate(strategy, &rotation);
+            self.features.rotate(&rotation);
         }
         Ok(())
     }
@@ -529,12 +715,29 @@ impl ModelHandle {
     }
 }
 
+/// The ticks Nautilus' data engine subscribes on the live data to build `bar_type`, if any: an
+/// internal bar's trades if priced LAST, else its quotes. It subscribes none for an external bar,
+/// which the client streams, nor for a composite, which it builds from its source bars
+/// (`DataEngine::bar_aggregator_source_command`, Nautilus' `data/src/engine/bar.rs` at the
+/// pinned rev).
+fn bar_source(bar_type: BarType) -> Option<NautilusDataType> {
+    if !bar_type.is_internally_aggregated() || bar_type.is_composite() {
+        return None;
+    }
+    Some(if bar_type.spec().price_type == PriceType::Last {
+        NautilusDataType::TradeTick
+    } else {
+        NautilusDataType::QuoteTick
+    })
+}
+
 /// Writes the data hooks of a model strategy.
 ///
 /// Expand it in the strategy's `DataActor` impl as `model_data_hooks!(model);`, where `model` is
-/// the field holding its `Rc<ModelHandle>`. The hooks hand the warmup (`ModelHandle::warmup`) the
-/// responses and historical data of each request, and the live data. The warmup holds the live
-/// data while pending (`strategy::warmup`).
+/// the field holding its `Rc<ModelHandle>`. The hooks hand the handle the responses
+/// (`ModelHandle::on_data_response`), and the warmup (`ModelHandle::warmup`) the historical data of
+/// each request and the live data. The warmup holds the live data while pending
+/// (`strategy::warmup`).
 ///
 /// Temporary: the live hooks, each marked, stand in until Nautilus holds live data for an actor
 /// while its requests are pending and hands history in time order across data types:
@@ -549,7 +752,7 @@ macro_rules! model_data_hooks {
             &mut self,
             response: &::nautilus_common::messages::data::DataResponseEnvelope,
         ) -> ::anyhow::Result<()> {
-            self.$model.warmup().on_data_response(self, response)
+            ::std::rc::Rc::clone(&self.$model).on_data_response(self, response)
         }
 
         // nautilus-import-ok
@@ -697,12 +900,16 @@ mod tests {
         actor::indicators::ActorIndicator,
         cache::Cache,
         clock::{Clock, VirtualClock},
-        messages::data::{
-            CustomDataResponse, DataCommand, QuotesResponse, RequestCommand, SubscribeCommand,
-            TradesResponse,
+        messages::{
+            data::{
+                CustomDataResponse, DataCommand, QuotesResponse, RequestCommand, SubscribeCommand,
+                TradesResponse,
+            },
+            system::ShutdownSystem,
         },
         msgbus::{
-            self, MessagingSwitchboard, TypedIntoHandler,
+            self, MessagingSwitchboard, ShareableMessageHandler, TypedIntoHandler,
+            stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
             switchboard::{get_custom_topic, get_quotes_topic, get_trades_topic},
         },
         timer::TimeEventCallback,
@@ -713,13 +920,13 @@ mod tests {
             Bar, BarType, BookOrder, DataType, NautilusDataType, OrderBookDelta, OrderBookDeltas,
             OrderBookDepth, QuoteTick, TradeTick, stubs::stub_depth10,
         },
-        enums::{AggressorSide, BookAction, RecordFlag},
+        enums::{AggressorSide, AssetClass, BookAction, OptionKind, RecordFlag},
         identifiers::{ClientId, InstrumentId, Symbol, TradeId, TraderId, Venue},
         instruments::{
-            Instrument, InstrumentAny,
+            Instrument, InstrumentAny, OptionContract,
             stubs::{audusd_sim, btcusd_bybit, default_fx_ccy},
         },
-        types::{Money, Price, Quantity},
+        types::{Currency, Money, Price, Quantity},
     };
     use nautilus_portfolio::portfolio::Portfolio;
     use nautilus_trading::{
@@ -996,6 +1203,7 @@ mod tests {
                 tick(NautilusDataType::QuoteTick, gbp),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let handle = ModelHandle::new(
@@ -1560,6 +1768,7 @@ mod tests {
                 },
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let model = ModelHandle::new(
@@ -1649,6 +1858,7 @@ mod tests {
                 eurusd_quotes(),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let model = ModelHandle::new(
@@ -1720,6 +1930,7 @@ mod tests {
             bar_types: vec![],
             ticks: vec![],
             custom: vec![imbalance_series(AUD)],
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let model = ModelHandle::new(
@@ -1800,6 +2011,7 @@ mod tests {
                 series(NautilusDataType::OrderBookDelta),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let model = ModelHandle::new(
@@ -2044,7 +2256,10 @@ mod tests {
     }
 
     fn live(models: PathBuf) -> Mode {
-        Mode::Live { models }
+        Mode::Live {
+            models,
+            limits: StreamLimits::default(),
+        }
     }
 
     fn live_handle(
@@ -2485,6 +2700,7 @@ mod tests {
                 aud_quotes(),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let handle = ModelHandle::new(
@@ -2579,6 +2795,7 @@ mod tests {
             bar_types: vec![],
             ticks: vec![aud_quotes(), gc_trades()],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let handle = ModelHandle::new(
@@ -2627,6 +2844,7 @@ mod tests {
             bar_types: vec![],
             ticks: vec![aud_quotes(), gc_trades()],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let handle = ModelHandle::new(
@@ -2669,6 +2887,7 @@ mod tests {
             bar_types,
             ticks,
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let handle = ModelHandle::new(
@@ -2904,6 +3123,7 @@ mod tests {
             bar_types: vec![],
             ticks,
             custom,
+            options: vec![],
             warmup: SignedDuration::from_hours(1),
         };
         let handle = ModelHandle::new(
@@ -3033,6 +3253,7 @@ mod tests {
             bar_types: vec![],
             ticks: vec![aud_quotes()],
             custom: vec![series.clone()],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let features = FeatureSet::builder()
@@ -3111,5 +3332,335 @@ mod tests {
         let subscribers =
             |symbol| msgbus::subscriptions_count_any(get_custom_topic(&yields(symbol))).unwrap();
         assert_eq!([subscribers("US10Y"), subscribers("US02Y")], [1, 1]);
+    }
+
+    /// A live handle of OG's options at their nearest expiry, OGF27's 3700 call and put on GCG27,
+    /// on a live data source holding three contracts at once at Level 1 of GLBX, started at noon
+    /// on 14 December with OG's January and February options in the cache, as IB's client answers.
+    /// The commands sent and the reasons of each shutdown asked are recorded.
+    struct LiveOptions {
+        probe: Decider,
+        clock: Rc<RefCell<VirtualClock>>,
+        handle: Rc<ModelHandle>,
+        sent: TypedIntoMessageSavingHandler<DataCommand>,
+        shutdowns: Rc<RefCell<Vec<String>>>,
+        _models: tempfile::TempDir,
+    }
+
+    fn og_option(id: &str, strike: &str, expiry: &str) -> InstrumentAny {
+        og_option_on(id, "GCG27", strike, expiry)
+    }
+
+    fn og_option_on(id: &str, underlying: &str, strike: &str, expiry: &str) -> InstrumentAny {
+        let id = InstrumentId::from(id);
+        InstrumentAny::OptionContract(
+            OptionContract::builder()
+                .instrument_id(id)
+                .raw_symbol(id.symbol)
+                .asset_class(AssetClass::Commodity)
+                .underlying(underlying.into())
+                .option_kind(OptionKind::Call)
+                .strike_price(Price::from(strike))
+                .strike_currency(Currency::USD())
+                .quote_currency(Currency::USD())
+                .settlement_currency(Currency::USD())
+                .activation_ns(UnixNanos::default())
+                .expiration_ns(UnixNanos::from(at(expiry)))
+                .price_precision(1)
+                .price_increment(Price::from("0.1"))
+                .multiplier(Quantity::from(100))
+                .lot_size(Quantity::from(1))
+                .ts_event(UnixNanos::default())
+                .ts_init(UnixNanos::default())
+                .build()
+                .unwrap(),
+        )
+    }
+
+    impl LiveOptions {
+        fn started() -> Self {
+            Self::started_with(
+                "2026-12-14T12:00:00Z",
+                vec![],
+                vec![],
+                3,
+                &[
+                    og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                    og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                    og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+                ],
+            )
+        }
+
+        /// Starts the handle at `now`, reading `ticks` and `bar_types` too, on a plan of `cap`
+        /// contracts at once, IB's client answering with `listed`.
+        fn started_with(
+            now: &str,
+            ticks: Vec<TickSeries>,
+            bar_types: Vec<BarType>,
+            cap: usize,
+            listed: &[InstrumentAny],
+        ) -> Self {
+            let models = tempfile::tempdir().unwrap();
+            let (mut probe, clock) = registered(at(now));
+            let (handler, sent) = get_typed_into_message_saving_handler::<DataCommand>(None);
+            msgbus::register_data_command_endpoint(
+                MessagingSwitchboard::data_engine_queue_execute(),
+                handler,
+            );
+            let shutdowns = Rc::new(RefCell::new(Vec::new()));
+            let recorded = Rc::clone(&shutdowns);
+            msgbus::subscribe_any(
+                MessagingSwitchboard::shutdown_system_topic().into(),
+                ShareableMessageHandler::from_typed(move |command: &ShutdownSystem| {
+                    recorded
+                        .borrow_mut()
+                        .push(command.reason.clone().unwrap_or_default());
+                }),
+                None,
+            );
+            let gold = crate::option_series::OptionSeries::new(
+                NautilusDataType::TradeTick,
+                InstrumentId::from("GC.GLBX"),
+                vec![crate::option_series::OptionProduct::new("OG").unwrap()],
+                std::num::NonZeroUsize::MIN,
+            )
+            .unwrap();
+            let mut requirements = DataRequirements {
+                options: vec![gold],
+                ..requirements()
+            };
+            requirements.ticks.extend(ticks);
+            requirements.bar_types.extend(bar_types);
+            let limits = crate::venues::StreamLimits::new(vec![crate::venues::StreamLimit::new(
+                Venue::new("GLBX"),
+                vec![NautilusDataType::QuoteTick, NautilusDataType::TradeTick],
+                cap,
+                format!("a plan of {cap}"),
+            )]);
+            let handle = ModelHandle::new(
+                &blueprint_of(&features(), &config(), requirements),
+                &Mode::Live {
+                    models: models.path().to_path_buf(),
+                    limits,
+                },
+            )
+            .unwrap();
+            probe.warmup = Some(handle.warmup());
+            handle.start(&mut probe).unwrap();
+            let mut options = Self {
+                probe,
+                clock,
+                handle,
+                sent,
+                shutdowns,
+                _models: models,
+            };
+            options.answer(listed);
+            options
+        }
+
+        /// Puts `contracts` in the cache and answers the last definitions request sent, as the
+        /// data engine hands IB's answer on.
+        fn answer(&mut self, contracts: &[InstrumentAny]) {
+            for contract in contracts {
+                self.probe
+                    .cache_rc()
+                    .borrow_mut()
+                    .add_instrument(contract.clone())
+                    .unwrap();
+            }
+            let id = self
+                .sent
+                .get_messages()
+                .into_iter()
+                .filter_map(|command| match command {
+                    DataCommand::Request(RequestCommand::Instruments(request)) => {
+                        Some(request.request_id)
+                    }
+                    _ => None,
+                })
+                .next_back()
+                .unwrap();
+            let answer = DataResponseEnvelope::terminal(id, None);
+            Rc::clone(&self.handle)
+                .on_data_response(&mut self.probe, &answer)
+                .unwrap();
+        }
+
+        fn run_to(&mut self, to: &str) {
+            run_to(&self.handle, &mut self.probe, &self.clock, to);
+        }
+
+        fn subscribed(&self) -> Vec<InstrumentId> {
+            self.sent
+                .get_messages()
+                .into_iter()
+                .filter_map(|command| match command {
+                    DataCommand::Subscribe(SubscribeCommand::Trades(subscribe)) => {
+                        Some(subscribe.instrument_ids[0])
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// The start's set is OGF27's call and put, three contracts with GCG27, which the plan holds.
+    /// A strike IB lists in answer to the request 15 minutes before midnight, OGF27's 3800 call,
+    /// joins the set at the refresh: four contracts, past the plan, so the handle shuts the run
+    /// down at the refresh naming the four and the three and the plan, and subscribes no strike
+    /// past it, before LSE would close Level 1.
+    #[rstest]
+    fn a_set_grown_past_its_live_data_s_contracts_at_once_at_a_refresh_shuts_the_run_down() {
+        let mut options = LiveOptions::started();
+        let started = options.subscribed();
+        options.run_to("2026-12-14T23:50:00Z");
+        options.answer(&[og_option(
+            "OGF27 C3800.GLBX",
+            "3800.0",
+            "2026-12-28T18:30:00Z",
+        )]);
+
+        options.run_to("2026-12-15T00:00:01Z");
+
+        assert_eq!(
+            started,
+            [
+                InstrumentId::from("OGF27 C3700.GLBX"),
+                InstrumentId::from("OGF27 P3700.GLBX"),
+                InstrumentId::from("GCG27.GLBX"),
+            ]
+        );
+        let [reason] = <[String; 1]>::try_from(options.shutdowns.take()).unwrap();
+        let numbers: Vec<&str> = reason
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .collect();
+        assert!(
+            numbers.contains(&"4") && numbers.contains(&"3") && reason.contains("a plan of 3"),
+            "{reason}"
+        );
+        assert_eq!(options.subscribed(), started);
+    }
+
+    /// GC rolls into GCG27 at 00:00 UTC on 2026-11-26. Before it, the run streams GC's trades on
+    /// GCZ26 and OG's nearest expiry, a call on GCZ26 expiring on the 30th, with GCZ26: two
+    /// contracts, which a plan of two holds. The roll keeps GCZ26, which the option series reads,
+    /// and adds GCG27, three contracts, so the handle shuts the run down naming the three and the
+    /// two and the plan, and subscribes no GCG27, before LSE would close Level 1.
+    #[rstest]
+    fn a_roll_keeping_a_contract_an_option_series_reads_past_the_cap_shuts_the_run_down() {
+        let mut options = LiveOptions::started_with(
+            "2026-11-25T23:00:00Z",
+            vec![gc_trades()],
+            vec![],
+            2,
+            &[
+                og_option_on(
+                    "OGZ26 C3700.GLBX",
+                    "GCZ26",
+                    "3700.0",
+                    "2026-11-30T18:30:00Z",
+                ),
+                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+            ],
+        );
+        let started = options.subscribed();
+
+        options.run_to("2026-11-26T00:00:01Z");
+
+        assert!(
+            started.contains(&InstrumentId::from("GCZ26.GLBX"))
+                && started.contains(&InstrumentId::from("OGZ26 C3700.GLBX")),
+            "{started:?}"
+        );
+        let reason = options
+            .shutdowns
+            .take()
+            .into_iter()
+            .next()
+            .expect("a shutdown");
+        let numbers: Vec<&str> = reason
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .collect();
+        assert!(
+            numbers.contains(&"3") && numbers.contains(&"2") && reason.contains("a plan of 2"),
+            "{reason}"
+        );
+        assert!(
+            !options
+                .subscribed()
+                .contains(&InstrumentId::from("GCG27.GLBX")),
+            "{:?}",
+            options.subscribed()
+        );
+    }
+
+    /// Nautilus builds an internal bar from its instrument's trades if priced LAST, else its
+    /// quotes (`DataEngine::bar_aggregator_source_command`), which it subscribes on the
+    /// instrument's live data. OGF27's call and put and GCG27 are three contracts at Level 1, the
+    /// plan's three, and GCJ27's internal minute bars of its last trades make four, so the start
+    /// is refused naming the four and the three, nothing of the set subscribed.
+    #[rstest]
+    fn a_set_at_the_cap_beside_an_internal_bar_of_another_contract_is_refused_at_the_start() {
+        let options = LiveOptions::started_with(
+            "2026-12-14T12:00:00Z",
+            vec![],
+            vec![BarType::from("GCJ27.GLBX-1-MINUTE-LAST-INTERNAL")],
+            3,
+            &[
+                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+            ],
+        );
+
+        let [reason] = <[String; 1]>::try_from(options.shutdowns.take()).unwrap();
+        let numbers: Vec<&str> = reason
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|part| !part.is_empty())
+            .collect();
+        assert!(
+            numbers.contains(&"4") && numbers.contains(&"3") && reason.contains("a plan of 3"),
+            "{reason}"
+        );
+        assert!(
+            !options
+                .subscribed()
+                .contains(&InstrumentId::from("OGF27 C3700.GLBX")),
+            "{:?}",
+            options.subscribed()
+        );
+    }
+
+    /// Nautilus subscribes no trades or quotes for a composite bar, which it builds from its
+    /// source bars (`DataEngine::bar_aggregator_source_command`), so GCJ27's hourly bars of its
+    /// minute bars take no contract beside the set at the plan's three, which starts.
+    #[rstest]
+    fn a_set_at_the_cap_beside_a_composite_bar_of_another_contract_starts() {
+        let options = LiveOptions::started_with(
+            "2026-12-14T12:00:00Z",
+            vec![],
+            vec![BarType::from(
+                "GCJ27.GLBX-1-HOUR-LAST-INTERNAL@1-MINUTE-INTERNAL",
+            )],
+            3,
+            &[
+                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+            ],
+        );
+
+        assert_eq!(options.shutdowns.take(), Vec::<String>::new());
+        assert!(
+            options
+                .subscribed()
+                .contains(&InstrumentId::from("OGF27 C3700.GLBX")),
+            "{:?}",
+            options.subscribed()
+        );
     }
 }

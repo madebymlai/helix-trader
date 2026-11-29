@@ -42,7 +42,8 @@ pub const CME_GCZ6_GCG7: &str = include_str!("../../test_data/cme_stream_gcz6_gc
 pub const CME_GCZ6_JSON: &str = include_str!("../../test_data/cme_stream_gcz6_l1_json.txt");
 
 /// The first six messages of a Level 1 subscription to ESZ6 in the `json` encoding, from LSE's
-/// WebSocket documentation ("What you receive", read 13 November 2026).
+/// WebSocket documentation ("Server messages", read 28 November 2026). The last is a trade in
+/// which a seller took the bid (side `A`).
 pub const CME_ESZ6_DOCUMENTED: &str =
     include_str!("../../test_data/cme_stream_esz6_l1_json_documented.txt");
 
@@ -303,6 +304,16 @@ type Released = Arc<(Mutex<bool>, Condvar)>;
 // The connection (0, 1, ... in the order they came) and the frame
 type Received = Arc<Mutex<Vec<(usize, Value)>>>;
 
+// Each connection's first subscription, by the connection, with the others open then
+type OpenBeside = Arc<Mutex<Vec<(usize, Vec<usize>)>>>;
+
+// The connections open, each with the level it subscribed at, if it has, signaled as one closes
+type Open = Arc<(Mutex<Vec<(usize, Option<u64>)>>, Condvar)>;
+
+/// How long a connection's subscription waits for another connection at its level to close, which
+/// a client changing the level's subscription has asked before it subscribes.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
 /// The mock stream: its address, the frames it received and the key each connection offered.
 #[derive(Debug)]
 pub struct MockExchangeStream {
@@ -310,6 +321,7 @@ pub struct MockExchangeStream {
     received: Received,
     keys: Arc<Mutex<Vec<Option<String>>>>,
     released: Released,
+    open_beside: OpenBeside,
 }
 
 impl MockExchangeStream {
@@ -350,11 +362,14 @@ impl MockExchangeStream {
         let received: Received = Arc::default();
         let keys: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
         let released: Released = Arc::default();
+        let open: Open = Arc::default();
+        let open_beside: OpenBeside = Arc::default();
         let (log, key_log, release) = (
             Arc::clone(&received),
             Arc::clone(&keys),
             Arc::clone(&released),
         );
+        let (open_log, beside_log) = (Arc::clone(&open), Arc::clone(&open_beside));
         let script = Arc::new(Mutex::new(script));
 
         std::thread::spawn(move || {
@@ -368,6 +383,7 @@ impl MockExchangeStream {
                     Arc::clone(&script),
                     Arc::clone(&release),
                 );
+                let (open, beside) = (Arc::clone(&open_log), Arc::clone(&beside_log));
                 #[expect(
                     clippy::result_large_err,
                     reason = "tungstenite's handshake callback refuses with its HTTP response"
@@ -395,11 +411,23 @@ impl MockExchangeStream {
                 };
                 let this = connection;
                 connection += 1;
+                open.0.lock().expect("not poisoned").push((this, None));
 
                 std::thread::spawn(move || {
+                    let closed = || {
+                        let (connections, signal) = &*open;
+                        connections
+                            .lock()
+                            .expect("not poisoned")
+                            .retain(|(of, _)| *of != this);
+                        signal.notify_all();
+                    };
                     let mut answered = false;
 
                     while let Ok(message) = socket.read() {
+                        if message.is_close() {
+                            closed();
+                        }
                         let Message::Text(text) = message else {
                             continue;
                         };
@@ -414,6 +442,29 @@ impl MockExchangeStream {
                             continue;
                         }
                         answered = true;
+
+                        // A connection the client closed before this one subscribed may not have
+                        // read its close yet, as its thread runs apart from this one.
+                        let level = frame["level"].as_u64();
+                        let (connections, signal) = &*open;
+                        let mut connections = connections.lock().expect("not poisoned");
+                        if let Some(own) = connections.iter_mut().find(|(of, _)| *of == this) {
+                            own.1 = level;
+                        }
+                        let (connections, _) = signal
+                            .wait_timeout_while(connections, CLOSE_WAIT, |connections| {
+                                connections
+                                    .iter()
+                                    .any(|(of, at)| *of != this && *at == level)
+                            })
+                            .expect("not poisoned");
+                        let others: Vec<usize> = connections
+                            .iter()
+                            .map(|(of, _)| *of)
+                            .filter(|of| *of != this)
+                            .collect();
+                        drop(connections);
+                        beside.lock().expect("not poisoned").push((this, others));
                         let actions = (script.lock().expect("not poisoned"))(this, &frame);
                         for action in actions {
                             let sent = match action {
@@ -442,15 +493,18 @@ impl MockExchangeStream {
 
                                     // Drains until the client answers the close
                                     while socket.read().is_ok() {}
+                                    closed();
                                     return;
                                 }
                             };
 
                             if sent.is_err() {
+                                closed();
                                 return;
                             }
                         }
                     }
+                    closed();
                 });
             }
         });
@@ -459,7 +513,16 @@ impl MockExchangeStream {
             received,
             keys,
             released,
+            open_beside,
         }
+    }
+
+    /// Returns each connection's first subscription, by the connection, with the other
+    /// connections still open when it came: LSE counts the contracts of every connection of the
+    /// account open at once.
+    #[must_use]
+    pub fn open_beside_subscriptions(&self) -> Vec<(usize, Vec<usize>)> {
+        self.open_beside.lock().expect("not poisoned").clone()
     }
 
     /// Lets every held connection (`StreamAction::Hold`) go on.

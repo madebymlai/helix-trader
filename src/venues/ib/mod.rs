@@ -70,7 +70,8 @@ mod live;
 pub(in crate::venues) use live::BOOK;
 #[cfg(test)]
 pub(in crate::venues) use live::offline_clients;
-pub(crate) use live::{IbLiveArgs, clients, streams};
+pub use live::option_venues;
+pub(crate) use live::{IbLiveArgs, clients, option_definitions, streams};
 
 /// IB's settings of a catalog fill.
 #[derive(Debug, Args)]

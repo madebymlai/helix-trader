@@ -5,6 +5,7 @@ pub mod backtest;
 pub mod catalog;
 pub mod live;
 pub mod model;
+pub mod option_series;
 pub mod rolls;
 pub mod strategy;
 pub mod venues;

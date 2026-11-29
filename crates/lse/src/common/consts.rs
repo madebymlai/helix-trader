@@ -39,6 +39,10 @@ pub const EXCHANGE_LITE_CALLS_PER_MINUTE: NonZeroU32 = NonZeroU32::new(200).expe
 /// LSE's name of CME Globex.
 pub const CME_MARKET: &str = "cme";
 
+/// LSE's catalogue of CME Globex's options, the `cme` market's options listed by name (LSE's
+/// docs, "CME options").
+pub const CME_OPTIONS_MARKET: &str = "cme_options";
+
 /// LSE's CME Globex stream (LSE's WebSocket documentation, "The CME Group stream").
 pub const CME_STREAM_URL: &str = "wss://cme.londonstrategicedge.com/v1/stream";
 

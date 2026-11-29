@@ -35,6 +35,10 @@
 //! subscribed as L2_MBP. A venue that streams no depth (IB) has its depth subscribed with no
 //! levels. A live start refuses such a book (`venues::streams`), so only a replay subscribes to it.
 //!
+//! The contracts of an option series' set are subscribed in its data kind, from the strategy's
+//! start, and moved at each rotation (`option_series::Rotator`): the joining contracts subscribed,
+//! the leaving dropped, except a contract another series still reads.
+//!
 //! Custom data is subscribed by its data type, each custom series as it is read at the start
 //! (`CustomSeries::at`). In a backtest or a dataset run, the subscription names no client, because
 //! its engine has none of the series' source. Nautilus subscribes the message bus alone
@@ -69,6 +73,7 @@ use nautilus_model::{
 use serde_json::{Value, json};
 
 use crate::{
+    option_series::Rotation,
     rolls::{ContinuousBars, Transition, front},
     strategy::requirements::{CustomSeries, TickSeries},
     venues,
@@ -149,10 +154,15 @@ impl Subscriptions {
     /// Moves the series of each root that `roll` rolls from its pre to its post contract, from now.
     ///
     /// A series stays subscribed on the pre contract if another series still reads it there at the
-    /// roll. The roller returns `roll` (`rolls::Roller::on_time_event`), at the last nanosecond
-    /// before it.
-    pub fn roll<A>(&self, actor: &mut A, roll: &Transition)
-    where
+    /// roll, an option series among them: `options` is what the option series read at the roll
+    /// (`option_series::Rotator::reads`), the futures their members sit on among it. The roller
+    /// returns `roll` (`rolls::Roller::on_time_event`), at the last nanosecond before it.
+    pub fn roll<A>(
+        &self,
+        actor: &mut A,
+        roll: &Transition,
+        options: &[(NautilusDataType, InstrumentId)],
+    ) where
         A: DataActor + DataActorNative + Debug + 'static,
     {
         let now = UnixNanos::from(actor.clock().utc_now());
@@ -161,7 +171,7 @@ impl Subscriptions {
             if !rolled_by(instrument_id, roll) {
                 continue;
             }
-            self.unsubscribe(actor, instrument_id, roll);
+            self.unsubscribe(actor, instrument_id, roll, options);
             self.subscribe(actor, instrument_id, roll.post, now);
         }
         let read = self.custom_at(roll.time, None);
@@ -174,6 +184,37 @@ impl Subscriptions {
 
         for (data_type, client) in self.custom_at(roll.time, Some(roll)) {
             actor.subscribe_data(data_type, client, Some(subscription_params(now, [])));
+        }
+    }
+
+    /// Subscribes `actor` to the contracts `rotation` adds to its option series' sets, and drops
+    /// those it removes, from now.
+    ///
+    /// A contract a tick series reads in the same kind (the contract itself, listed beside the
+    /// series) keeps that subscription alone. The rotator returns `rotation`
+    /// (`option_series::Rotator`): at the start, every member joins.
+    pub fn rotate<A>(&self, actor: &mut A, rotation: &Rotation)
+    where
+        A: DataActor + DataActorNative + Debug + 'static,
+    {
+        let now = actor.clock().utc_now();
+        let from = UnixNanos::from(now);
+        let ticked = |data: &NautilusDataType, contract: InstrumentId| {
+            self.ticks
+                .iter()
+                .any(|tick| tick.data == *data && front(tick.instrument_id, now) == contract)
+        };
+
+        for (data, contract) in rotation.left() {
+            if !ticked(data, *contract) {
+                unsubscribe_kind(actor, data, *contract);
+            }
+        }
+
+        for (data, contract) in rotation.joined() {
+            if !ticked(data, *contract) {
+                subscribe_kind(actor, data, *contract, from);
+            }
         }
     }
 
@@ -254,64 +295,80 @@ impl Subscriptions {
     ) where
         A: DataActor + DataActorNative + Debug + 'static,
     {
-        let book = venues::book_format(contract.venue);
-
         for data in self.data_of(instrument_id) {
-            let params = Some(subscription_params(from, []));
-            match data {
-                NautilusDataType::QuoteTick => actor.subscribe_quotes(contract, None, params),
-                NautilusDataType::TradeTick => actor.subscribe_trades(contract, None, params),
-                NautilusDataType::OrderBookDepth => actor.subscribe_book_depth(
-                    contract,
-                    BookType::L2_MBP,
-                    book.and_then(|book| book.depth),
-                    None,
-                    false,
-                    params,
-                ),
-                NautilusDataType::OrderBookDelta => actor.subscribe_book_deltas(
-                    contract,
-                    book.map_or(BookType::L2_MBP, |book| book.deltas),
-                    None,
-                    None,
-                    false,
-                    params,
-                ),
-                other => unreachable!("{other} is not a tick series (see `TickSeries`)"),
-            }
+            subscribe_kind(actor, data, contract, from);
         }
     }
 
     /// Unsubscribes the kinds of `instrument_id` from the pre contract of `roll`, except those an
-    /// instrument still reads there at the roll.
-    fn unsubscribe<A>(&self, actor: &mut A, instrument_id: InstrumentId, roll: &Transition)
-    where
+    /// instrument or an option series (`options`) still reads there at the roll.
+    fn unsubscribe<A>(
+        &self,
+        actor: &mut A,
+        instrument_id: InstrumentId,
+        roll: &Transition,
+        options: &[(NautilusDataType, InstrumentId)],
+    ) where
         A: DataActor + DataActorNative + Debug + 'static,
     {
         let contract = roll.pre;
 
         for data in self.data_of(instrument_id) {
-            let still_read = self
-                .ticks
-                .iter()
-                .any(|tick| tick.data == *data && front(tick.instrument_id, roll.time) == contract);
-
-            if still_read {
-                continue;
-            }
-
-            match data {
-                NautilusDataType::QuoteTick => actor.unsubscribe_quotes(contract, None, None),
-                NautilusDataType::TradeTick => actor.unsubscribe_trades(contract, None, None),
-                NautilusDataType::OrderBookDepth => {
-                    actor.unsubscribe_book_depth(contract, None, None);
-                }
-                NautilusDataType::OrderBookDelta => {
-                    actor.unsubscribe_book_deltas(contract, None, None);
-                }
-                other => unreachable!("{other} is not a tick series (see `TickSeries`)"),
+            let still_read =
+                self.ticks.iter().any(|tick| {
+                    tick.data == *data && front(tick.instrument_id, roll.time) == contract
+                }) || options.contains(&(data.clone(), contract));
+            if !still_read {
+                unsubscribe_kind(actor, data, contract);
             }
         }
+    }
+}
+
+/// Subscribes `actor` to the `data` of `contract` from `from`, a book in its venue's format.
+fn subscribe_kind<A>(
+    actor: &mut A,
+    data: &NautilusDataType,
+    contract: InstrumentId,
+    from: UnixNanos,
+) where
+    A: DataActor + DataActorNative + Debug + 'static,
+{
+    let book = venues::book_format(contract.venue);
+    let params = Some(subscription_params(from, []));
+    match data {
+        NautilusDataType::QuoteTick => actor.subscribe_quotes(contract, None, params),
+        NautilusDataType::TradeTick => actor.subscribe_trades(contract, None, params),
+        NautilusDataType::OrderBookDepth => actor.subscribe_book_depth(
+            contract,
+            BookType::L2_MBP,
+            book.and_then(|book| book.depth),
+            None,
+            false,
+            params,
+        ),
+        NautilusDataType::OrderBookDelta => actor.subscribe_book_deltas(
+            contract,
+            book.map_or(BookType::L2_MBP, |book| book.deltas),
+            None,
+            None,
+            false,
+            params,
+        ),
+        other => unreachable!("{other} is not a tick series (see `TickSeries`)"),
+    }
+}
+
+fn unsubscribe_kind<A>(actor: &mut A, data: &NautilusDataType, contract: InstrumentId)
+where
+    A: DataActor + DataActorNative + Debug + 'static,
+{
+    match data {
+        NautilusDataType::QuoteTick => actor.unsubscribe_quotes(contract, None, None),
+        NautilusDataType::TradeTick => actor.unsubscribe_trades(contract, None, None),
+        NautilusDataType::OrderBookDepth => actor.unsubscribe_book_depth(contract, None, None),
+        NautilusDataType::OrderBookDelta => actor.unsubscribe_book_deltas(contract, None, None),
+        other => unreachable!("{other} is not a tick series (see `TickSeries`)"),
     }
 }
 
@@ -349,8 +406,10 @@ mod tests {
     use nautilus_core::UnixNanos;
     use nautilus_model::{
         data::NautilusDataType,
-        enums::BookType,
+        enums::{AssetClass, BookType, OptionKind},
         identifiers::{InstrumentId, StrategyId, TraderId},
+        instruments::{InstrumentAny, OptionContract},
+        types::{Currency, Price, Quantity},
     };
     use nautilus_portfolio::portfolio::Portfolio;
     use nautilus_trading::{
@@ -360,6 +419,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::option_series::{OptionProduct, OptionSeries, Rotator};
 
     #[derive(Debug)]
     struct Probe {
@@ -474,6 +534,16 @@ mod tests {
     /// The strategy is handed GC's rolls up to `end`, each at the last nanosecond before it
     /// (`rolls::Roller`).
     fn rolled(ticks: Vec<TickSeries>, start: &str, end: &str) -> Vec<Sent> {
+        rolled_beside(ticks, &[], start, end)
+    }
+
+    /// As `rolled`, beside option series reading `options` throughout.
+    fn rolled_beside(
+        ticks: Vec<TickSeries>,
+        options: &[(NautilusDataType, InstrumentId)],
+        start: &str,
+        end: &str,
+    ) -> Vec<Sent> {
         let subscriptions = Subscriptions::new(vec![], ticks, vec![]);
         let (mut probe, clock, commands) = registered(at(start));
         subscriptions.start(&mut probe, at(start));
@@ -483,10 +553,32 @@ mod tests {
         {
             let alert = roll.time - SignedDuration::from_nanos(1);
             clock.borrow_mut().advance_time(alert.into(), true);
-            subscriptions.roll(&mut probe, &roll);
+            subscriptions.roll(&mut probe, &roll, options);
             time = roll.time;
         }
         sent(&commands)
+    }
+
+    /// GC rolls off GCZ26 into GCG27 on 2026-11-26 while an option series still reads GCZ26, the
+    /// future its members sit on, so GCZ26's trades stay subscribed.
+    #[rstest]
+    fn a_roll_keeps_the_pre_contract_an_option_series_reads() {
+        use NautilusDataType as D;
+
+        let sent = rolled_beside(
+            ticks(&[(D::TradeTick, "GC.GLBX")]),
+            &[(D::TradeTick, id("GCZ26.GLBX"))],
+            "2026-11-20T00:00:00Z",
+            "2026-11-27T00:00:00Z",
+        );
+
+        assert_eq!(
+            sent,
+            [
+                Sent::Subscribe(D::TradeTick, id("GCZ26.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("GCG27.GLBX")),
+            ]
+        );
     }
 
     #[rstest]
@@ -644,7 +736,7 @@ mod tests {
         subscriptions.start(&mut probe, start);
         let alert = roll.time - SignedDuration::from_nanos(1);
         clock.borrow_mut().advance_time(alert.into(), true);
-        subscriptions.roll(&mut probe, &roll);
+        subscriptions.roll(&mut probe, &roll, &[]);
 
         let lse = Some(ClientId::from("LSE"));
         assert_eq!(
@@ -680,7 +772,7 @@ mod tests {
         let started = counts();
         let alert = roll.time - SignedDuration::from_nanos(1);
         clock.borrow_mut().advance_time(alert.into(), true);
-        subscriptions.roll(&mut probe, &roll);
+        subscriptions.roll(&mut probe, &roll, &[]);
 
         (started, counts(), !commands.get_messages().is_empty())
     }
@@ -770,7 +862,7 @@ mod tests {
         let alert = roll.time - SignedDuration::from_nanos(1);
         clock.borrow_mut().advance_time(alert.into(), true);
 
-        subscriptions.roll(&mut probe, &roll);
+        subscriptions.roll(&mut probe, &roll, &[]);
 
         let started = Some(UnixNanos::from(at("2026-08-10T14:30:00Z")).as_u64());
         let rolled = Some(UnixNanos::from(alert).as_u64());
@@ -888,5 +980,181 @@ mod tests {
             })
             .collect();
         assert_eq!(books_subscribed(&commands), expected);
+    }
+
+    fn gold_option(id: &str, expiry: &str) -> InstrumentAny {
+        gold_option_on(id, "GCG27", expiry)
+    }
+
+    fn gold_option_on(id: &str, underlying: &str, expiry: &str) -> InstrumentAny {
+        let id = InstrumentId::from(id);
+        InstrumentAny::OptionContract(
+            OptionContract::builder()
+                .instrument_id(id)
+                .raw_symbol(id.symbol)
+                .asset_class(AssetClass::Commodity)
+                .underlying(underlying.into())
+                .option_kind(OptionKind::Call)
+                .strike_price(Price::from("3700.0"))
+                .strike_currency(Currency::USD())
+                .quote_currency(Currency::USD())
+                .settlement_currency(Currency::USD())
+                .activation_ns(UnixNanos::default())
+                .expiration_ns(UnixNanos::from(at(expiry)))
+                .price_precision(1)
+                .price_increment(Price::from("0.1"))
+                .multiplier(Quantity::from(100))
+                .lot_size(Quantity::from(1))
+                .ts_event(UnixNanos::from(at("2026-12-01T10:00:00Z")))
+                .ts_init(UnixNanos::from(at("2026-12-01T10:00:00Z")))
+                .build()
+                .unwrap(),
+        )
+    }
+
+    fn gold_options(products: &[&str]) -> OptionSeries {
+        OptionSeries::new(
+            NautilusDataType::TradeTick,
+            id("GC.GLBX"),
+            products
+                .iter()
+                .map(|code| OptionProduct::new(code).unwrap())
+                .collect(),
+            NonZeroUsize::MIN,
+        )
+        .unwrap()
+    }
+
+    /// Runs `subscriptions` and OG's options at their nearest expiry from 27 to 31 December 2026:
+    /// OGF27's call, on February's future GCG27, until it expires at 18:30 on the 28th, then
+    /// OGG27's, on April's GCJ27. Returns what was sent.
+    fn rotated_on_their_futures(subscriptions: &Subscriptions) -> Vec<Sent> {
+        let (start, end) = (at("2026-12-27T00:00:00Z"), at("2026-12-31T00:00:00Z"));
+        let (mut probe, clock, commands) = registered(start);
+        for (option, underlying, expiry) in [
+            ("OGF27 C3700.GLBX", "GCG27", "2026-12-28T18:30:00Z"),
+            ("OGG27 C3700.GLBX", "GCJ27", "2027-01-26T18:30:00Z"),
+        ] {
+            probe
+                .cache_rc()
+                .borrow_mut()
+                .add_instrument(gold_option_on(option, underlying, expiry))
+                .unwrap();
+        }
+        let rotator = Rotator::replayed(vec![gold_options(&["OG"])]);
+
+        subscriptions.start(&mut probe, start);
+        let rotation = rotator.start(&mut probe, start).unwrap();
+        subscriptions.rotate(&mut probe, &rotation);
+        let mut now = start;
+        while now < end {
+            now += SignedDuration::from_hours(1);
+            let events = clock.borrow_mut().advance_time(now.into(), true);
+            for event in events {
+                if let Some(rotation) = rotator.on_time_event(&mut probe, &event).unwrap() {
+                    subscriptions.rotate(&mut probe, &rotation);
+                }
+            }
+        }
+        sent(&commands)
+    }
+
+    /// The future each member of the set sits on is read in the series' data kind, joining and
+    /// leaving with its options.
+    #[rstest]
+    fn the_underlyings_of_an_option_series_set_join_and_leave_with_it() {
+        use NautilusDataType as D;
+
+        let sent = rotated_on_their_futures(&Subscriptions::new(vec![], vec![], vec![]));
+
+        assert_eq!(
+            sent,
+            [
+                Sent::Subscribe(D::TradeTick, id("OGF27 C3700.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("GCG27.GLBX")),
+                Sent::Unsubscribe(D::TradeTick, id("OGF27 C3700.GLBX")),
+                Sent::Unsubscribe(D::TradeTick, id("GCG27.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("OGG27 C3700.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("GCJ27.GLBX")),
+            ]
+        );
+    }
+
+    /// GC's trades are read on GCG27, its front contract over the span, so the set's reading of
+    /// GCG27 neither subscribes it again nor drops it when OGF27's call leaves.
+    #[rstest]
+    fn an_underlying_a_root_s_series_reads_keeps_that_subscription_alone() {
+        use NautilusDataType as D;
+
+        let sent = rotated_on_their_futures(&Subscriptions::new(
+            vec![],
+            ticks(&[(D::TradeTick, "GC.GLBX")]),
+            vec![],
+        ));
+
+        assert_eq!(
+            sent,
+            [
+                Sent::Subscribe(D::TradeTick, id("GCG27.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("OGF27 C3700.GLBX")),
+                Sent::Unsubscribe(D::TradeTick, id("OGF27 C3700.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("OGG27 C3700.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("GCJ27.GLBX")),
+            ]
+        );
+    }
+
+    /// OG and OG1 at their nearest expiry hold OGF27's call, then OG1F27's from its expiry on 28
+    /// December, then OGG27's from OG1F27's on the 30th. OG alone holds OGF27's, then OGG27's. So
+    /// OGF27's call is subscribed once and dropped at its expiry, and OGG27's subscribed there,
+    /// once. OG1F27's call is read as a tick series too, which keeps its subscription alone. Every
+    /// call here sits on GCG27, so GCG27 is read throughout, subscribed once.
+    #[rstest]
+    fn a_rotation_moves_the_subscriptions_of_contracts_no_other_series_reads() {
+        use NautilusDataType as D;
+        let (start, end) = (at("2026-12-27T00:00:00Z"), at("2026-12-31T00:00:00Z"));
+        let subscriptions = Subscriptions::new(
+            vec![],
+            ticks(&[(D::TradeTick, "OG1F27 C3700.GLBX")]),
+            vec![],
+        );
+        let (mut probe, clock, commands) = registered(start);
+        for (option, expiry) in [
+            ("OGF27 C3700.GLBX", "2026-12-28T18:30:00Z"),
+            ("OG1F27 C3700.GLBX", "2026-12-30T18:30:00Z"),
+            ("OGG27 C3700.GLBX", "2027-01-26T18:30:00Z"),
+        ] {
+            probe
+                .cache_rc()
+                .borrow_mut()
+                .add_instrument(gold_option(option, expiry))
+                .unwrap();
+        }
+        let rotator = Rotator::replayed(vec![gold_options(&["OG", "OG1"]), gold_options(&["OG"])]);
+
+        subscriptions.start(&mut probe, start);
+        let rotation = rotator.start(&mut probe, start).unwrap();
+        subscriptions.rotate(&mut probe, &rotation);
+        let mut now = start;
+        while now < end {
+            now += SignedDuration::from_hours(1);
+            let events = clock.borrow_mut().advance_time(now.into(), true);
+            for event in events {
+                if let Some(rotation) = rotator.on_time_event(&mut probe, &event).unwrap() {
+                    subscriptions.rotate(&mut probe, &rotation);
+                }
+            }
+        }
+
+        assert_eq!(
+            sent(&commands),
+            [
+                Sent::Subscribe(D::TradeTick, id("OG1F27 C3700.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("OGF27 C3700.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("GCG27.GLBX")),
+                Sent::Unsubscribe(D::TradeTick, id("OGF27 C3700.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("OGG27 C3700.GLBX")),
+            ]
+        );
     }
 }

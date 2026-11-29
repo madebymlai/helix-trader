@@ -87,6 +87,8 @@ use nautilus_trading::{
 };
 use rstest::rstest;
 
+mod options;
+
 const GCZ26: &str = "GCZ26.GLBX";
 
 /// The CME E-mini S&P 500 future for December 2026, whose history source is IB, which serves its
@@ -712,6 +714,7 @@ fn warm(
         bar_types: vec![BarType::from(bar_type)],
         ticks: vec![],
         custom: vec![],
+        options: vec![],
         warmup: length,
     };
     let fed = Rc::new(Fed::default());
@@ -994,6 +997,7 @@ fn bracket_of(bar_types: Vec<BarType>, ticks: Vec<TickSeries>) -> SideTarget {
         bar_types,
         ticks,
         custom: vec![],
+        options: vec![],
         warmup: WARMUP,
     };
     let spec: Target = toml::from_str(
@@ -1073,6 +1077,7 @@ fn read_live(
         bar_types: vec![],
         ticks: vec![series.clone()],
         custom: vec![],
+        options: vec![],
         warmup: length,
     };
     let features = Rc::new(Fed::default());
@@ -1259,6 +1264,7 @@ fn a_feature_on_two_series_reads_their_history_in_time_order_however_it_arrives(
         bar_types: vec![],
         ticks: series.clone(),
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::from_hours(30),
     };
     let flow = Rc::new(Flow::default());
@@ -1319,6 +1325,7 @@ fn a_feature_on_built_bars_and_quotes_reads_them_in_time_order_however_they_arri
         bar_types: vec![BarType::from(LAST_SECONDS)],
         ticks: vec![quotes.clone()],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::from_hours(30),
     };
     let flow = Rc::new(Flow::default());
@@ -1514,6 +1521,7 @@ fn replayed(dir: &Path, requirements: &DataRequirements, start: u64, end: u64) -
             bar_types: requirements.bar_types.clone(),
             ticks: requirements.ticks.clone(),
             custom: vec![],
+            options: vec![],
             start: at(start),
             end: at(end),
             commission: Commission::PerOrder(Money::from("0 USD")),
@@ -1563,6 +1571,7 @@ fn a_live_warmup_hands_a_feature_its_history_as_a_replay_of_the_same_data_does()
             },
         ],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::from_hours(30),
     };
     let handling = Rc::new(Handling {
@@ -1652,6 +1661,7 @@ fn warm_deltas(dir: &Path) -> (Rc<Books>, Vec<(u64, u64)>) {
         bar_types: vec![],
         ticks,
         custom: vec![],
+        options: vec![],
         warmup: WARMUP,
     };
     let books = Rc::new(Books {
@@ -1806,6 +1816,7 @@ fn an_lsedge_definition_the_cache_lacks_comes_from_the_catalog_before_lse_stream
         bar_types: vec![],
         ticks: ticks.clone(),
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::from_hours(1),
     };
     let warmup = Rc::new(Warmup::live(&requirements));
@@ -1991,6 +2002,7 @@ fn glbx_data_comes_from_lse_s_cme_stream_routed_glbx_beside_another_client() {
         bar_types: vec![],
         ticks: ticks.clone(),
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::from_hours(48),
     };
     let warmup = Rc::new(Warmup::live(&requirements));
@@ -2087,18 +2099,18 @@ fn glbx_data_comes_from_lse_s_cme_stream_routed_glbx_beside_another_client() {
     assert_eq!(
         quotes,
         [
-            level("7569.75", 2, "7570.00", 11),
-            level("7569.50", 18, "7570.00", 12),
-            level("7569.50", 18, "7570.00", 12),
+            level("7012.75", 2, "7013.25", 1),
+            level("7012.75", 1, "7013.25", 1),
+            level("7012.75", 1, "7013.25", 1),
         ]
     );
     let trade = seen.trades[0];
     assert_eq!(
         (trade.price, trade.size, trade.aggressor_side),
         (
-            Price::from("7570.00"),
+            Price::from("7012.75"),
             Quantity::from(1),
-            AggressorSide::NoAggressor
+            AggressorSide::Sell
         )
     );
     let exported: Vec<_> = history
@@ -2144,6 +2156,7 @@ mod model_handle {
             targets::Side,
         },
         strategy::{Declared, EmaArgs, IndicatorsConfig, Series, risk::R},
+        venues::StreamLimits,
     };
     use nautilus_common::{messages::data::DataResponseEnvelope, timer::TimeEvent};
     use nautilus_model::identifiers::StrategyId;
@@ -2259,6 +2272,7 @@ mod model_handle {
                 instrument_id: InstrumentId::from(GCZ26),
             }],
             custom: vec![],
+            options: vec![],
             warmup: WARMUP,
         }
     }
@@ -2301,6 +2315,7 @@ mod model_handle {
             blueprint,
             &Mode::Live {
                 models: dir.join("models"),
+                limits: StreamLimits::default(),
             },
         )
         .unwrap();

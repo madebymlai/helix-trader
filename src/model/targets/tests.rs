@@ -141,6 +141,7 @@ fn reading(ticks: &[&str], bar_types: &[&str]) -> DataRequirements {
             })
             .collect(),
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }
@@ -328,6 +329,7 @@ fn an_atr_on_an_instrument_the_strategy_reads_no_prices_of_is_refused() {
             },
         ],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
 
@@ -1028,6 +1030,7 @@ fn reading_its_quotes(config: &TargetConfig) -> DataRequirements {
             instrument_id: config.instrument_id,
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }

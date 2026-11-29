@@ -42,17 +42,20 @@
 //! Nautilus' Databento decoder turns each record into Nautilus data, because LSE's records are
 //! Databento's. It uses the contract's price precision:
 //! - Level 1 (`decode_mbp1_msg`): the best bid and offer becomes a quote, with LSE's sizes. A trade
-//!   that is not an opening becomes a trade. It has LSE's aggressor side, which is none for the `N`
-//!   LSE gives every trade ("the feed does not say which side took it").
+//!   that is not an opening becomes a trade. It has the record's aggressor side, the side that took
+//!   the resting order: `B` a buyer, `A` a seller, and none for `N`, which LSE gives a trade the
+//!   exchange names no side of, as the opening auction's.
 //! - Level 2 (`decode_mbp10_msg`): the ten levels on each side, after the record's change, become
 //!   an `OrderBookDepth` with each level's order count. An empty level has none. The contract
 //!   opens with its last ten levels.
 //! - Level 3 (`decode_mbo_msg`): an order added (`A`), changed (`M`) or removed (`C`) becomes an
-//!   `OrderBookDelta`. An event with no action (`N`) gives none.
+//!   `OrderBookDelta`. An event with no action (`N`) gives none, and nor do a trade (`T`) and the
+//!   fills of resting orders it made (`F`), whose book changes come as the order events before
+//!   them; Level 1 carries the trade.
 //!
 //! LSE's Level 3 opens with no book ("the stream carries order events and no opening book"). So a
 //! contract's deltas start at its first order event, and none is invented. LSE flags the last
-//! event of each exchange message (128, `F_LAST`). The deltas are gathered until that event, then
+//! event of each exchange message, or of a trade with its fills (128, `F_LAST`). The deltas are gathered until that event, then
 //! sent as one `OrderBookDeltas`, as Nautilus' Databento client sends a live event's. A flagged
 //! event with no delta also ends its message. Its `F_LAST` goes on the message's last delta, as
 //! the decoder does on history (`MboDeltaBuffer`). So every event ends `F_LAST` (Nautilus' adapter
@@ -63,9 +66,12 @@
 //! own sequence at 0. So a trade, depth or delta takes the stream's sequence for its record, one
 //! per contract and level. A gap in a contract's sequence is logged and left.
 
-use std::{fmt::Display, sync::Arc};
+use std::{
+    fmt::Display,
+    sync::{Arc, Mutex},
+};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use dbn::{MboMsg, Mbp1Msg, Mbp10Msg};
 use jiff::{Timestamp, tz::TimeZone};
@@ -83,12 +89,12 @@ use nautilus_model::{
     identifiers::{InstrumentId, TradeId},
 };
 
-use super::{TASK_FORCE, TASK_GRACE, precisions, send};
+use super::{OptionDefined, TASK_FORCE, TASK_GRACE, precisions, send};
 use crate::{
     common::{
         consts::LseExchange,
         credential::LseCredential,
-        symbol::{CmeContract, LseInstrument, NasdaqStock},
+        symbol::{CmeContract, CmeOption, LseInstrument, NasdaqStock},
     },
     http::{client::LseHttpClient, listing::CmeListings},
     websocket::exchange::{
@@ -100,7 +106,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum StreamKind {
     Quotes,
     Trades,
@@ -169,7 +175,7 @@ pub(super) struct ExchangeAccess {
     pub(super) http: Arc<LseHttpClient>,
 }
 
-/// A contract on an exchange stream.
+/// A contract or stock on an exchange stream, which the config can stream from the start.
 ///
 /// The stream names a CME Globex contract by its listing's symbol, and a Nasdaq TotalView stock by
 /// its ticker.
@@ -190,8 +196,11 @@ impl ExchangeInstrument {
         match LseInstrument::from_instrument_id(id, reference_year)? {
             LseInstrument::Cme(contract) => Ok(Self::Cme(contract)),
             LseInstrument::Nasdaq(stock) => Ok(Self::Nasdaq(stock)),
-            LseInstrument::Series(_) | LseInstrument::Opra(_) => {
-                anyhow::bail!("{id} streams on no exchange stream of LSE's, of GLBX and XNAS")
+            LseInstrument::Series(_) | LseInstrument::Opra(_) | LseInstrument::CmeOption(_) => {
+                anyhow::bail!(
+                    "{id} streams on no exchange stream of LSE's here, of GLBX contracts and \
+                     XNAS stocks"
+                )
             }
         }
     }
@@ -254,6 +263,52 @@ impl Display for ExchangeInstrument {
     }
 }
 
+/// What a subscription streams: a contract or stock, or a CME option, which the stream names by
+/// its listing's symbol, looked up by what its definition says, the future it sits on and the
+/// instant it expires.
+#[derive(Debug, Clone)]
+enum StreamTarget {
+    Instrument(ExchangeInstrument),
+    CmeOption {
+        option: CmeOption,
+        defined: OptionDefined,
+    },
+}
+
+impl StreamTarget {
+    /// Returns the contract or option `id` stands for, at `kind`, an option's underlying and
+    /// expiry read from its definition in `cache`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `id` is neither a `GLBX` contract or option nor an `XNAS` stock.
+    /// - `id` is a CME option and `kind` is book depth or deltas: Levels 2 and 3 carry the most
+    ///   traded futures alone (LSE's WebSocket documentation, "Contracts").
+    /// - `id` is a CME option with no option definition in `cache`, or one on no CME future.
+    fn subscribed(
+        id: InstrumentId,
+        kind: StreamKind,
+        reference_year: i16,
+        cache: &CacheView,
+    ) -> anyhow::Result<Self> {
+        let LseInstrument::CmeOption(option) =
+            LseInstrument::from_instrument_id(id, reference_year)?
+        else {
+            return ExchangeInstrument::of(id, reference_year).map(Self::Instrument);
+        };
+        anyhow::ensure!(
+            kind.level() == ExchangeLevel::Mbp1,
+            "LSE's CME stream carries {id}, a CME option, at Level 1 alone, its trades and best bid \
+             and offer: Levels 2 and 3 carry the most traded futures"
+        );
+        Ok(Self::CmeOption {
+            option,
+            defined: OptionDefined::of(cache, id, reference_year)?,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct ExchangeStreams {
     exchange: LseExchange,
@@ -261,8 +316,13 @@ pub(super) struct ExchangeStreams {
     listings: Arc<CmeListings>,
     url: String,
     streamed: Vec<ExchangeInstrument>,
+    /// The option underlyings whose options the stream carries as they are subscribed.
+    options: Vec<InstrumentId>,
     clients: AHashMap<ExchangeLevel, ExchangeStreamClient>,
     names: Arc<AtomicMap<InstrumentId, String>>,
+    /// The subscriptions whose contract's lookup has not answered yet, which an unsubscription
+    /// ends before it does.
+    looking_up: Arc<Mutex<AHashSet<(InstrumentId, StreamKind)>>>,
     subscribed: SubscribedByName,
     tasks: TaskGroup,
     data_sender: EventSender<DataEvent>,
@@ -303,8 +363,10 @@ impl ExchangeStreams {
             listings,
             url,
             streamed,
+            options: Vec::new(),
             clients: AHashMap::new(),
             names: Arc::default(),
+            looking_up: Arc::default(),
             subscribed: Arc::default(),
             tasks: TaskGroup::new(),
             data_sender,
@@ -312,10 +374,37 @@ impl ExchangeStreams {
         })
     }
 
+    /// Returns the streams, carrying too the options of `underlyings` as they are subscribed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an underlying is given and the plan has no key. The error names the
+    /// key's variable and the underlyings.
+    pub(super) fn carrying_options(
+        mut self,
+        underlyings: Vec<InstrumentId>,
+    ) -> anyhow::Result<Self> {
+        if self.access.is_none() && !underlyings.is_empty() {
+            let product = self.exchange.product();
+            anyhow::bail!(
+                "streaming the options of {} needs a {product} key: set {}, or give the config's",
+                underlyings
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                product.api_key_var()
+            );
+        }
+        self.options = underlyings;
+        Ok(self)
+    }
+
     /// Names the streamed contracts as the stream takes them, then connects.
     ///
-    /// It names them all in Level 1's first subscription, which LSE checks. It does nothing if no
-    /// contract is streamed.
+    /// It names them all in Level 1's first subscription, which LSE checks. With no contract but
+    /// option underlyings, Level 1's connection is started and connects with its first option
+    /// subscribed. It does nothing if neither is streamed.
     ///
     /// # Errors
     ///
@@ -325,7 +414,7 @@ impl ExchangeStreams {
     ///
     /// The stream stays closed after an error.
     pub(super) async fn open(&mut self) -> anyhow::Result<()> {
-        if self.streamed.is_empty() {
+        if self.streamed.is_empty() && self.options.is_empty() {
             return Ok(());
         }
         let exchange = self.exchange;
@@ -335,6 +424,11 @@ impl ExchangeStreams {
             self.tasks
                 .start_generation()
                 .map_err(|e| anyhow::anyhow!("reopening the LSE {exchange} tasks: {e}"))?;
+        }
+
+        if self.streamed.is_empty() {
+            self.subscriber(ExchangeLevel::Mbp1)?;
+            return Ok(());
         }
         let access = self.access()?;
         let mut symbols = Vec::new();
@@ -552,25 +646,26 @@ impl ExchangeStreams {
         kind: StreamKind,
         cache: &CacheView,
     ) -> anyhow::Result<()> {
-        // `open` opens Level 1 for the contracts the config streams
+        // `open` opens Level 1 for the contracts and option underlyings the config streams
         if !self.clients.contains_key(&ExchangeLevel::Mbp1) {
             anyhow::bail!(
-                "{id} is not streamed: LSE's {} stream opens only for the contracts of its \
-                 venue the LSE client's config streams (its stream_ids)",
+                "{id} is not streamed: LSE's {} stream opens only for the contracts and option \
+                 underlyings of its venue the LSE client's config streams (its stream_ids and \
+                 option_underlyings)",
                 self.exchange
             );
         }
         let year = Timestamp::from(self.clock.get_time_ns())
             .to_zoned(TimeZone::UTC)
             .year();
-        let instrument = ExchangeInstrument::of(id, year)?;
+        let instrument = StreamTarget::subscribed(id, kind, year, cache)?;
         let (price_precision, _) = precisions(cache, id)?;
         let subscriber = self.subscriber(kind.level())?;
         let reopen = kind.reopens();
-        let named = self
-            .names
-            .get_cloned(&id)
-            .or_else(|| instrument.ticker().map(ToOwned::to_owned));
+        let named = self.names.get_cloned(&id).or_else(|| match &instrument {
+            StreamTarget::Instrument(contract) => contract.ticker().map(ToOwned::to_owned),
+            StreamTarget::CmeOption { .. } => None,
+        });
 
         if let Some(symbol) = named {
             self.names.insert(id, symbol.clone());
@@ -581,10 +676,29 @@ impl ExchangeStreams {
         let http = Arc::clone(&self.access()?.http);
         let listings = Arc::clone(&self.listings);
         let (names, subscribed) = (Arc::clone(&self.names), Arc::clone(&self.subscribed));
+        let looking_up = Arc::clone(&self.looking_up);
+        looking_up.lock().expect("not poisoned").insert((id, kind));
         self.tasks
             .spawn(async move {
-                match instrument.name(&listings, &http).await {
-                    Ok(symbol) => {
+                let named = match &instrument {
+                    StreamTarget::Instrument(contract) => {
+                        contract.name(&listings, &http).await.map(Some)
+                    }
+                    StreamTarget::CmeOption { option, defined } => listings
+                        .option_listing(&http, option, &defined.underlying, defined.expiry)
+                        .await
+                        .map(|listing| listing.map(|listing| listing.symbol)),
+                };
+
+                // Ended while it was looked up
+                if !looking_up.lock().expect("not poisoned").remove(&(id, kind)) {
+                    return;
+                }
+
+                match named {
+                    // Warned of by the lookup: the stream carries none of it
+                    Ok(None) => {}
+                    Ok(Some(symbol)) => {
                         names.insert(id, symbol.clone());
                         take(&subscribed, &symbol, id, price_precision, kind);
                         if let Err(e) = subscriber.subscribe(&symbol, reopen) {
@@ -602,12 +716,25 @@ impl ExchangeStreams {
     /// Ends `kind` of the contract `id`.
     ///
     /// Each level's connection that then takes no data stops carrying the contract from its next
-    /// connection (see `ExchangeSubscriber::unsubscribe`). It carries the contract until then.
+    /// connection (see `ExchangeSubscriber::unsubscribe`). It carries the contract until then. A
+    /// subscription whose contract is still looked up ends there, so the stream never carries it,
+    /// and one of an option LSE lists no listing of, which it never carried, ends with nothing to
+    /// do, as does one of a contract not named yet while another kind of it is looked up: its
+    /// lookup missed, and the other's, which found it, names it for that kind alone.
     ///
     /// # Errors
     ///
     /// Returns an error if `id` is not subscribed.
     pub(super) fn unsubscribe(&self, id: InstrumentId, kind: StreamKind) -> anyhow::Result<()> {
+        let pending = {
+            let mut looking_up = self.looking_up.lock().expect("not poisoned");
+            looking_up.remove(&(id, kind))
+                || (!self.names.contains_key(&id) && looking_up.iter().any(|(of, _)| *of == id))
+        };
+
+        if pending || self.listings.is_unlisted(&id) {
+            return Ok(());
+        }
         let symbol = self
             .names
             .get_cloned(&id)

@@ -293,6 +293,7 @@ pub(crate) fn backtest(catalog: &TempDir) -> Backtest {
     Backtest {
         catalog: catalog.path().to_path_buf(),
         bar_types: vec![BarType::from(HOUR_BARS)],
+        options: vec![],
         start: at("09:00:00"),
         end: at("12:00:00"),
         ticks: vec![],
