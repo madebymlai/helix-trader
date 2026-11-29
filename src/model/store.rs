@@ -120,13 +120,6 @@ pub struct ModelLevel {
     feature_names: Vec<String>,
 }
 
-/// A side that a level's `margins` trade, with its margin.
-#[derive(Debug, Clone, Copy)]
-pub struct SideLevel {
-    side: Side,
-    margin: R,
-}
-
 /// One train's models as published and read back, a level for each of the strategy's.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredModelSet {
@@ -731,19 +724,6 @@ impl ModelStore {
     }
 }
 
-impl SideLevel {
-    #[must_use]
-    pub const fn side(&self) -> Side {
-        self.side
-    }
-
-    /// Returns the expected net R from which the side is traded (`config::NetR::Margins`).
-    #[must_use]
-    pub const fn margin(&self) -> R {
-        self.margin
-    }
-}
-
 impl ModelLevel {
     #[must_use]
     pub const fn config(&self) -> &LevelConfig {
@@ -766,7 +746,7 @@ impl ModelLevel {
 
     /// Iterates over each side that a `margins` rule trades, the long first. A `margin` rule
     /// trades none of its own.
-    pub fn sides(&self) -> impl Iterator<Item = SideLevel> {
+    pub fn sides(&self) -> impl Iterator<Item = Side> {
         let margins = match self.config.label {
             Label::NetR(NetR::Margins(margins)) => Some(margins),
             Label::NetR(NetR::Margin(_)) => None,
@@ -774,7 +754,7 @@ impl ModelLevel {
         margins
             .into_iter()
             .flat_map(|margins| margins.sides())
-            .map(|(side, margin)| SideLevel { side, margin })
+            .map(|(side, _)| side)
     }
 }
 

@@ -165,8 +165,8 @@ impl WalkForward {
             meta: levels.meta.as_ref().map(|_| vec![]),
         };
 
-        for level in levels.primary.sides() {
-            judged.set_side(level.side(), vec![]);
+        for side in levels.primary.sides() {
+            judged.set_side(side, vec![]);
         }
 
         for row in rows {
@@ -181,8 +181,7 @@ impl WalkForward {
                 unreachable!("a primary with a `margin` is refused at load")
             };
 
-            for level in levels.primary.sides() {
-                let side = level.side();
+            for side in levels.primary.sides() {
                 if let Some(judged) = judged.side_mut(side) {
                     judged.push(Judged {
                         valid_from,
