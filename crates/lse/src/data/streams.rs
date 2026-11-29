@@ -36,7 +36,7 @@ use nautilus_model::{
 
 use super::{
     TASK_FORCE, TASK_GRACE,
-    exchange::{ExchangeAccess, ExchangeContract, ExchangeStreams, StreamKind},
+    exchange::{ExchangeAccess, ExchangeInstrument, ExchangeStreams, StreamKind},
     precisions, send,
 };
 use crate::{
@@ -125,12 +125,12 @@ impl LseStreams {
                     streamed.push((id, socket, symbol));
                 }
                 LseInstrument::Opra(contract) => options.push((id, contract)),
-                LseInstrument::Cme(contract) => contracts.push(ExchangeContract::Cme(contract)),
+                LseInstrument::Cme(contract) => contracts.push(ExchangeInstrument::Cme(contract)),
                 LseInstrument::CmeOption(option) => anyhow::bail!(
                     "{option} is a CME option, which the client streams as it is subscribed, of an \
                      underlying among the config's option_underlyings, not among its stream_ids"
                 ),
-                LseInstrument::Nasdaq(stock) => stocks.push(ExchangeContract::Nasdaq(stock)),
+                LseInstrument::Nasdaq(stock) => stocks.push(ExchangeInstrument::Nasdaq(stock)),
             }
         }
         let exchange_streams = |exchange, streamed, access| {

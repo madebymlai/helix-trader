@@ -180,12 +180,12 @@ pub(super) struct ExchangeAccess {
 /// The stream names a CME Globex contract by its listing's symbol, and a Nasdaq TotalView stock by
 /// its ticker.
 #[derive(Debug, Clone)]
-pub(super) enum ExchangeContract {
+pub(super) enum ExchangeInstrument {
     Cme(CmeContract),
     Nasdaq(NasdaqStock),
 }
 
-impl ExchangeContract {
+impl ExchangeInstrument {
     /// Returns the contract `id` stands for.
     ///
     /// # Errors
@@ -254,7 +254,7 @@ impl ExchangeContract {
     }
 }
 
-impl Display for ExchangeContract {
+impl Display for ExchangeInstrument {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cme(contract) => Display::fmt(contract, f),
@@ -267,15 +267,15 @@ impl Display for ExchangeContract {
 /// its listing's symbol, looked up by what its definition says, the future it sits on and the
 /// instant it expires.
 #[derive(Debug, Clone)]
-enum ExchangeInstrument {
-    Contract(ExchangeContract),
+enum StreamTarget {
+    Instrument(ExchangeInstrument),
     CmeOption {
         option: CmeOption,
         defined: OptionDefined,
     },
 }
 
-impl ExchangeInstrument {
+impl StreamTarget {
     /// Returns the contract or option `id` stands for, at `kind`, an option's underlying and
     /// expiry read from its definition in `cache`.
     ///
@@ -295,7 +295,7 @@ impl ExchangeInstrument {
         let LseInstrument::CmeOption(option) =
             LseInstrument::from_instrument_id(id, reference_year)?
         else {
-            return ExchangeContract::of(id, reference_year).map(Self::Contract);
+            return ExchangeInstrument::of(id, reference_year).map(Self::Instrument);
         };
         anyhow::ensure!(
             kind.level() == ExchangeLevel::Mbp1,
@@ -315,7 +315,7 @@ pub(super) struct ExchangeStreams {
     access: Option<ExchangeAccess>,
     listings: Arc<CmeListings>,
     url: String,
-    streamed: Vec<ExchangeContract>,
+    streamed: Vec<ExchangeInstrument>,
     /// The option underlyings whose options the stream carries as they are subscribed.
     options: Vec<InstrumentId>,
     clients: AHashMap<ExchangeLevel, ExchangeStreamClient>,
@@ -338,7 +338,7 @@ impl ExchangeStreams {
     /// key's variable and the contracts.
     pub(super) fn new(
         exchange: LseExchange,
-        streamed: Vec<ExchangeContract>,
+        streamed: Vec<ExchangeInstrument>,
         access: Option<ExchangeAccess>,
         listings: Arc<CmeListings>,
         url: String,
@@ -658,13 +658,13 @@ impl ExchangeStreams {
         let year = Timestamp::from(self.clock.get_time_ns())
             .to_zoned(TimeZone::UTC)
             .year();
-        let instrument = ExchangeInstrument::subscribed(id, kind, year, cache)?;
+        let instrument = StreamTarget::subscribed(id, kind, year, cache)?;
         let (price_precision, _) = precisions(cache, id)?;
         let subscriber = self.subscriber(kind.level())?;
         let reopen = kind.reopens();
         let named = self.names.get_cloned(&id).or_else(|| match &instrument {
-            ExchangeInstrument::Contract(contract) => contract.ticker().map(ToOwned::to_owned),
-            ExchangeInstrument::CmeOption { .. } => None,
+            StreamTarget::Instrument(contract) => contract.ticker().map(ToOwned::to_owned),
+            StreamTarget::CmeOption { .. } => None,
         });
 
         if let Some(symbol) = named {
@@ -681,10 +681,10 @@ impl ExchangeStreams {
         self.tasks
             .spawn(async move {
                 let named = match &instrument {
-                    ExchangeInstrument::Contract(contract) => {
+                    StreamTarget::Instrument(contract) => {
                         contract.name(&listings, &http).await.map(Some)
                     }
-                    ExchangeInstrument::CmeOption { option, defined } => listings
+                    StreamTarget::CmeOption { option, defined } => listings
                         .option_listing(&http, option, &defined.underlying, defined.expiry)
                         .await
                         .map(|listing| listing.map(|listing| listing.symbol)),
