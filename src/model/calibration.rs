@@ -85,7 +85,8 @@ impl Ksplit {
     /// the long's R less the short's and `D`. Each is the least squares slope `beta`, shrunk to
     /// `tau² / (tau² + SE²) beta`, then clipped: the most probable slope under a prior normal about
     /// nought of deviation `tau` (`PRIOR_SLOPE_SD`). A slope is nought where its predictions never
-    /// vary, to the bit. `alpha_C` is the mean R less `beta_C` times the mean `C`, after the clip.
+    /// vary, to the bit, or are too small for the shrinkage to be computed (`slope`). `alpha_C` is
+    /// the mean R less `beta_C` times the mean `C`, after the clip.
     ///
     /// `SE²` is the sandwich variance of `beta`. Its rows' score terms, regressor times residual,
     /// are weighted pairwise by the overlap of their spans, from decision to settlement, over the
@@ -170,6 +171,11 @@ fn varies(mut predictions: impl Iterator<Item = f64>) -> bool {
 
 /// The least squares slope through nought of `points`, (regressor, response) on the rows of
 /// `spans`, shrunk by its overlap-aware variance (`Spans::meat`) and clipped to `SLOPES`.
+///
+/// With `p` the sum of products, `s` the regressor's sum of squares and `tau²` the prior's
+/// variance, the shrunk slope `tau² / (tau² + meat / s²) × p / s` is computed as
+/// `tau² p s / (tau² s² + meat)`, which stays finite on a tiny `s` where `p / s` overflows or
+/// `s²` underflows. It is nought where that denominator is not a positive finite number.
 fn slope(points: &[(f64, f64)], spans: &Spans) -> f64 {
     let (product, square) = points
         .iter()
@@ -181,9 +187,13 @@ fn slope(points: &[(f64, f64)], spans: &Spans) -> f64 {
         .iter()
         .map(|&(x, y)| x * beta.mul_add(-x, y))
         .collect();
-    let variance = spans.meat(&scores) / (square * square);
     let prior = PRIOR_SLOPE_SD * PRIOR_SLOPE_SD;
-    (prior / (prior + variance) * beta).clamp(SLOPES.0, SLOPES.1)
+    let denominator = (prior * square).mul_add(square, spans.meat(&scores));
+    if denominator > 0.0 && denominator.is_finite() {
+        (prior * product * square / denominator).clamp(SLOPES.0, SLOPES.1)
+    } else {
+        0.0
+    }
 }
 
 /// The rows' spans, from decision to settlement, each with its row's index, by their start.
@@ -481,6 +491,49 @@ mod tests {
 
         assert_eq!(fit.level.beta, 0.0);
         near(fit.level.alpha, mean_r);
+        assert_eq!(fit.side_call, Some(0.0));
+    }
+
+    /// Rows of a pair whose level never varies and whose side call is `D` of `a (1, -1, 1, -1)`
+    /// on `b (1, -1, 1, -1) + e (1, 1, -1, -1)`, the noise orthogonal to `D`. The sum of squares
+    /// `s` of `D` is `4 a²`, its least squares slope `b / a` and its meat `4 a² e²`.
+    fn tiny_side_call_rows(a: f64, b: f64, e: f64) -> Vec<Row> {
+        apart(pair_rows(
+            [0.0; 4],
+            [a, -a, a, -a],
+            [0.0; 4],
+            [b + e, -b + e, b - e, -b - e],
+        ))
+    }
+
+    #[rstest]
+    // `s²` underflows to nought while `s` and the meat do not: the slope `b / a` of 5e25 is many
+    // standard errors from nought, so it is kept, then clipped
+    #[case::whose_square_underflows_kept_and_clipped(2e-82, 1e-56, 1e-71, 1.5)]
+    // `s` is 4e-320, nonzero, but `b / a` of 1e310 overflows, and its meat with it: nought
+    #[case::whose_slope_overflows_nought(1e-160, 1e150, 0.0, 0.0)]
+    fn a_regressor_of_a_tiny_sum_of_squares_has_a_finite_clipped_slope(
+        #[case] a: f64,
+        #[case] b: f64,
+        #[case] e: f64,
+        #[case] expected: f64,
+    ) {
+        let rows = tiny_side_call_rows(a, b, e);
+
+        let fit = Ksplit::fit(&rows).unwrap();
+
+        assert_eq!(fit.side_call, Some(expected));
+        assert_eq!(fit.level.beta, 0.0);
+    }
+
+    #[rstest]
+    fn an_exact_fit_whose_square_of_the_sum_of_squares_underflows_has_no_slope() {
+        // `D` of 2^-270 fits `T` of 2^-190 with a slope of 2^80 exactly, so the meat is nought,
+        // and `s²`, 2^-1076, underflows to nought: the variance would be 0 / 0
+        let rows = tiny_side_call_rows(2.0_f64.powi(-270), 2.0_f64.powi(-190), 0.0);
+
+        let fit = Ksplit::fit(&rows).unwrap();
+
         assert_eq!(fit.side_call, Some(0.0));
     }
 

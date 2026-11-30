@@ -33,7 +33,7 @@ Released on TBD (UTC).
 - Changed `ModelConfig`, `StoredModelSet` and `ModelSet` to hold their levels in `Levels`, and replaced `MetaConfig` with `LevelConfig`; read each level there
 - Removed `MetaMargin`; a meta's margin is the `R` of its `label`'s `Margin::Single`, taken at `R::reached_by`
 - Renamed `Fits::sides`, `Reached::sides` and train's `Rows of the sides` to `primary`; match `Rows of the primary`
-- Changed the dataset version to 11, so every dataset and model store is keyed anew; build the datasets and train again
+- Changed the dataset version to 12, so every dataset and model store is keyed anew; build the datasets and train again
 - Replaced `side_names`, `side_row`, `meta_names` and `meta_row` with `LevelFeatures`'s; take a level's from `FeatureSet::level`
 - Changed `DecidingModels::decide` to take each side's payoff features and `DatasetRow::side` a level's features; read `DatasetRow::payoffs`
 - Changed `ModelHandle::decide` to take the decision timer's `TimeEvent` and decide at its scheduled time; pass it the event `on_time_event` gets

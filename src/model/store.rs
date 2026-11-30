@@ -1660,7 +1660,7 @@ mod tests {
             models(Path::new("models"), &config).directory(),
             Path::new(
                 "models/STORE-001/\
-                 caaea0d5e3455014f85a52e3efb40d9276913c537309e341bc9c8639190b11f2"
+                 806e129d8588d2b4f37dfeb3d11d833efdaa28f206feaef5881d07a7ceb47465"
             )
             .join(key)
         );
