@@ -6,6 +6,7 @@ use nautilus_common::{
     clock::{Clock, VirtualClock},
     timer::{TimeEvent, TimeEventCallback},
 };
+use nautilus_core::UUID4;
 use nautilus_indicators::average::MovingAverageType;
 use nautilus_model::{
     data::NautilusDataType,
@@ -765,10 +766,63 @@ fn a_target_whose_size_at_the_reference_stake_rounds_to_none_is_none() {
     assert_eq!(
         set,
         Err(NoTarget::NoSize {
+            instrument_id: InstrumentId::from(GOLD),
             side: Side::Long,
-            one_r: Decimal::from(3)
+            one_r: Decimal::from(3),
+            stake: Stake::new(risk()),
+            balance: Money::from("100 USD"),
         })
     );
+}
+
+/// Fails a run with a denial of the order `D7-L-E` at 00:00:02, and with a size of none at the
+/// decision of 00:00:00.000000001 on a dataset balance of 100 USD, in the order given; returns the
+/// run's failure (`SettledRows::take`).
+fn failed_by(denied_first: bool) -> String {
+    let mut probe = Probe::holding(Some(gold()));
+    probe.quoted_at(InstrumentId::from(GOLD), "4001.50", "4001.70");
+    let config = of(wide_take_profit());
+    let targets = Targets::new(
+        config.clone(),
+        rule(),
+        &reading_its_quotes(&config),
+        &holding("100 USD"),
+    )
+    .unwrap();
+    let rows = SettledRows::default();
+    let denied = OrderDenied::new(
+        TraderId::from("HELIX-001"),
+        StrategyId::from("S-001"),
+        InstrumentId::from(GOLD),
+        ClientOrderId::from("D7-L-E"),
+        Ustr::from("QUANTITY_BELOW_MINIMUM"),
+        UUID4::new(),
+        UnixNanos::from(2_000_000_000),
+        UnixNanos::from(2_000_000_000),
+    );
+
+    if denied_first {
+        targets.on_order_denied(&probe, &denied, &rows);
+    }
+    targets.open(&mut probe, decision(), &rows).unwrap();
+    if !denied_first {
+        targets.on_order_denied(&probe, &denied, &rows);
+    }
+    format!("{:#}", rows.take().unwrap_err())
+}
+
+#[rstest]
+#[case::a_denial_then_a_size_of_none(true, "D7-L-E", "00:00:00.000000001")]
+#[case::a_size_of_none_then_a_denial(false, "00:00:00.000000001", "D7-L-E")]
+fn a_dataset_run_failed_twice_reports_its_first_failure(
+    #[case] denied_first: bool,
+    #[case] first: &str,
+    #[case] second: &str,
+) {
+    let failure = failed_by(denied_first);
+
+    assert!(failure.contains(first), "{first}: {failure}");
+    assert!(!failure.contains(second), "{second}: {failure}");
 }
 
 /// A dataset run sends each side at the reference stake of the dataset balance, whatever the
@@ -779,7 +833,9 @@ fn a_dataset_run_sends_each_side_at_the_size_its_row_is_priced_at() {
     probe.quoted(InstrumentId::from(AUD), "0.70000");
     let targets = targets(on_aud(in_bps(20, 10)));
 
-    targets.open(&mut probe, decision()).unwrap();
+    targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap();
 
     for entry in ["D0-L-E", "D0-S-E"] {
         let order = probe.cache().order(&ClientOrderId::from(entry)).unwrap();
@@ -879,6 +935,7 @@ fn a_decision_with_no_rate_of_the_dataset_balance_sets_no_target() {
     assert_eq!(
         set,
         Err(NoTarget::NoRate {
+            instrument_id: InstrumentId::from(AUD),
             balance: Money::from("100000 EUR"),
             pnl: Currency::USD(),
             rates: config.conversions.rates(),
@@ -1232,7 +1289,7 @@ fn a_target_with_no_price_to_set_it_from_says_so(#[case] spec: Target) {
 
     let set = warmed(setter(&of(spec)), &gold_bar()).at(&probe).unwrap();
 
-    assert_eq!(set, Err(NoTarget::NoPrice));
+    assert_eq!(set, Err(NoTarget::NoPrice(InstrumentId::from(GOLD))));
 }
 
 fn symmetric() -> TargetConfig {
@@ -1400,7 +1457,13 @@ fn a_target_with_an_exit_on_the_price_says_so_and_names_the_price() {
 
     let set = setter(&on_aud(tight_stop())).at(&probe).unwrap();
 
-    assert_eq!(set, Err(NoTarget::ExitOnPrice(Price::from("0.07000"))));
+    assert_eq!(
+        set,
+        Err(NoTarget::ExitOnPrice {
+            instrument_id: InstrumentId::from(AUD),
+            reference: Price::from("0.07000"),
+        })
+    );
 }
 
 /// Only an instrument seen to be inverse is refused. One missing from the cache is an error at each
@@ -1419,7 +1482,9 @@ fn a_stop_with_no_worth_at_a_decision_is_an_error_before_any_order() {
     probe.quoted(instrument.id(), "100000.00000");
     let targets = targets(trading(in_bps(20, 10), instrument.id()));
 
-    let err = targets.open(&mut probe, decision()).unwrap_err();
+    let err = targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap_err();
 
     assert!(format!("{err:#}").contains("inverse"), "{err:#}");
     assert_eq!(probe.orders(), Vec::<String>::new());
@@ -1436,12 +1501,16 @@ fn a_time_only_target_missing_its_instrument_errs_before_any_order() {
         .on_bar(&quarter(AUD, ["0.70000", "0.70050", "0.69950", "0.70000"]))
         .unwrap();
 
-    let err = targets.open(&mut probe, decision()).unwrap_err();
+    let err = targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap_err();
 
     assert!(format!("{err:#}").contains(AUD), "{err:#}");
     assert_eq!(probe.orders(), Vec::<String>::new());
     probe.cache_rc().borrow_mut().add_instrument(aud()).unwrap();
-    targets.open(&mut probe, decision()).unwrap();
+    targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap();
     assert_eq!(probe.orders(), ["D0-L-E", "D0-S-E"]);
 }
 
@@ -1599,13 +1668,19 @@ fn a_decision_with_no_price_takes_a_number_and_one_with_an_exit_on_the_price_non
     let aud = InstrumentId::from(AUD);
     let targets = targets(on_aud(tight_stop()));
 
-    targets.open(&mut probe, decision()).unwrap();
+    targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap();
     assert_eq!(probe.orders(), Vec::<String>::new());
     probe.quoted(aud, "0.07000");
-    targets.open(&mut probe, decision()).unwrap();
+    targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap();
     assert_eq!(probe.orders(), Vec::<String>::new());
     probe.quoted(aud, "0.70000");
-    targets.open(&mut probe, decision()).unwrap();
+    targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap();
 
     assert_eq!(
         probe.orders(),

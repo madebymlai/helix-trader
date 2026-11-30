@@ -35,8 +35,12 @@ series = [
     "OG4",
   ], expiries = 2 },
 ]
-# Enough for the flow's day and the target's ATR.
-warmup = "48h"
+# In calendar time, as Model EMA's: 14 days hold about 230 of gold's hourly
+# bars across its weekend closure, enough for the target's 14-bar ATR to
+# forget where a replay started, a holiday weekend included, and well over
+# the flow's day. A live start requests 14 days of trades of each option of
+# the set and each future it sits on.
+warmup = "336h"
 
 # The option flow, the model's one feature: over the last day of option
 # trades, each one's premium (its price times its size times the option's
@@ -56,7 +60,7 @@ target = { bracket = { take_profit = { atr = 2.0 }, stop = { atr = 1.0 }, atr = 
 # LSE stores CME options' trades from mid-2025 only, so the models are
 # retrained weekly on the last 120 days, the last 30 the calibration slice.
 retrain = "168h"
-dataset = { commission = { rate = "0.00003" }, balance = "10000 USD" }
+dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
 
 [model.primary]
 label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }

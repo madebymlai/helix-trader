@@ -60,8 +60,9 @@
 //! - Its entry has not filled by its time limit.
 //! - Its positions are open at the stop.
 //!
-//! An unsettled decision is logged and gets no row. An order that the risk engine denies fails the
-//! run (`on_order_denied`). A stake the balance cannot carry is the config's fault, and a missing
+//! An unsettled decision is logged and gets no row. An order that the risk engine denies
+//! (`on_order_denied`), or a side whose reference size rounds to none (`NoTarget::NoSize`, in
+//! `open`), fails the run. A stake the balance cannot carry is the config's fault, and a missing
 //! row would bias the training.
 //!
 //! `TargetSetter::at` sets a target for a dataset run and a trading strategy alike. A unit and a
@@ -406,7 +407,8 @@ pub enum PayoffFeature {
     EntryCost,
 }
 
-/// Why a decision sets no target (`TargetSetter::at`).
+/// Why a decision sets no target (`TargetSetter::at`). It displays its cause whole, for each caller
+/// to frame by its own policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoTarget {
     /// The target's ATR on bars of this type is not yet initialized.
@@ -414,19 +416,71 @@ pub enum NoTarget {
     /// The target's ATR on bars of this type is nought.
     FlatAtr(BarType),
     /// The instrument has no price yet to set it from.
-    NoPrice,
-    /// An exit is on the decision's price, this one.
-    ExitOnPrice(Price),
+    NoPrice(InstrumentId),
+    /// An exit is on the decision's price, `reference`.
+    ExitOnPrice {
+        instrument_id: InstrumentId,
+        reference: Price,
+    },
     /// The dataset balance has no rate into `pnl`, the instrument's P&L currency, at `rates`.
     /// Either no pair reaches it or none is cached yet (`Rates::convert`).
     NoRate {
+        instrument_id: InstrumentId,
         balance: Money,
         pnl: Currency,
         rates: Rates,
     },
-    /// The reference stake buys none of the instrument on this side. Its one R is worth more than
-    /// the stake on its size increment.
-    NoSize { side: Side, one_r: Decimal },
+    /// The reference stake of the dataset balance buys none of the instrument on this side. Its
+    /// one R is worth more than the stake on its size increment.
+    NoSize {
+        instrument_id: InstrumentId,
+        side: Side,
+        one_r: Decimal,
+        stake: Stake,
+        balance: Money,
+    },
+}
+
+impl Display for NoTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ColdAtr(bar_type) => write!(f, "the ATR of {bar_type} is not initialized"),
+            Self::FlatAtr(bar_type) => write!(f, "the ATR of {bar_type} is nought"),
+            Self::NoPrice(instrument_id) => {
+                write!(f, "no price of {instrument_id} to set its targets from")
+            }
+            Self::ExitOnPrice {
+                instrument_id,
+                reference,
+            } => write!(
+                f,
+                "an exit of the target is on the price {reference} of {instrument_id}"
+            ),
+            Self::NoRate {
+                instrument_id,
+                balance,
+                pnl,
+                rates,
+            } => write!(
+                f,
+                "the dataset balance {balance} has no rate into {pnl}, the currency of the P&L \
+                 of {instrument_id}, at {rates}"
+            ),
+            Self::NoSize {
+                instrument_id,
+                side,
+                one_r,
+                stake,
+                balance,
+            } => write!(
+                f,
+                "at the reference stake of {stake} of the dataset balance {balance}, the {} of \
+                 {instrument_id} rounds down to zero, its one R of {one_r} worth more than the \
+                 stake on its size increment",
+                side.name()
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1095,14 +1149,19 @@ impl TargetSetter {
             .with_context(|| format!("instrument {instrument_id} not in cache"))?;
         self.ensure_payable(&instrument)?;
         let Some(quote) = EntryQuote::last(&cache, &instrument_id) else {
-            return Ok(Err(NoTarget::NoPrice));
+            return Ok(Err(NoTarget::NoPrice(instrument_id)));
         };
         let reference = quote.reference;
         let exits = match self.spec.bracket {
             None => None,
             Some(bracket) => match exits(bracket, &instrument, reference.as_decimal(), atr)? {
                 Some(exits) => Some(exits),
-                None => return Ok(Err(NoTarget::ExitOnPrice(reference))),
+                None => {
+                    return Ok(Err(NoTarget::ExitOnPrice {
+                        instrument_id,
+                        reference,
+                    }));
+                }
             },
         };
         let pnl = instrument.cost_currency();
@@ -1111,6 +1170,7 @@ impl TargetSetter {
             .convert(&strategy.cache_ref(), [self.balance], pnl)?;
         let Some(equity) = converted else {
             return Ok(Err(NoTarget::NoRate {
+                instrument_id,
                 balance: self.balance,
                 pnl,
                 rates: self.rates,
@@ -1136,7 +1196,13 @@ impl TargetSetter {
             let trade = target.trade(instrument_id, side);
             let quantity = trade.size(&instrument, self.stake, equity)?;
             if quantity.is_zero() {
-                return Ok(Err(NoTarget::NoSize { side, one_r }));
+                return Ok(Err(NoTarget::NoSize {
+                    instrument_id,
+                    side,
+                    one_r,
+                    stake: self.stake,
+                    balance: self.balance,
+                }));
             }
             target.unit = trade.risk(&instrument, quantity)?;
             target.payoff =
@@ -1411,8 +1477,10 @@ impl Targets {
 
     /// Opens the target for the decision in `row`, with its orders and time alert.
     ///
-    /// With no price yet, the decision is unsettled and takes a number. With any other `NoTarget`,
-    /// it takes none.
+    /// With no price yet, the decision is unsettled and takes a number. A side whose reference size
+    /// rounds to none fails the run in `rows`, as a denial does (`on_order_denied`): the stake is
+    /// the config's fault. With any other `NoTarget`, a state of the market or the data, the
+    /// decision takes no number and the run goes on.
     ///
     /// # Errors
     ///
@@ -1420,12 +1488,16 @@ impl Targets {
     /// - The setter fails (`TargetSetter::at`), before any order.
     /// - The instrument is not in the cache, or Nautilus refuses an order or an alert while the
     ///   orders are sent. This unsettles the decision.
-    pub fn open<S>(&self, strategy: &mut S, row: FeatureRow) -> anyhow::Result<()>
+    pub fn open<S>(
+        &self,
+        strategy: &mut S,
+        row: FeatureRow,
+        rows: &SettledRows,
+    ) -> anyhow::Result<()>
     where
         S: Strategy + StrategyNative + DataActor + DataActorNative,
     {
         let time = row.ts_event.to_rfc3339();
-        let instrument_id = self.config.instrument_id;
         let next_decision = || {
             let mut state = self.state.borrow_mut();
             state.next += 1;
@@ -1433,51 +1505,31 @@ impl Targets {
         };
         let targets = match self.setter.at(&*strategy)? {
             Ok(targets) => targets,
-            Err(NoTarget::ColdAtr(bar_type)) => {
-                log::debug!(
-                    "decision at {time}: the ATR of {bar_type} is not initialized; no targets"
-                );
-                return Ok(());
-            }
-            Err(NoTarget::FlatAtr(bar_type)) => {
-                log::debug!("decision at {time}: the ATR of {bar_type} is nought; no targets");
-                return Ok(());
-            }
-            Err(NoTarget::NoPrice) => {
+            Err(none @ NoTarget::NoPrice(_)) => {
                 let decision = next_decision();
-                log::error!(
-                    "decision {decision} at {time}: no price of {instrument_id} to set its \
-                     targets from; unsettled"
+                log::error!("decision {decision} at {time}: {none}; unsettled");
+                return Ok(());
+            }
+            Err(none @ NoTarget::NoSize { .. }) => {
+                fail_run(
+                    strategy,
+                    rows,
+                    format!(
+                        "decision at {time}: {none}; a size of none fails the run, its \
+                         decision's row missing otherwise: raise [model] dataset.balance or \
+                         [trade] risk"
+                    ),
                 );
                 return Ok(());
             }
-            Err(NoTarget::ExitOnPrice(reference)) => {
-                log::debug!(
-                    "decision at {time}: an exit of the target is on the price {reference} of \
-                     {instrument_id}; no targets"
-                );
+            Err(none @ NoTarget::NoRate { .. }) => {
+                log::warn!("decision at {time}: {none}; no targets");
                 return Ok(());
             }
-            Err(NoTarget::NoRate {
-                balance,
-                pnl,
-                rates,
-            }) => {
-                log::warn!(
-                    "decision at {time}: the dataset balance {balance} has no rate into {pnl}, \
-                     the currency of the P&L of {instrument_id}, at {rates}; no targets"
-                );
-                return Ok(());
-            }
-            Err(NoTarget::NoSize { side, one_r }) => {
-                log::warn!(
-                    "decision at {time}: at the reference stake of {} of {}, the {} of \
-                     {instrument_id} rounds down to zero, its one R of {one_r} worth more on its \
-                     size increment; no targets",
-                    self.setter.stake,
-                    self.setter.balance,
-                    side.name()
-                );
+            Err(
+                none @ (NoTarget::ColdAtr(_) | NoTarget::FlatAtr(_) | NoTarget::ExitOnPrice { .. }),
+            ) => {
+                log::debug!("decision at {time}: {none}; no targets");
                 return Ok(());
             }
         };
@@ -1552,9 +1604,7 @@ impl Targets {
             self.setter.stake,
             self.setter.balance
         );
-        log::error!("{denial}");
-        strategy.shutdown_system(Some(denial.clone()));
-        rows.fail(denial);
+        fail_run(strategy, rows, denial);
     }
 
     /// Unsettles the decision when the venue rejects a target's order.
@@ -1657,6 +1707,17 @@ impl Targets {
             );
         }
     }
+}
+
+/// Fails the dataset run of `strategy` with `failure`: records it in `rows` and shuts the system
+/// down, which stops Nautilus' backtest.
+fn fail_run<S>(strategy: &S, rows: &SettledRows, failure: String)
+where
+    S: DataActor + DataActorNative,
+{
+    log::error!("{failure}");
+    strategy.shutdown_system(Some(failure.clone()));
+    rows.fail(failure);
 }
 
 impl Debug for Targets {

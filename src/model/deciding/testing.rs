@@ -307,7 +307,9 @@ pub(crate) fn meta_baseline(
     config: &ModelConfig,
     tenths: usize,
 ) -> StoredModel {
-    let names = features.level(Level::Meta).meta_names();
+    let names = features
+        .level(Level::Meta)
+        .meta_names(&config.target.payoff_names());
     let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![r(tenths)]).unwrap();
     let mut meta = baseline_for(features, config, Side::Long, tenths);
     meta.manifest.side = None;

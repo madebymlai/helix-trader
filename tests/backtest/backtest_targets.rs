@@ -8,7 +8,7 @@
 //! - The probe subscribes to the ATR's hourly bars as a model handle does
 //!   (`Targets::atr_bar_type`, `strategy::subscriptions`).
 //! - Deciding on LAST bars built from the trades alone is deciding on the trades.
-//! - A denied order fails the run with its reason.
+//! - A denied order, or a side whose reference size rounds to none, fails the run with its reason.
 //! - A dataset run settles the rows a backtest does, net of the run's commission.
 //!
 //! The gold scenarios share `hand_worked_quotes` on IC's gold (`common::ic`) at 4000.00/4000.20,
@@ -128,8 +128,8 @@ struct Record {
     filled: Vec<String>,
     commissions: Vec<Money>,
     rejected: Vec<String>,
-    /// Records the denial that failed the run (`Targets::on_order_denied`).
-    denial: Option<String>,
+    /// Records the first failure of the run (`SettledRows::take`).
+    failure: Option<String>,
 }
 
 #[derive(Debug)]
@@ -289,7 +289,8 @@ impl DataActor for TargetProbe {
             let rule = DecisionRule::Every(self.every);
             if let Some(row) = decide::decide(self, event, &self.features, rule, instrument_id) {
                 self.record.borrow_mut().decisions += 1;
-                Rc::clone(&self.targets).open(self, row)?;
+                let settled = self.settled.clone();
+                Rc::clone(&self.targets).open(self, row, &settled)?;
             }
             return Ok(());
         }
@@ -303,7 +304,7 @@ impl DataActor for TargetProbe {
             .cache()
             .orders_closed(None, None, None, None, None)
             .len();
-        record.denial = self.settled.take().err().map(|e| format!("{e:#}"));
+        record.failure = self.settled.take().err().map(|e| format!("{e:#}"));
         drop(record);
         self.targets.on_stop();
         Ok(())
@@ -750,7 +751,7 @@ fn a_dataset_run_locks_no_margin_so_a_size_beyond_its_balance_settles() {
     backtest.run_dataset(probe).unwrap();
 
     let record = record.borrow();
-    assert_eq!(record.denial, None);
+    assert_eq!(record.failure, None);
     let units: Vec<(UnixNanos, Money, Money)> = record
         .rows
         .iter()
@@ -793,7 +794,7 @@ fn a_dataset_runs_account_keeps_its_balance_whatever_its_trades_lose() {
     backtest.run_dataset(probe).unwrap();
 
     let record = record.borrow();
-    assert_eq!(record.denial, None);
+    assert_eq!(record.failure, None);
     let settled_at: Vec<UnixNanos> = record.rows.iter().map(|row| row.settled_at).collect();
     assert_eq!(
         settled_at,
@@ -822,13 +823,76 @@ fn a_size_below_the_instruments_minimum_fails_the_dataset_run_and_stops_it() {
     backtest.run_dataset(probe).unwrap();
 
     let record = record.borrow();
-    let err = record.denial.clone().unwrap_or_default();
+    let err = record.failure.clone().unwrap_or_default();
     assert!(
         err.contains("D0-L-E") && err.contains("QUANTITY_BELOW_MINIMUM"),
         "{err}"
     );
     assert_eq!(record.decisions, 1);
     assert_eq!(record.rows, []);
+}
+
+/// The stake of 2 USD buys two thirds of an ounce on a stop worth 3 USD an ounce, which gold's
+/// whole ounces round down to none.
+#[rstest]
+fn a_side_whose_reference_size_rounds_to_none_fails_the_dataset_run_and_stops_it() {
+    let (from, to) = (ic::at("08:00:00"), ic::at("13:00:00"));
+    let catalog = ic::catalog_of(hand_worked_quotes(), from, to);
+    let source = Source::Quotes(InstrumentId::from(ic::INSTRUMENT_ID));
+    let backtest = gold_backtest(catalog.path().to_path_buf());
+    let (probe, record) = TargetProbe::new(
+        source,
+        bracket(ic::INSTRUMENT_ID, risking("2"), Decimal::new(75, 1)),
+        &backtest,
+    );
+
+    backtest.run_dataset(probe).unwrap();
+
+    let record = record.borrow();
+    let err = record.failure.clone().unwrap_or_default();
+    for named in [
+        "2026-10-21T09:00:00.010",
+        "long",
+        "0.00002%",
+        "10000000",
+        "3.00",
+        "dataset.balance",
+    ] {
+        assert!(err.contains(named), "{named}: {err}");
+    }
+    assert_eq!(record.decisions, 1);
+    assert_eq!(record.rows, []);
+    assert!(record.fills.is_empty(), "{:?}", record.fills);
+}
+
+/// The ATR of 2 hourly bars has one bar at 09:00, so that decision opens no target, and the 10:00
+/// decision settles at its time limit.
+#[rstest]
+fn a_decision_on_a_cold_atr_leaves_no_row_and_the_dataset_run_goes_on() {
+    let (from, to) = (ic::at("08:00:00"), ic::at("13:00:00"));
+    let catalog = ic::catalog_of(hand_worked_quotes(), from, to);
+    let source = Source::Quotes(InstrumentId::from(ic::INSTRUMENT_ID));
+    let backtest = Backtest {
+        end: ic::at("10:50:00"),
+        ..gold_backtest(catalog.path().to_path_buf())
+    };
+    let (probe, record) = TargetProbe::new(
+        source,
+        time_only(ic::INSTRUMENT_ID, risking("3")),
+        &backtest,
+    );
+
+    backtest.run_dataset(probe).unwrap();
+
+    let record = record.borrow();
+    let decided: Vec<UnixNanos> = record
+        .rows
+        .iter()
+        .map(|row| row.decision.ts_event)
+        .collect();
+    assert_eq!(record.failure, None);
+    assert_eq!(record.decisions, 2);
+    assert_eq!(decided, [decision(ic::at("10:00:00"), 4000.10).ts_event]);
 }
 
 const BTC: &str = "BTC-USDT-SWAP.OKX";

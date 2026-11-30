@@ -27,9 +27,14 @@ series = [
   { data = "bars", instrument_id = "EURUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
 ]
 # How far back a live node's warmup request goes at start, and a dataset
-# build's lead-in: enough for the slow average's 30 bars and the target's
-# ATR.
-warmup = "72h"
+# build's lead-in, in calendar time: it counts no bars, so it must cover the
+# bars a weekend or holiday closure leaves out. 14 days hold about 230 of
+# gold's hourly bars (23 hours a day, 5 days a week), 7.7 times the slow
+# average's 30 and still over 5 times across a holiday weekend, so the
+# averages and the target's ATR forget where a replay started. It costs a
+# live start 14 days of each series' history, 15 requests of 23 hours, and
+# each dataset build 14 days of replay before its first missing day.
+warmup = "336h"
 
 # The model's two averages of each bars series' closes, each a Nautilus
 # ExponentialMovingAverage by its constructor's arguments, as the EMA
@@ -80,7 +85,11 @@ retrain = "168h"
 # backtest and live all read the one store of this config,
 # whatever a backtest's own --commission and --balance: changing either
 # retrains the model. IC's Raw account charges 30 USD per million a side.
-dataset = { commission = { rate = "0.00003" }, balance = "10000 USD" }
+# Gold trades in whole ounces, so the reference stake of 500 USD covers a
+# one R up to 500 USD an ounce: a smaller stake rounds a volatile hour's size
+# to none, which fails the build. The commission is a rate, so a row's R is
+# the same at any size within the quote's.
+dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
 
 # The primary level of models, which decides first. Its label is what it
 # learns, with the rule it decides by: each side's net R, and a margin per

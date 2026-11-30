@@ -619,7 +619,8 @@ impl DatasetRun {
     /// Returns an error if:
     /// - The strategy cannot be built.
     /// - The run fails.
-    /// - A target's order was denied (`SettledRows::take`).
+    /// - A target's order was denied, or a side's reference size rounds to none
+    ///   (`SettledRows::take`).
     fn replay<S: ModelStrategy>(
         &self,
         config: &StandardConfig<S::Params>,

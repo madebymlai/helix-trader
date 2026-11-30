@@ -40,12 +40,12 @@
 //! replay ends that far past the end of the day. Days without rows, such as a weekend or cold
 //! features, go in the file of the day with rows before them, or of the first day after. Nautilus
 //! writes no file without rows, so such a day would stay missing and be replayed by every build.
-//! All decisions of a filed day have settled or been dropped for a reason of their own: a denial,
-//! a rejection, or an entry unfilled by its time. The time close is a market order. It fills at
-//! its time on the last quote of the venue, even with no quote since, as over a weekend. At a
-//! latency it fills on the first quote after it arrives. If none comes, it fills on the last
-//! quote at the next timer of the run, within the delay the replay runs past the day. So every
-//! build that replays a day stores it the same.
+//! All decisions of a filed day have settled or been dropped for a reason of their own: a
+//! rejection, or an entry unfilled by its time. A denial or a reference size of none fails the run
+//! instead. The time close is a market order. It fills at its time on the last quote of the venue,
+//! even with no quote since, as over a weekend. At a latency it fills on the first quote after it
+//! arrives. If none comes, it fills on the last quote at the next timer of the run, within the
+//! delay the replay runs past the day. So every build that replays a day stores it the same.
 //!
 //! A train at a time sees only what was settled then. `settled` replays the days it lacks to that
 //! time and no further, as `build` does. It files the days the replay settled. It takes the rows
@@ -101,7 +101,7 @@ use crate::{
 /// that code makes something else of the same data and config, a Nautilus pin bump included. The
 /// golden rows (`tests/backtest/backtest_golden_rows.rs`) fail on a change of their rows made
 /// without a bump. A change that reaches none of them is bumped all the same.
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 
 const FEATURE_NAMES: &str = "feature_names";
 
@@ -1421,7 +1421,7 @@ mod tests {
 
         assert_eq!(
             dataset.identifier(),
-            "DATASET-001-ab9b41c6e0542886327266ccb579445ab4421daf1479086cd77f6390b95c6a6a"
+            "DATASET-001-8db342681da30e16e4f6c67149411f4dae3998d1adb42667b9ae8c0d32f3079e"
         );
     }
 

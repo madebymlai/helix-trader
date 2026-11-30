@@ -407,7 +407,7 @@ series = [
   {{ data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = {{ step = 1, aggregation = "HOUR", price_type = "MID" }} }},
   {{ data = "trades", option_underlying = "GC.GLBX", products = {products}, expiries = 2 }},
 ]
-warmup = "48h"
+warmup = "336h"
 
 [indicators.flow]
 window = "24h"
@@ -420,7 +420,7 @@ risk = "0.5%"
 decision = {{ every = "1h" }}
 target = {{ limit = "30m", atr = {{ period = 1 }} }}
 retrain = "24h"
-dataset = {{ commission = {{ rate = "0.00003" }}, balance = "10000 USD" }}
+dataset = {{ commission = {{ rate = "0.00003" }}, balance = "100000 USD" }}
 
 [model.primary]
 window = "48h"

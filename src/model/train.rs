@@ -1454,7 +1454,9 @@ mod tests {
             .collect();
         let meta = config.levels.meta.as_ref().map(|_| {
             StoredLevel::One(Box::new(baseline(
-                features().level(Level::Meta).meta_names(),
+                features()
+                    .level(Level::Meta)
+                    .meta_names(&config.target.payoff_names()),
                 None,
                 0.0,
             )))
@@ -1564,7 +1566,12 @@ mod tests {
         let meta = meta_of_the_eighth(&models);
         assert_eq!(
             meta.manifest.feature_names,
-            ["mid_0", "picked_side", "level", "side_call"]
+            [
+                &["mid_0"][..],
+                &PAYOFF,
+                &["picked_side", "level", "side_call"]
+            ]
+            .concat()
         );
         assert_eq!(meta.manifest.side, None);
         let line = meta.manifest.calibration.unwrap();
@@ -1579,18 +1586,24 @@ mod tests {
         let [(first, at_first), (second, at_second)] = probes[..] else {
             panic!("{probes:?}");
         };
+        let short_payoff = [1.3, 1.2, 0.08];
         assert_eq!(
-            (first[0], first[1], first[3], at_first),
-            (0.55, -1.0, 0.0, 0.55)
+            (first[0], &first[1..4], first[4], first[6], at_first),
+            (0.55, &short_payoff[..], -1.0, 0.0, 0.55)
         );
-        close(first[2], 0.575);
+        close(first[5], 0.575);
         assert_eq!(
-            (second[0], second[1], second[3], at_second),
-            (0.65, -1.0, 0.0, 0.65)
+            (second[0], &second[1..4], second[4], second[6], at_second),
+            (0.65, &short_payoff[..], -1.0, 0.0, 0.65)
         );
-        close(second[2], 0.725);
+        close(second[5], 0.725);
         let model = LearnerConfig::Fake {}.load(&meta.model).unwrap();
-        assert_eq!(model.predict(&[f64::NAN, -1.0, 0.6, 0.0]).unwrap(), 0.25);
+        assert_eq!(
+            model
+                .predict(&[f64::NAN, 1.3, 1.2, 0.08, -1.0, 0.6, 0.0])
+                .unwrap(),
+            0.25
+        );
     }
 
     /// `mid_0`, which both levels read, then `mid_1` as `declared`.
@@ -1665,14 +1678,19 @@ mod tests {
         }
         assert_eq!(
             meta.manifest.feature_names,
-            ["mid_0", "mid_1", "picked_side", "level", "side_call"]
+            [
+                &["mid_0", "mid_1"][..],
+                &PAYOFF,
+                &["picked_side", "level", "side_call"]
+            ]
+            .concat()
         );
         let probes: Vec<[f64; 3]> = probe_rows(&meta)
             .iter()
-            .map(|row| [row[0], row[1], row[2]])
+            .map(|row| [row[0], row[1], row[5]])
             .collect();
         assert_eq!(probes, [[0.55, 9.0, -1.0], [0.65, 9.0, -1.0]]);
-        assert!(probe_rows(&meta).iter().all(|row| row.len() == 5));
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 8));
     }
 
     #[rstest]
@@ -1689,14 +1707,19 @@ mod tests {
         }
         assert_eq!(
             meta.manifest.feature_names,
-            ["mid_0", "picked_side", "level", "side_call"]
+            [
+                &["mid_0"][..],
+                &PAYOFF,
+                &["picked_side", "level", "side_call"]
+            ]
+            .concat()
         );
         let probes: Vec<[f64; 2]> = probe_rows(&meta)
             .iter()
-            .map(|row| [row[0], row[1]])
+            .map(|row| [row[0], row[4]])
             .collect();
         assert_eq!(probes, [[0.55, -1.0], [0.65, -1.0]]);
-        assert!(probe_rows(&meta).iter().all(|row| row.len() == 4));
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 7));
     }
 
     #[rstest]
@@ -1898,10 +1921,17 @@ mod tests {
         let [first, second] = probes[..] else {
             panic!("{probes:?}");
         };
-        assert_eq!((first[0], first[1], first[3]), (0.55, 1.0, 0.0));
-        close(first[2], 0.575);
-        assert_eq!((second[0], second[1], second[3]), (0.65, 1.0, 0.0));
-        close(second[2], 0.725);
+        let long_payoff = [1.4, 1.1, 0.07];
+        assert_eq!(
+            (first[0], &first[1..4], first[4], first[6]),
+            (0.55, &long_payoff[..], 1.0, 0.0)
+        );
+        close(first[5], 0.575);
+        assert_eq!(
+            (second[0], &second[1..4], second[4], second[6]),
+            (0.65, &long_payoff[..], 1.0, 0.0)
+        );
+        close(second[5], 0.725);
     }
 
     #[rstest]
@@ -1911,7 +1941,9 @@ mod tests {
                 margin: Margin::Single(R::new(0.5)),
             }),
             features: features().level(Level::Meta),
-            feature_names: features().level(Level::Meta).meta_names(),
+            feature_names: features()
+                .level(Level::Meta)
+                .meta_names(&config().target.payoff_names()),
             calibration: SignedDuration::from_hours(12),
             min_rows: 1,
             learner: LearnerConfig::Fake {},
@@ -1920,7 +1952,7 @@ mod tests {
             Example::on(
                 &DatasetRow::of(&row_of(time, vec![p], (true, true), hour())),
                 Side::Short,
-                vec![p, -1.0, 0.65, 0.0],
+                vec![p, 1.3, 1.2, 0.08, -1.0, 0.65, 0.0],
             )
         };
         let examples = vec![
