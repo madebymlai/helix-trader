@@ -27,9 +27,14 @@ series = [
   { data = "bars", instrument_id = "EURUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
 ]
 # How far back a live node's warmup request goes at start, and a dataset
-# build's lead-in: enough for the slow average's 30 bars and the target's
-# ATR.
-warmup = "72h"
+# build's lead-in, in calendar time: it counts no bars, so it must cover the
+# bars a weekend or holiday closure leaves out. 14 days hold about 230 of
+# gold's hourly bars (23 hours a day, 5 days a week), 7.7 times the slow
+# average's 30 and still over 5 times across a holiday weekend, so the
+# averages and the target's ATR forget where a replay started. It costs a
+# live start 14 days of each series' history, 15 requests of 23 hours, and
+# each dataset build 14 days of replay before its first missing day.
+warmup = "336h"
 
 # The model's two averages of each bars series' closes, each a Nautilus
 # ExponentialMovingAverage by its constructor's arguments, as the EMA

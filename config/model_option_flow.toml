@@ -35,8 +35,12 @@ series = [
     "OG4",
   ], expiries = 2 },
 ]
-# Enough for the flow's day and the target's ATR.
-warmup = "48h"
+# In calendar time, as Model EMA's: 14 days hold about 230 of gold's hourly
+# bars across its weekend closure, enough for the target's 14-bar ATR to
+# forget where a replay started, a holiday weekend included, and well over
+# the flow's day. A live start requests 14 days of trades of each option of
+# the set and each future it sits on.
+warmup = "336h"
 
 # The option flow, the model's one feature: over the last day of option
 # trades, each one's premium (its price times its size times the option's
