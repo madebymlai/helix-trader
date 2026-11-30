@@ -27,6 +27,8 @@ Released on TBD (UTC).
 - Changed `[model.meta]` to take a `label`; write `margin = "0.2R"` as `label = { net_r = { margin = "0.2R" } }`
 - Changed `[model] margins` to the primary's label's `margin`; write `label = { net_r = { margin = { long = "0.5R" } } }` in `[model.primary]`
 - Changed the store version to 13 and a model set to a directory per level, `primary/` and `meta/`; train again
+- Changed `Ksplit::fit` to take `calibration::Row`s, each with its span; pass each calibration row's `ts_event` and `settled_at`
+- Changed the store version to 14 for the calibration's shrunk slopes; train again
 - Changed `ModelConfig`, `StoredModelSet` and `ModelSet` to hold their levels in `Levels`, and replaced `MetaConfig` with `LevelConfig`; read each level there
 - Removed `MetaMargin`; a meta's margin is the `R` of its `label`'s `Margin::Single`, taken at `R::reached_by`
 - Renamed `Fits::sides`, `Reached::sides` and train's `Rows of the sides` to `primary`; match `Rows of the primary`
@@ -43,6 +45,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed the calibrated expected R overstating the trades that fire; each slope is shrunk toward nought by its overlap-aware standard error
 - Fixed a `GLBX` book deltas fill or warmup from LSE failing at its orders' first trade row; LSE's trade and fill rows give no delta
 - Fixed backtests dropping a fill's P&L when the account cannot book its commission's currency, now refused before the run, naming the pair that converts it
 - Fixed the backtest report listing a converted commission as `Commission outside PnL`; each cost is in the currency its account books it in
