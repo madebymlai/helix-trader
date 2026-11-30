@@ -1864,11 +1864,10 @@ fn a_side_models_row_is_its_levels_features_then_its_sides_payoff() {
 /// A bracket's payoff is its take-profit and stop in R, its spread and its commission, a time-only
 /// target's its spread and its commission.
 #[rstest]
-#[case::a_bracket(&["take_profit_r", "stop_loss_r", "spread_r", "commission_r"], 4)]
-#[case::a_time_only_target(&["spread_r", "commission_r"], 2)]
+#[case::a_bracket(&["take_profit_r", "stop_loss_r", "spread_r", "commission_r"])]
+#[case::a_time_only_target(&["spread_r", "commission_r"])]
 fn a_filtering_metas_names_are_its_levels_features_then_the_payoffs_then_the_picked_features(
     #[case] payoff_names: &[&str],
-    #[case] width: usize,
 ) {
     let meta = by_level().level(config::Level::Meta);
     let payoff_names: Vec<String> = payoff_names.iter().map(ToString::to_string).collect();
@@ -1887,7 +1886,6 @@ fn a_filtering_metas_names_are_its_levels_features_then_the_payoffs_then_the_pic
         ]
         .concat()
     );
-    assert_eq!(names.len(), 2 + width + 4);
 }
 
 /// A pick of level `C' = 0.25`. Two-sided, the side call is `D' = 0.5` towards the long, or

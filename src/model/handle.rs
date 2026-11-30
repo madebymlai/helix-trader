@@ -1296,24 +1296,7 @@ mod tests {
                 None
             )
         );
-    }
-
-    /// `expecting` replaces a trade's expected R, so a trade already tagged with `r` is itself
-    /// expecting `r`.
-    fn tagged(trade: Trade, r: f64) -> bool {
-        trade == trade.expecting(R::new(r))
-    }
-
-    #[rstest]
-    fn a_decision_without_a_meta_tags_its_trade_with_the_primarys_expected_r() {
-        let models = tempfile::tempdir().unwrap();
-        let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
-        let handle = sides_handle(&probe, models.path(), &config(), (Some(6), None));
-        started(&handle, &mut probe);
-
-        let decision = decide_now(&handle, &mut probe).unwrap().unwrap();
-
-        assert!(tagged(decision.trade(), 0.1), "{:?}", decision.trade());
+        assert_eq!(decision.trade(), unit_long().expecting(R::new(0.1)));
     }
 
     mod entry;
@@ -1666,6 +1649,22 @@ mod tests {
         hour_bar(
             "2026-10-22T12:00:00Z",
             ["0.70000", "0.70050", "0.69950", "0.70000"],
+        )
+    }
+
+    /// Returns the long of `config()`'s time-only target from the mid, 0.70000, once `started`.
+    /// Its one R is `unit_bar`'s ATR, the bar's range in f64, `0.70050 - 0.69950`, as a decimal: a
+    /// hair over 0.00100.
+    fn unit_long() -> Trade {
+        Trade::new(
+            InstrumentId::from(AUD),
+            OrderSide::Buy,
+            Price::from("0.70000"),
+            Decimal::try_from(0.700_50 - 0.699_50).unwrap(),
+            Exits {
+                bracket: None,
+                time_limit: Some(SignedDuration::from_hours(1)),
+            },
         )
     }
 
@@ -2426,6 +2425,8 @@ mod tests {
         .unwrap()
     }
 
+    /// The meta takes the long the primary expects 0.1R of, expecting 0.25R of it itself, and
+    /// tags its trade with its own expected R.
     #[rstest]
     fn a_meta_model_from_its_margin_takes_the_trade_of_the_side_picked() {
         let models = tempfile::tempdir().unwrap();
@@ -2452,19 +2453,7 @@ mod tests {
                 Some(R::new(0.25))
             )
         );
-    }
-
-    /// The meta takes the long the primary expects 0.1R of, expecting 0.25R of it itself.
-    #[rstest]
-    fn a_decision_a_meta_took_tags_its_trade_with_the_metas_expected_r() {
-        let models = tempfile::tempdir().unwrap();
-        let handle = meta_handle(models.path(), &with_meta(meta()), 8);
-        let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
-        started(&handle, &mut probe);
-
-        let decision = decide_now(&handle, &mut probe).unwrap().unwrap();
-
-        assert!(tagged(decision.trade(), 0.25), "{:?}", decision.trade());
+        assert_eq!(decision.trade(), unit_long().expecting(R::new(0.25)));
     }
 
     #[rstest]

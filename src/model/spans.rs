@@ -230,8 +230,13 @@ mod tests {
         assert_eq!(weights, [1.0, 0.5, 0.5, 0.5, 0.5, 1.0]);
     }
 
-    /// Five spans covering about 460 days, and one of a nanosecond late in them. Its sixth of a
-    /// nanosecond is below the running sum's rounding there, so its integral comes out nought.
+    /// Five spans `[0, 4e16]`, about 460 days, and one of a nanosecond at `3e16`. The sweep's
+    /// running sum is `3e16 / 5 = 6e15` at `3e16`, where an f64's spacing is 1, so the tiny span's
+    /// sixth of a nanosecond leaves it at `6e15`: the tiny span integrates to nought and is held
+    /// to the floor, `1/6`. `1e16 - 1` nanoseconds remain, which an f64 rounds to `1e16`, so the
+    /// sum ends at `6e15 + 1e16 / 5 = 8e15`, every term exact, and a long span holds `8e15 / 4e16`,
+    /// the f64 nearest `0.2`. Its exact uniqueness, `(4e16 - 1) / 5 + 1/6` over `4e16`, is `1/5 -
+    /// 1/1.2e18`, which rounds to that f64 too: the rounding costs the long spans nothing.
     #[rstest]
     fn a_span_lost_in_the_rounding_of_a_long_cover_keeps_a_uniqueness_in_bounds() {
         let mut ends = vec![(0, 40_000_000_000_000_000); 5];
@@ -239,7 +244,7 @@ mod tests {
 
         let weights = uniqueness(&spans(&ends));
 
-        assert!((1.0 / 6.0..=1.0).contains(&weights[5]), "{weights:?}");
+        assert_eq!(weights, [0.2, 0.2, 0.2, 0.2, 0.2, 1.0 / 6.0]);
     }
 
     /// 1m decisions with a 45m limit over one stretch: 91 spans hold `(91 + 44) / 45 = 3`
