@@ -2,9 +2,8 @@
 //! table routes. The data is gold's `Imbalance`s (`common::glbx`), stored by hand under
 //! `GOLD-IMBALANCE`, which keys no instrument, beside IC's gold (`common::ic`). The backtest
 //! replays the series by data type, each point at its time. It replays them to a strategy
-//! subscribed through `strategy::subscriptions`, and to a raw feature, which reads each from
-//! Nautilus' cache, where the data engine puts each before the strategy's handler runs. A run with
-//! nothing stored goes on.
+//! subscribed through `strategy::subscriptions`, and through it to a feature of the last value of
+//! the series (`LastValue`). A run with nothing stored goes on.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -13,6 +12,7 @@ use helix_trader::{
     model::features::FeatureSet,
     strategy::{
         Part, Series, StandardConfig, requirements::CustomSeries, subscriptions::Subscriptions,
+        warmup::CustomIndicator,
     },
     venues,
 };
@@ -193,23 +193,21 @@ impl DataActor for Featured {
         Ok(())
     }
 
-    fn on_data(&mut self, _data: &CustomData) -> anyhow::Result<()> {
+    fn on_data(&mut self, data: &CustomData) -> anyhow::Result<()> {
+        self.features.handle_custom(data);
         self.read.borrow_mut().push(self.features.values());
         Ok(())
     }
 }
 
 #[rstest]
-fn a_raw_feature_over_a_custom_series_of_the_catalog_s_reads_each_replayed_point() {
+fn a_feature_of_the_last_value_of_a_custom_series_of_the_catalog_s_reads_each_replayed_point() {
     let catalog = catalog();
     let backtest = backtest(&catalog);
 
     let read = std::thread::spawn(move || {
         let series = declared();
-        let features = FeatureSet::builder()
-            .custom(&series, "imbalance", value)
-            .build()
-            .unwrap();
+        let features = glbx::last_imbalance(&series);
         let read = Rc::new(RefCell::new(Vec::new()));
         let featured = Featured {
             core: core(),

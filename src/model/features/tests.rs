@@ -53,6 +53,7 @@ fn tables() -> IndicatorsConfig {
         book = {}
         failing = {}
         sequence = {}
+        level = {}
         "#,
     )
     .unwrap()
@@ -177,12 +178,21 @@ fn point(data_type: &DataType, level: f64) -> CustomData {
     )
 }
 
-fn read_level(data: &CustomData) -> f64 {
-    data.data
-        .as_any()
-        .downcast_ref::<Level>()
-        .map_or(f64::NAN, |level| level.level)
+/// Reads the level of a `Level` point.
+struct ReadLevel;
+
+impl ReadCustom for ReadLevel {
+    fn read(data: &CustomData) -> anyhow::Result<f64> {
+        data.data
+            .as_any()
+            .downcast_ref::<Level>()
+            .map(|level| level.level)
+            .ok_or_else(|| anyhow::anyhow!("no level: {}", data.data_type))
+    }
 }
+
+/// The last level of its custom series.
+const LEVEL: Declared<LastValueArgs<ReadLevel>> = Declared::new("level");
 
 #[rstest]
 fn a_table_feeding_one_feature_names_it_after_the_table() {
@@ -248,7 +258,7 @@ fn the_names_keep_the_order_of_their_declaration() {
 
     let features = FeatureSet::builder()
         .feature(&[Series::Bars(BarType::from(AUD_BARS))], TWO, &tables)
-        .custom(&level_series(AUD), "level", read_level)
+        .feature(&[custom(&level_series(AUD))], LEVEL, &tables)
         .feature(&[Series::quotes(id(AUD))], LAST, &tables)
         .build()
         .unwrap();
@@ -432,57 +442,24 @@ fn the_values_wait_for_every_feature() {
     assert!(ActorIndicator::initialized(&*features).unwrap());
 }
 
-/// Caches `data` the way Nautilus' data engine does before it runs the strategy's handlers.
-fn cached(probe: &Probe, data: CustomData) {
-    probe.cache_rc().borrow_mut().add_custom_data(data);
+fn last_level(series: &CustomSeries) -> Rc<FeatureSet> {
+    FeatureSet::builder()
+        .feature(&[custom(series)], LEVEL, &tables())
+        .build()
+        .unwrap()
 }
 
 #[rstest]
-fn a_raw_feature_reads_the_latest_point_of_its_data_type_in_the_cache() {
-    let mut probe = registered();
-    let features = FeatureSet::builder()
-        .custom(&level_series(AUD), "level", read_level)
-        .build()
-        .unwrap();
-    cached(&probe, level(AUD, 0.5));
+fn a_last_value_is_cold_until_a_point_of_its_series_then_reads_the_latest() {
+    let features = last_level(&levels("yields", "US10Y"));
 
-    let unregistered = features.values();
-    features.register(&mut probe);
-    let on_register = features.values();
-    cached(&probe, level(GBP, 9.0));
-    let after_gbp = features.values();
-    cached(&probe, level(AUD, 1.5));
-    cached(&probe, level(AUD, 2.5));
-
-    assert_eq!(unregistered, None);
-    assert_eq!(on_register, Some(vec![0.5]));
-    assert_eq!(after_gbp, Some(vec![0.5]));
-    assert_eq!(features.values(), Some(vec![2.5]));
-}
-
-#[rstest]
-fn a_raw_feature_of_a_custom_series_reads_the_latest_point_of_its_data_type_in_the_cache() {
-    let mut probe = registered();
-    let yields = levels("yields", "US10Y");
-    let features = FeatureSet::builder()
-        .custom(&yields, "yield", read_level)
-        .build()
-        .unwrap();
-    let of = |identifier: &str| {
-        let metadata = Params::new([("source".to_string(), serde_json::json!("yields"))].into());
-        DataType::new("Level", Some(metadata), Some(identifier.to_string()))
-    };
-
-    let unregistered = features.values();
-    features.register(&mut probe);
-    let on_register = features.values();
-    cached(&probe, point(&of("US2Y"), 9.0));
+    let cold = features.values();
+    features.handle_custom(&point(&yields_type("US2Y"), 9.0));
     let after_another = features.values();
-    cached(&probe, point(&of("US10Y"), 1.5));
-    cached(&probe, point(&of("US10Y"), 2.5));
+    features.handle_custom(&point(&yields_type("US10Y"), 1.5));
+    features.handle_custom(&point(&yields_type("US10Y"), 2.5));
 
-    assert_eq!(unregistered, None);
-    assert_eq!(on_register, None);
+    assert_eq!(cold, None);
     assert_eq!(after_another, None);
     assert_eq!(features.values(), Some(vec![2.5]));
 }
@@ -493,36 +470,39 @@ fn yields_type(identifier: &str) -> DataType {
 
 /// The feature registers at 23:00 on 2026-11-25, when GCZ26 stands for the root GC. It is then
 /// handed GC's roll into GCG27 at 00:00 UTC on 2026-11-26 (`rolls/README.md`).
-fn levels_across_the_roll(identifier: &str) -> [Option<Vec<f64>>; 3] {
+fn levels_across_the_roll(identifier: &str) -> [Option<Vec<f64>>; 4] {
     let start: jiff::Timestamp = "2026-11-25T23:00:00Z".parse().unwrap();
     let mut probe = registered_at(start.into());
-    let features = FeatureSet::builder()
-        .custom(&levels("yields", identifier), "level", read_level)
-        .build()
-        .unwrap();
+    let features = last_level(&levels("yields", identifier));
     features.register(&mut probe);
-    cached(&probe, point(&yields_type("GCZ26.GLBX"), 0.25));
-    cached(&probe, point(&yields_type("GCG27.GLBX"), 0.75));
+    features.handle_custom(&point(&yields_type("GCZ26.GLBX"), 0.25));
+    features.handle_custom(&point(&yields_type("GCG27.GLBX"), 0.75));
     let before_the_roll = features.values();
 
-    let roll = Transition::after(id("GC.GLBX"), start).unwrap();
-    features.roll(&roll);
+    features.roll(&Transition::after(id("GC.GLBX"), start).unwrap());
     let rolled = features.values();
-    cached(&probe, point(&yields_type("GCZ26.GLBX"), -0.25));
+    features.handle_custom(&point(&yields_type("GCZ26.GLBX"), -0.25));
+    let after_the_pre_contract = features.values();
+    features.handle_custom(&point(&yields_type("GCG27.GLBX"), 1.0));
 
-    [before_the_roll, rolled, features.values()]
+    [
+        before_the_roll,
+        rolled,
+        after_the_pre_contract,
+        features.values(),
+    ]
 }
 
 #[rstest]
-#[case::of_the_root("GC.GLBX", [0.25, 0.75, 0.75])]
-#[case::of_a_contract("GCZ26.GLBX", [0.25, 0.25, -0.25])]
-fn a_raw_feature_of_a_roots_custom_series_reads_the_contract_in_front_and_moves_at_its_roll(
+#[case::of_the_root("GC.GLBX", [Some(0.25), None, None, Some(1.0)])]
+#[case::of_a_contract("GCZ26.GLBX", [Some(0.25), Some(0.25), Some(-0.25), Some(-0.25)])]
+fn a_last_value_of_a_roots_custom_series_reads_the_contract_in_front_and_is_cold_after_its_roll(
     #[case] series: &str,
-    #[case] levels: [f64; 3],
+    #[case] levels: [Option<f64>; 4],
 ) {
     assert_eq!(
         levels_across_the_roll(series),
-        levels.map(|level| Some(vec![level]))
+        levels.map(|level| level.map(|level| vec![level]))
     );
 }
 
@@ -564,7 +544,7 @@ fn an_instruments_last_update_is_the_latest_a_feature_read_of_any_kind() {
 fn an_update_no_feature_reads_and_custom_data_are_no_update_of_an_instrument() {
     let features = FeatureSet::builder()
         .feature(&[Series::quotes(id(AUD))], LAST, &tables())
-        .custom(&level_series(AUD), "level", read_level)
+        .feature(&[custom(&level_series(AUD))], LEVEL, &tables())
         .build()
         .unwrap();
 
@@ -572,7 +552,7 @@ fn an_update_no_feature_reads_and_custom_data_are_no_update_of_an_instrument() {
     features.register(&mut probe);
     features.handle_quote(&at!(quote(GBP, 1.3), 10)).unwrap();
     features.handle_trade(&at!(trade(AUD, 0.7), 20)).unwrap();
-    cached(&probe, level(AUD, 1.0));
+    features.handle_custom(&level(AUD, 1.0));
 
     assert_eq!(features.last_update(id(GBP)), None);
     assert_eq!(features.last_update(id(AUD)), None);
@@ -585,7 +565,7 @@ fn a_sets_ticks_are_those_of_its_tick_features_each_once() {
         .feature(&[Series::Bars(BarType::from(AUD_BARS))], LAST, &tables)
         .feature(&[Series::trades(id(GBP))], LAST, &tables)
         .feature(&[Series::quotes(id(AUD))], LAST, &tables)
-        .custom(&level_series(AUD), "level", read_level)
+        .feature(&[custom(&level_series(AUD))], LEVEL, &tables)
         .feature(&[Series::quotes(id(AUD))], TWO, &tables)
         .feature(&[Series::depth(id(AUD))], BOOK, &tables)
         .feature(&[Series::deltas(id(GBP))], BOOK, &tables)
@@ -605,25 +585,6 @@ fn a_sets_ticks_are_those_of_its_tick_features_each_once() {
             tick(NautilusDataType::OrderBookDelta, GBP),
         ]
     );
-}
-
-#[rstest]
-fn a_sets_custom_series_are_those_of_its_raw_features_each_once() {
-    let (us10y, us2y, aud) = (
-        levels("yields", "US10Y"),
-        levels("yields", "US2Y"),
-        level_series(AUD),
-    );
-    let features = FeatureSet::builder()
-        .custom(&us2y, "2y", read_level)
-        .custom(&aud, "aud", read_level)
-        .custom(&us10y, "10y", read_level)
-        .custom(&us2y, "2y again", read_level)
-        .build()
-        .unwrap();
-
-    assert_eq!(features.custom(), [us2y, aud, us10y]);
-    assert_eq!(features.ticks(), []);
 }
 
 #[rstest]
@@ -686,14 +647,18 @@ fn a_negative_warmup_is_an_error() {
     assert!(err.contains("1h ago"), "{err}");
 }
 
-fn fingerprint(names: [&str; 2], version: u32) -> Fingerprint {
+/// A set of the last levels of AUD and GBP, from the tables `names`.
+fn named(names: [&'static str; 2]) -> FeatureSetBuilder {
+    let tables: IndicatorsConfig =
+        toml::from_str(&format!("{} = {{}}\n{} = {{}}", names[0], names[1])).unwrap();
+    let last = Declared::<LastValueArgs<ReadLevel>>::new;
     FeatureSet::builder()
-        .custom(&level_series(AUD), names[0], read_level)
-        .custom(&level_series(GBP), names[1], read_level)
-        .version(version)
-        .build()
-        .unwrap()
-        .fingerprint()
+        .feature(&[custom(&level_series(AUD))], last(names[0]), &tables)
+        .feature(&[custom(&level_series(GBP))], last(names[1]), &tables)
+}
+
+fn fingerprint(names: [&'static str; 2], version: u32) -> Fingerprint {
+    named(names).version(version).build().unwrap().fingerprint()
 }
 
 #[rstest]
@@ -708,30 +673,8 @@ fn the_fingerprint_changes_with_a_name_their_order_or_the_version() {
 }
 
 #[rstest]
-fn the_fingerprint_changes_with_the_custom_series_a_raw_feature_reads() {
-    let reading = |series: CustomSeries| {
-        FeatureSet::builder()
-            .custom(&series, "yield", read_level)
-            .build()
-            .unwrap()
-            .fingerprint()
-    };
-    let base = reading(levels("yields", "US10Y"));
-
-    assert_eq!(base, reading(levels("yields", "US10Y")));
-    assert_ne!(base, reading(levels("yields", "US2Y")));
-    assert_ne!(base, reading(levels("rates", "US10Y")));
-    assert_ne!(base, reading(custom_series("Depth", "yields", "US10Y")));
-}
-
-#[rstest]
 fn a_set_without_a_version_is_of_version_nought() {
-    let unversioned = FeatureSet::builder()
-        .custom(&level_series(AUD), "a", read_level)
-        .custom(&level_series(GBP), "b", read_level)
-        .build()
-        .unwrap()
-        .fingerprint();
+    let unversioned = named(["a", "b"]).build().unwrap().fingerprint();
 
     assert_eq!(unversioned, fingerprint(["a", "b"], 0));
 }
@@ -1111,7 +1054,7 @@ fn a_sets_ticks_and_bar_types_gather_over_every_series_of_its_features_each_once
             SEQUENCE,
             &tables,
         )
-        .custom(&level_series(AUD), "level", read_level)
+        .feature(&[custom(&level_series(AUD))], LEVEL, &tables)
         .feature(
             &[
                 quotes(AUD),
@@ -1203,7 +1146,7 @@ fn a_single_series_features_names_and_fingerprint_are_unchanged() {
         .feature(&[trades(GBP)], TWO, &tables)
         .feature(&[Series::depth(id(AUD))], BOOK, &tables)
         .feature(&[Series::deltas(id(GBP))], BOOK, &tables)
-        .custom(&levels("yields", "US10Y"), "yield", read_level)
+        .feature(&[custom(&levels("yields", "US10Y"))], LEVEL, &tables)
         .version(3)
         .build()
         .unwrap();
@@ -1217,12 +1160,12 @@ fn a_single_series_features_names_and_fingerprint_are_unchanged() {
             "two",
             "OrderBookDepth of AUD/USD.SIM:book",
             "OrderBookDelta of GBP/USD.SIM:book",
-            "yield",
+            "level",
         ]
     );
     assert_eq!(
         features.fingerprint().to_string(),
-        "96752c0120b5fa0e43aa5614edc25a11f1313a7e83def119f00d001c135e2864"
+        "4cea603897d6eefa0b792e973e9c3dc31afc5f760452ea2787fb30605da8bf63"
     );
 }
 
@@ -1345,25 +1288,11 @@ fn a_feature_on_a_roots_custom_series_reads_the_contract_in_front_and_moves_at_i
 }
 
 #[rstest]
-fn a_sets_handled_custom_series_are_its_features_not_its_raw_features() {
+fn a_sets_custom_series_gather_over_the_series_of_its_features_each_once() {
     let tables = tables();
     let yields = levels("yields", "US10Y");
     let features = FeatureSet::builder()
-        .custom(&level_series(AUD), "level", read_level)
-        .feature(&[quotes(AUD), custom(&yields)], SEQUENCE, &tables)
-        .feature(&[custom(&yields)], SEQUENCE, &tables)
-        .build()
-        .unwrap();
-
-    assert_eq!(features.handled_custom(), [yields]);
-}
-
-#[rstest]
-fn a_sets_custom_series_gather_over_its_raw_features_and_the_series_of_its_features() {
-    let tables = tables();
-    let yields = levels("yields", "US10Y");
-    let features = FeatureSet::builder()
-        .custom(&level_series(AUD), "level", read_level)
+        .feature(&[custom(&level_series(AUD))], LEVEL, &tables)
         .feature(
             &[quotes(AUD), custom(&yields), custom(&level_series(AUD))],
             SEQUENCE,
@@ -1489,8 +1418,7 @@ fn the_event_filters_series_join_the_sets_series_each_once() {
         ]
     );
     assert_eq!(ticks_features.bar_types(), [BarType::from(AUD_BARS)]);
-    assert_eq!(custom_features.custom(), std::slice::from_ref(&series));
-    assert_eq!(custom_features.handled_custom(), [series]);
+    assert_eq!(custom_features.custom(), [series]);
 }
 
 #[rstest]

@@ -76,7 +76,7 @@ pub trait ModelPart: Part {
     /// Builds the features its model decides on from `config`.
     ///
     /// It builds one feature for each indicator it declares (`Part::INDICATORS`), from that
-    /// indicator's table in `config.indicators`, or a raw feature of custom data. The load calls
+    /// indicator's table in `config.indicators`. The load calls
     /// it once those tables build.
     ///
     /// # Errors
@@ -236,14 +236,17 @@ mod tests {
     use jiff::SignedDuration;
     use nautilus_common::config::ConfigError;
     use nautilus_indicators::indicator::Indicator;
-    use nautilus_model::{data::NautilusDataType, identifiers::StrategyId};
+    use nautilus_model::{
+        data::{CustomData, NautilusDataType},
+        identifiers::StrategyId,
+    };
     use nautilus_trading::strategy::StrategyConfig;
     use rstest::rstest;
     use serde::{Deserialize, Serialize};
 
     use super::*;
     use crate::{
-        model::features::Feature,
+        model::features::{Feature, LastValueArgs, ReadCustom},
         strategy::{Declaration, Declared, EmaArgs, IndicatorArgs},
     };
 
@@ -287,6 +290,18 @@ mod tests {
     }
 
     const SPAN: Declared<SpanArgs> = Declared::new("span");
+
+    /// Reads 0 of any point.
+    struct Zero;
+
+    impl ReadCustom for Zero {
+        fn read(_data: &CustomData) -> anyhow::Result<f64> {
+            Ok(0.0)
+        }
+    }
+
+    /// The last point of each custom series among the probe's features.
+    const LAST: Declared<LastValueArgs<Zero>> = Declared::new("last");
     /// An EMA that the probe's own logic would build, `[indicators.filter]`. It is not a feature.
     const FILTER: Declared<EmaArgs> = Declared::new("filter");
 
@@ -298,7 +313,7 @@ mod tests {
 
     impl Part for ProbeParams {
         const INSTRUMENTS: usize = 1;
-        const INDICATORS: &'static [&'static dyn Declaration] = &[&SPAN, &FILTER];
+        const INDICATORS: &'static [&'static dyn Declaration] = &[&SPAN, &LAST, &FILTER];
         const TAKES_MODEL: bool = true;
 
         fn default_base() -> StrategyConfig {
@@ -316,26 +331,32 @@ mod tests {
     impl ModelPart for ProbeParams {
         fn features(config: &StandardConfig<Self>) -> ConfigResult<Rc<FeatureSet>> {
             let tables = &config.indicators;
-            let builder = config.own.features.iter().enumerate().try_fold(
-                FeatureSet::builder(),
-                |builder, (i, series)| match series {
-                    Series::Bars(_) => Ok(builder.feature(slice::from_ref(series), SPAN, tables)),
-                    Series::Ticks(ticks) => match &ticks.data {
-                        NautilusDataType::QuoteTick | NautilusDataType::TradeTick => {
+            let builder =
+                config
+                    .own
+                    .features
+                    .iter()
+                    .try_fold(FeatureSet::builder(), |builder, series| match series {
+                        Series::Bars(_) => {
                             Ok(builder.feature(slice::from_ref(series), SPAN, tables))
                         }
-                        data => Err(ConfigError::invalid_value(
+                        Series::Ticks(ticks) => match &ticks.data {
+                            NautilusDataType::QuoteTick | NautilusDataType::TradeTick => {
+                                Ok(builder.feature(slice::from_ref(series), SPAN, tables))
+                            }
+                            data => Err(ConfigError::invalid_value(
+                                "features",
+                                format!("the probe reads no {data}"),
+                            )),
+                        },
+                        Series::Custom(_) => {
+                            Ok(builder.feature(slice::from_ref(series), LAST, tables))
+                        }
+                        Series::Options(options) => Err(ConfigError::invalid_value(
                             "features",
-                            format!("the probe reads no {data}"),
+                            format!("the probe reads no {options}"),
                         )),
-                    },
-                    Series::Custom(custom) => Ok(builder.custom(custom, &i.to_string(), |_| 0.0)),
-                    Series::Options(options) => Err(ConfigError::invalid_value(
-                        "features",
-                        format!("the probe reads no {options}"),
-                    )),
-                },
-            )?;
+                    })?;
             builder
                 .build()
                 .map_err(|e| ConfigError::invalid_value("features", format!("{e:#}")))
@@ -353,6 +374,8 @@ mod tests {
     const TABLES: &str = r#"
         [indicators.span]
         span = "15m"
+
+        [indicators.last]
 
         [indicators.filter]
         period = 5

@@ -945,7 +945,7 @@ mod tests {
                 with_meta,
             },
             features::{
-                NoEvent,
+                LastValueArgs, NoEvent, ReadCustom,
                 testing::{RISE, last_mid, mid_over},
             },
             schedule::Retrain,
@@ -1000,6 +1000,12 @@ mod tests {
             self.warmup
                 .as_ref()
                 .map_or(Ok(()), |warmup| warmup.on_quote(quote))
+        }
+
+        fn on_data(&mut self, data: &CustomData) -> anyhow::Result<()> {
+            self.warmup
+                .as_ref()
+                .map_or(Ok(()), |warmup| warmup.on_data(data))
         }
 
         fn on_trade(&mut self, trade: &TradeTick) -> anyhow::Result<()> {
@@ -3092,11 +3098,24 @@ mod tests {
         msgbus::subscriptions_count_any(get_custom_topic(&imbalance_type(instrument_id))).unwrap()
     }
 
-    fn read_imbalance(data: &CustomData) -> f64 {
-        data.data
-            .as_any()
-            .downcast_ref::<Imbalance>()
-            .map_or(f64::NAN, |imbalance| imbalance.value)
+    /// Reads the value of an `Imbalance` point.
+    struct ReadImbalance;
+
+    impl ReadCustom for ReadImbalance {
+        fn read(data: &CustomData) -> anyhow::Result<f64> {
+            data.data
+                .as_any()
+                .downcast_ref::<Imbalance>()
+                .map(|imbalance| imbalance.value)
+                .ok_or_else(|| anyhow::anyhow!("no imbalance: {}", data.data_type))
+        }
+    }
+
+    /// The last imbalance of its custom series.
+    const IMBALANCE: Declared<LastValueArgs<ReadImbalance>> = Declared::new("imbalance");
+
+    fn imbalance_tables() -> IndicatorsConfig {
+        toml::from_str("imbalance = {}").unwrap()
     }
 
     fn imbalance_series(identifier: &str) -> CustomSeries {
@@ -3105,7 +3124,11 @@ mod tests {
 
     fn last_imbalance(identifier: &str) -> Rc<FeatureSet> {
         FeatureSet::builder()
-            .custom(&imbalance_series(identifier), "imbalance", read_imbalance)
+            .feature(
+                &[Series::Custom(imbalance_series(identifier))],
+                IMBALANCE,
+                &imbalance_tables(),
+            )
             .build()
             .unwrap()
     }
@@ -3183,7 +3206,11 @@ mod tests {
     fn two_features_share_custom_history_without_losing_or_repeating_a_point() {
         let series = imbalance_series(AUD);
         let features = crate::model::features::testing::custom_count(&series)
-            .custom(&series, "imbalance", read_imbalance)
+            .feature(
+                &[Series::Custom(series.clone())],
+                IMBALANCE,
+                &imbalance_tables(),
+            )
             .build()
             .unwrap();
         let (mut probe, _handle, _sent, _models) =
@@ -3241,9 +3268,9 @@ mod tests {
     }
 
     /// GC rolls into GCG27 at 00:00 UTC on 2026-11-26, and the roll's alert moves the feature to
-    /// GCG27's latest imbalance in the cache.
+    /// GCG27 and resets it, so it is cold until GCG27's first imbalance.
     #[rstest]
-    fn a_feature_on_a_roots_custom_series_reads_each_contract_in_turn_from_the_cache() {
+    fn a_feature_on_a_roots_custom_series_reads_each_contract_in_turn() {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, clock) = registered(at("2026-11-25T23:00:00Z"));
         let series = imbalance_series("GC.GLBX");
@@ -3255,7 +3282,7 @@ mod tests {
             warmup: SignedDuration::ZERO,
         };
         let features = FeatureSet::builder()
-            .custom(&series, "imbalance", read_imbalance)
+            .feature(&[Series::Custom(series)], IMBALANCE, &imbalance_tables())
             .build()
             .unwrap();
         let handle = ModelHandle::new(
@@ -3265,18 +3292,19 @@ mod tests {
             },
         )
         .unwrap();
+        probe.warmup = Some(handle.warmup());
         handle.start(&mut probe).unwrap();
-        let read = |probe: &Decider, data: CustomData| {
-            probe.cache_rc().borrow_mut().add_custom_data(data);
+        let read = |probe: &mut Decider, data: CustomData| {
+            DataActor::on_data(probe, &data).unwrap();
             features.values()
         };
 
         let pre = read(
-            &probe,
+            &mut probe,
             imbalance("GCZ26.GLBX", "2026-11-25T23:10:00Z", 0.25),
         );
         let post_before_the_roll = read(
-            &probe,
+            &mut probe,
             imbalance("GCG27.GLBX", "2026-11-25T23:20:00Z", 0.75),
         );
         let subscribed = (
@@ -3286,15 +3314,20 @@ mod tests {
         run_to(&handle, &mut probe, &clock, "2026-11-26T00:30:00Z");
         let rolled = features.values();
         let pre_after_the_roll = read(
-            &probe,
+            &mut probe,
             imbalance("GCZ26.GLBX", "2026-11-26T00:40:00Z", -0.25),
+        );
+        let post = read(
+            &mut probe,
+            imbalance("GCG27.GLBX", "2026-11-26T00:50:00Z", 0.9),
         );
 
         assert_eq!(subscribed, (1, 0));
         assert_eq!(pre, Some(vec![0.25]));
         assert_eq!(post_before_the_roll, Some(vec![0.25]));
-        assert_eq!(rolled, Some(vec![0.75]));
-        assert_eq!(pre_after_the_roll, Some(vec![0.75]));
+        assert_eq!(rolled, None);
+        assert_eq!(pre_after_the_roll, None);
+        assert_eq!(post, Some(vec![0.9]));
         assert_eq!(
             (
                 imbalance_subscribers("GCZ26.GLBX"),
