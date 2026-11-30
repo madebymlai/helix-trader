@@ -22,7 +22,8 @@ Released on TBD (UTC).
 - Added `LastValue`: a feature of the latest point of a custom series, declared from an empty `[indicators]` table and read by a `ReadCustom`
 - Added a warning on a live or backtest decision not made for a reference size of none, naming the reference stake, the dataset balance and the one R
 - Added the picked side's payoff features to a filtering meta's row, after its features and before `PICKED_FEATURES`
-- Added `TrainingSet::weighted`, a weight per row that every learner fits by, and `model::spans`, each row's uniqueness among overlapping trades
+- Added out-of-fold calibration: a level is calibrated over its whole window in 5 purged folds, and its published models are fitted on all of it
+- Added shrinkage of each calibration slope by its t-statistic under a Horseshoe prior, its variance over the overlap of the rows' trades (`Spans`)
 
 ### Breaking Changes
 
@@ -33,7 +34,7 @@ Released on TBD (UTC).
 - Changed `ModelConfig`, `StoredModelSet` and `ModelSet` to hold their levels in `Levels`, and replaced `MetaConfig` with `LevelConfig`; read each level there
 - Removed `MetaMargin`; a meta's margin is the `R` of its `label`'s `Margin::Single`, taken at `R::reached_by`
 - Renamed `Fits::sides`, `Reached::sides` and train's `Rows of the sides` to `primary`; match `Rows of the primary`
-- Changed the dataset version to 13, so every dataset and model store is keyed anew; build the datasets and train again
+- Changed the dataset version to 12, so every dataset and model store is keyed anew; build the datasets and train again
 - Replaced `side_names`, `side_row`, `meta_names` and `meta_row` with `LevelFeatures`'s; take a level's from `FeatureSet::level`
 - Changed `DecidingModels::decide` to take each side's payoff features and `DatasetRow::side` a level's features; read `DatasetRow::payoffs`
 - Changed `ModelHandle::decide` to take the decision timer's `TimeEvent` and decide at its scheduled time; pass it the event `on_time_event` gets
@@ -41,17 +42,17 @@ Released on TBD (UTC).
 - Changed `Backtest` and `DataRequirements` to take `options` and `Series` to have `Options`; set `options: vec![]` where no option series is read
 - Changed `Subscriptions::roll` to take what the option series read, kept on the pre contract; pass `Rotator::reads`, or `&[]` with no option series
 - Changed `Mode::Live` to take `limits`, the contracts the run's live data streams at once; pass `venues::stream_limits`, or `StreamLimits::default()`
-- Changed `LevelFeatures::meta_names` to take the picked side's payoff names and `meta_row` each side's payoff and the `Picked`; pass them
+- Changed `LevelFeatures::meta_names` and `meta_row` to take the picked side's payoff; pass it
 - Removed `FeatureSetBuilder::custom` and `FeatureSet::handled_custom`; declare a `LastValue` from its table and read `FeatureSet::custom`
 - Changed the `warmup` of `config/model_ema.toml`, `model_cross.toml` and `model_option_flow.toml` to `336h`; build their datasets and train again
 - Changed a dataset run to fail on a side whose reference size rounds to none, as on a denial; raise `[model] dataset`'s `balance` or `[trade] risk`
 - Changed `NoTarget` to display its cause, carry its instrument and, on `NoSize`, the stake and balance; match the variants' new fields
 - Changed `Targets::open` to take the run's `SettledRows`, which a size of none fails; pass the rows `on_order_denied` takes
 - Changed the dataset balance of `model_ema`, `model_cross` and `model_option_flow` to 100,000 USD; build their datasets and train again
-- Changed `min_rows` to count a slice's independent horizons, its rows' sum of uniqueness; where trades overlap, lower it or lengthen the window
-- Changed `Slices` to hold a `Slice` of rows and `Horizons` for each slice, and `train` to report both; read `Slice::rows`
-- Changed `PICKED_FEATURES` to `picked_side`, `expected_r`, `signed_side_call` and `level`; train again
-- Replaced the payoff feature `entry_cost` with `spread_r` and `commission_r`, the round trip's spread and commission; build the datasets and train again
+- Removed `calibration` from `[model.primary]` and `[model.meta]`, refused at load; remove the key, as a level is calibrated out of fold
+- Changed `min_rows` to the fewest rows each fold's models are fitted on, about four fifths of the window; size it against those
+- Changed a pair's side call to a `CenteredSlope` and `Ksplit::fit` to take the rows' `Spans`; read `beta` and `center`, pass `Spans::new`
+- Changed train's `Rows of` lines to the window's rows and the fewest fitting each fold, in `Reached`'s `Rows`; match the new lines
 
 ### Fixes
 
@@ -60,10 +61,6 @@ Released on TBD (UTC).
 - Fixed the backtest report listing a converted commission as `Commission outside PnL`; each cost is in the currency its account books it in
 - Fixed a staged file overlapping the catalog failing every later promotion and clean stop; it is set aside as `.feather.refused`
 - Fixed a catalog path not in UTF-8 opening the catalog at its lossy conversion; it is now refused, naming the path
-- Fixed a train weighing rows whose trades overlap as independent: each row of a fit slice is weighted by its uniqueness among the slice's
-- Fixed a filtering meta reading the primary's side call unsigned by the side picked, which its trees had to split on the side to read
-- Fixed a model entry's `EXPECTED_R:` tag holding the primary's expected R when a meta took its trade; it holds the meta's
-- Fixed `entry_cost` mixing the round trip's spread with one fill's commission, so one value held different drags on a time-only target
 
 ### Internal Improvements
 
