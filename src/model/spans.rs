@@ -29,6 +29,9 @@ pub struct Span {
     pub end: UnixNanos,
 }
 
+/// The relative rounding error below a count that horizons still reach it at (`Horizons::reach`).
+const REACH_TOLERANCE: f64 = 1e-9;
+
 /// A slice's count of independent trade horizons: the sum of its rows' uniqueness.
 ///
 /// It is the row count when no spans overlap.
@@ -49,13 +52,16 @@ impl Horizons {
     }
 
     /// Whether they reach `count`, a count of rows such as a `min_rows`.
+    ///
+    /// A sum of weights that is a whole count exactly can come out a rounding error below it, so
+    /// horizons within `REACH_TOLERANCE` of `count`, relatively, reach it.
     #[must_use]
     #[allow(
         clippy::cast_precision_loss,
         reason = "a count of rows is far below 2^52"
     )]
     pub fn reach(self, count: usize) -> bool {
-        self.0 >= count as f64
+        self.0 >= count as f64 * (1.0 - REACH_TOLERANCE)
     }
 }
 
@@ -75,6 +81,9 @@ impl Display for Horizons {
 /// integrates its own length exactly, and its uniqueness is 1 to the bit.
 ///
 /// A span of no duration at `a` has `1 / #{j : a_j <= a <= b_j}`, every span counted.
+///
+/// A span far shorter than the cover it lies in loses its integral to the running sum's rounding,
+/// so each uniqueness is held to its bounds, `[1/n, 1]` of `n` spans.
 #[must_use]
 pub fn uniqueness(spans: &[Span]) -> Vec<f64> {
     let mut ends: Vec<(u64, i64)> = spans
@@ -119,6 +128,11 @@ pub fn uniqueness(spans: &[Span]) -> Vec<f64> {
         starts.partition_point(|&start| start <= at) - settles.partition_point(|&end| end < at)
     };
 
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "a count of rows is far below 2^52"
+    )]
+    let least = 1.0 / spans.len() as f64;
     spans
         .iter()
         .map(|span| {
@@ -126,12 +140,13 @@ pub fn uniqueness(spans: &[Span]) -> Vec<f64> {
                 clippy::cast_precision_loss,
                 reason = "counts and spans far below 2^52"
             )]
-            if span.end > span.start {
+            let uniqueness = if span.end > span.start {
                 (sum_at(span.end) - sum_at(span.start))
                     / (span.end.as_u64() - span.start.as_u64()) as f64
             } else {
                 1.0 / covering_instant(span.start) as f64
-            }
+            };
+            uniqueness.clamp(least, 1.0)
         })
         .collect()
 }
@@ -213,6 +228,31 @@ mod tests {
         ]));
 
         assert_eq!(weights, [1.0, 0.5, 0.5, 0.5, 0.5, 1.0]);
+    }
+
+    /// Five spans covering about 460 days, and one of a nanosecond late in them. Its sixth of a
+    /// nanosecond is below the running sum's rounding there, so its integral comes out nought.
+    #[rstest]
+    fn a_span_lost_in_the_rounding_of_a_long_cover_keeps_a_uniqueness_in_bounds() {
+        let mut ends = vec![(0, 40_000_000_000_000_000); 5];
+        ends.push((30_000_000_000_000_000, 30_000_000_000_000_001));
+
+        let weights = uniqueness(&spans(&ends));
+
+        assert!((1.0 / 6.0..=1.0).contains(&weights[5]), "{weights:?}");
+    }
+
+    /// 1m decisions with a 45m limit over one stretch: 91 spans hold `(91 + 44) / 45 = 3`
+    /// horizons exactly, which their sum misses by a rounding error.
+    #[rstest]
+    fn horizons_that_are_a_count_exactly_reach_it_through_rounding() {
+        let minute = 60_000_000_000_u64;
+        let ends: Vec<(u64, u64)> = (0..91).map(|k| (k * minute, (k + 45) * minute)).collect();
+
+        let horizons = Horizons::of(&uniqueness(&spans(&ends)));
+
+        assert!(horizons.reach(3), "{horizons:?}");
+        assert!(!horizons.reach(4), "{horizons:?}");
     }
 
     #[rstest]

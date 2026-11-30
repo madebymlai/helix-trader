@@ -147,8 +147,9 @@ impl TrainingSet {
 
     /// Returns the set of `new`, each row's squared error weighted by its one of `weights`.
     ///
-    /// A weight is not rescaled: a row of weight `w` counts as `w` rows wherever a learner counts
-    /// them, such as LightGBM's `min_data_in_leaf`.
+    /// A weight is not rescaled: a row of weight `w` counts as `w` rows wherever a learner sums
+    /// them, such as the leaf mass LightGBM holds to `min_sum_hessian_in_leaf`, which its adapter
+    /// sets to `min_data_in_leaf`. LightGBM's `min_data_in_leaf` itself counts raw rows.
     ///
     /// # Errors
     ///
