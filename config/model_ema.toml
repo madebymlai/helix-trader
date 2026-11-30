@@ -80,7 +80,11 @@ retrain = "168h"
 # backtest and live all read the one store of this config,
 # whatever a backtest's own --commission and --balance: changing either
 # retrains the model. IC's Raw account charges 30 USD per million a side.
-dataset = { commission = { rate = "0.00003" }, balance = "10000 USD" }
+# Gold trades in whole ounces, so the reference stake of 500 USD covers a
+# one R up to 500 USD an ounce: a smaller stake rounds a volatile hour's size
+# to none, which fails the build. The commission is a rate, so a row's R is
+# the same at any size within the quote's.
+dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
 
 # The primary level of models, which decides first. Its label is what it
 # learns, with the rule it decides by: each side's net R, and a margin per

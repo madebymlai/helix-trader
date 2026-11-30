@@ -64,7 +64,7 @@ target = { bracket = { take_profit = { atr = 2.0 }, stop = { atr = 1.0 }, atr = 
 # models are retrained weekly on the last 180 days, about 128 weekdays and
 # 105 rows, the last 60 days the calibration slice, about 35 rows.
 retrain = "168h"
-dataset = { commission = { rate = "0.00003" }, balance = "10000 USD" }
+dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
 
 [model.primary]
 label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }

@@ -56,7 +56,7 @@ target = { bracket = { take_profit = { atr = 2.0 }, stop = { atr = 1.0 }, atr = 
 # LSE stores CME options' trades from mid-2025 only, so the models are
 # retrained weekly on the last 120 days, the last 30 the calibration slice.
 retrain = "168h"
-dataset = { commission = { rate = "0.00003" }, balance = "10000 USD" }
+dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
 
 [model.primary]
 label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
