@@ -1,5 +1,5 @@
-use std::{cell::RefCell, rc::Rc};
 use rstest::rstest;
+use std::{cell::RefCell, rc::Rc};
 
 use nautilus_common::{
     cache::Cache,
@@ -82,7 +82,7 @@ fn loads_from_toml() {
 
 #[rstest]
 fn the_example_config_loads() {
-    EmaCrossConfig::load(include_str!("../../../config/ema.toml")).unwrap();
+    EmaCrossConfig::load(include_str!("../../../../config/ema.toml")).unwrap();
 }
 
 #[rstest]
@@ -125,9 +125,7 @@ fn rejects_fast_period_not_below_slow() {
 }
 
 #[rstest]
-#[case::two(
-    "instruments = [{ instrument_id = \"ESM24.CME\" }, { instrument_id = \"ESH24.CME\" }]"
-)]
+#[case::two("instruments = [{ instrument_id = \"ESM24.CME\" }, { instrument_id = \"ESH24.CME\" }]")]
 #[case::none("instruments = []")]
 fn rejects_a_count_of_traded_instruments_other_than_one_alone(#[case] instruments: &str) {
     let toml = TOML.replace(

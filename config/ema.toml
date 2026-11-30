@@ -1,4 +1,4 @@
-# The EMA crossover (`src/strategy/ema/`), read into `EmaCrossConfig`:
+# The EMA crossover (`src/strategy/examples/ema/`), read into `EmaCrossConfig`:
 #   cargo run --release -- backtest ema --config config/ema.toml ...
 # Every field is described in `src/strategy/README.md`.
 #

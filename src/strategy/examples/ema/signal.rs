@@ -138,8 +138,8 @@ impl Crossover {
 #[cfg(all(test, feature = "strategy-tests"))]
 mod tests {
     use jiff::{SignedDuration, Timestamp};
-    use rstest::rstest;
     use nautilus_model::data::BarType;
+    use rstest::rstest;
 
     use super::*;
 
