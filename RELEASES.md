@@ -41,6 +41,7 @@ Released on TBD (UTC).
 - Changed `Mode::Live` to take `limits`, the contracts the run's live data streams at once; pass `venues::stream_limits`, or `StreamLimits::default()`
 - Changed `LevelFeatures::meta_names` and `meta_row` to take the picked side's payoff, and the store version to 14; pass it, and train again
 - Removed `FeatureSetBuilder::custom` and `FeatureSet::handled_custom`; declare a `LastValue` from its table and read `FeatureSet::custom`
+- Changed the `warmup` of `config/model_ema.toml`, `model_cross.toml` and `model_option_flow.toml` to `336h`; build their datasets and train again
 
 ### Fixes
 
