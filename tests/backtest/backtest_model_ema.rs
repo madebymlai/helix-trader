@@ -351,13 +351,13 @@ fn a_train_reports_its_model_set_run_figures_dataset_days_and_rows_of_its_window
             &first,
             t(),
             "2 built, 0 cached",
-            "46 in the window, at least 36 fitting each fold",
+            "46 in the window (46.00 horizons), 36 fitting the smallest fold (36.00 horizons)",
         ),
         (
             &second,
             later,
             "2 built, 1 cached",
-            "45 in the window, at least 36 fitting each fold",
+            "45 in the window (45.00 horizons), 36 fitting the smallest fold (36.00 horizons)",
         ),
     ] {
         let report = report(stdout, at);
@@ -401,10 +401,12 @@ fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta
         &report,
         &[
             "  Dataset days: 3 built, 0 cached",
-            "  Rows of the primary: 46 in the window, at least 36 fitting each fold, min_rows 1",
-            "  Rows of the out-of-fold pair: 46 in the window, at least 36 fitting each fold, \
-             min_rows 1",
-            "  Rows of the meta: 24 in the window, at least 19 fitting each fold, min_rows 1",
+            "  Rows of the primary: 46 in the window (46.00 horizons), 36 fitting the smallest \
+             fold (36.00 horizons), min_rows 1",
+            "  Rows of the out-of-fold pair: 46 in the window (46.00 horizons), 36 fitting the \
+             smallest fold (36.00 horizons), min_rows 1",
+            "  Rows of the meta: 24 in the window (24.00 horizons), 19 fitting the smallest fold \
+             (19.00 horizons), min_rows 1",
         ],
     );
     assert_no_performance(&report);
@@ -417,7 +419,8 @@ fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta
     "36 rows to fit fold 5 of 5 on",
     &[
         "  Dataset days: 2 built, 0 cached",
-        "  Rows of the primary: 46 in the window, at least 36 fitting each fold, min_rows 37",
+        "  Rows of the primary: 46 in the window (46.00 horizons), 36 fitting the smallest fold \
+         (36.00 horizons), min_rows 37",
     ],
 )]
 #[case::meta(
@@ -425,9 +428,10 @@ fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta
     "19 rows to fit fold 2 of 5 on",
     &[
         "  Dataset days: 3 built, 0 cached",
-        "  Rows of the out-of-fold pair: 46 in the window, at least 36 fitting each fold, \
-         min_rows 1",
-        "  Rows of the meta: 24 in the window, at least 19 fitting each fold, min_rows 20",
+        "  Rows of the out-of-fold pair: 46 in the window (46.00 horizons), 36 fitting the \
+         smallest fold (36.00 horizons), min_rows 1",
+        "  Rows of the meta: 24 in the window (24.00 horizons), 19 fitting the smallest fold \
+         (19.00 horizons), min_rows 20",
     ],
 )]
 fn a_failed_train_reports_the_figures_it_reached_and_its_reason(

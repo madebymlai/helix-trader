@@ -247,7 +247,8 @@ fn a_train_over_a_span_goes_on_past_a_failed_retrain_time_and_fails_listing_it()
 
     for line in [
         "  Dataset days: 2 built, 0 cached",
-        "  Rows of the primary: 2 in the window, at least 1 fitting each fold, min_rows 2",
+        "  Rows of the primary: 2 in the window (2.00 horizons), 1 fitting the smallest fold \
+         (1.00 horizons), min_rows 2",
     ] {
         assert!(report.contains(&line), "{line}: {report:#?}");
     }

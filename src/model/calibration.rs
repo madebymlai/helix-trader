@@ -286,6 +286,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::model::spans::Span;
 
     fn near(actual: f64, expected: f64) {
         assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
@@ -294,17 +295,18 @@ mod tests {
     /// `count` disjoint hourly spans.
     fn disjoint(count: usize) -> Spans {
         let hour = 3_600_000_000_000_u64;
-        Spans::new((0..count as u64).map(|i| {
-            (
-                UnixNanos::from(i * hour),
-                UnixNanos::from(i * hour + hour / 2),
-            )
+        Spans::new((0..count as u64).map(|i| Span {
+            start: UnixNanos::from(i * hour),
+            end: UnixNanos::from(i * hour + hour / 2),
         }))
     }
 
     /// `count` spans over the same hour.
     fn identical(count: usize) -> Spans {
-        Spans::new((0..count).map(|_| (UnixNanos::from(0), UnixNanos::from(3_600_000_000_000))))
+        Spans::new((0..count).map(|_| Span {
+            start: UnixNanos::from(0),
+            end: UnixNanos::from(3_600_000_000_000),
+        }))
     }
 
     /// The pair's rows of levels `cs` and side calls `ds`, the mean R `ys` and the long's R less
@@ -395,11 +397,9 @@ mod tests {
     /// next two.
     fn staggered(count: usize) -> Spans {
         let hour = 3_600_000_000_000_u64;
-        Spans::new((0..count as u64).map(|i| {
-            (
-                UnixNanos::from(i * hour),
-                UnixNanos::from((i + 1 + i % 3) * hour),
-            )
+        Spans::new((0..count as u64).map(|i| Span {
+            start: UnixNanos::from(i * hour),
+            end: UnixNanos::from((i + 1 + i % 3) * hour),
         }))
     }
 
@@ -535,11 +535,9 @@ mod tests {
     /// `count` spans of 1000 minutes, each a minute after the one before, which count about one.
     fn nearly_identical(count: usize) -> Spans {
         let minute = 60_000_000_000_u64;
-        Spans::new((0..count as u64).map(|i| {
-            (
-                UnixNanos::from(i * minute),
-                UnixNanos::from((i + 1000) * minute),
-            )
+        Spans::new((0..count as u64).map(|i| Span {
+            start: UnixNanos::from(i * minute),
+            end: UnixNanos::from((i + 1000) * minute),
         }))
     }
 

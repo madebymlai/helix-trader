@@ -192,8 +192,8 @@ fn the_dataset_has_rows_only_at_the_grid_ticks_after_a_cross_and_each_trade_ente
     assert_eq!(
         trained
             .matches(
-                "  Rows of the primary: 23 in the window, at least 18 fitting each fold, \
-                 min_rows 1\n"
+                "  Rows of the primary: 23 in the window (23.00 horizons), 18 fitting the smallest \
+                 fold (18.00 horizons), min_rows 1\n"
             )
             .count(),
         2,

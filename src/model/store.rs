@@ -99,7 +99,7 @@ static PUBLISHES: AtomicU64 = AtomicU64::new(0);
 ///
 /// It is keyed with the model set key (`model_set_directory`). Bump it by hand when they change,
 /// which keys every store anew and trains every model again.
-const VERSION: u32 = 15;
+const VERSION: u32 = 16;
 
 /// A strategy's published model sets, keyed by its dataset's fingerprint and its model set key.
 #[derive(Debug, Clone)]
@@ -202,8 +202,8 @@ pub struct ModelManifest {
     /// The time that the out-of-fold pair was fitted as of. A meta learned from its picks. None for
     /// a side model.
     pub out_of_fold: Option<Timestamp>,
-    /// The constant model that its scores are read beside. It is the training mean of R on the rows
-    /// of the model's window, which it was fitted on.
+    /// The constant model that its scores are read beside. It is the uniqueness-weighted training
+    /// mean of R on the rows of the model's window, which it was fitted on.
     pub baseline: f64,
     /// Rows spread across the model's window, with the predictions it made on them before any
     /// calibration.
@@ -1641,11 +1641,11 @@ mod tests {
     #[rstest]
     #[case::without_a_meta(
         config(),
-        "004b0a632c51e35f15d6085d46059d56dee175a3bbc800e000ee755bf9da4d7a"
+        "913daa891eeb9b925fb729f77e5e37c9644b07ba6cf98d76d5127177a7634d87"
     )]
     #[case::with_a_meta(
         with_meta(),
-        "a29a7f32d3a35165abfb13e40cfdb737a026937f9753528f18b68aaeb4f41344"
+        "452dfd709c9ebdd4e8e44dbea64101b779a1d4bf51dd925a3319eb4789170488"
     )]
     fn a_fixed_strategys_model_sets_keep_their_directory(
         #[case] config: ModelConfig,
@@ -1655,7 +1655,7 @@ mod tests {
             models(Path::new("models"), &config).directory(),
             Path::new(
                 "models/STORE-001/\
-                 806e129d8588d2b4f37dfeb3d11d833efdaa28f206feaef5881d07a7ceb47465"
+                 2ad911630951b06e2d09fceec24280f2907e0f247661e0ce12582e39d7b2f460"
             )
             .join(key)
         );
@@ -1721,7 +1721,7 @@ mod tests {
         for stored in sides_of(&mut published) {
             stored.manifest.fingerprint.clone_from(&fingerprint);
             stored.manifest.feature_names.clone_from(&names);
-            let set = TrainingSet::new(2, vec![0.2, 0.0], vec![0.0]).unwrap();
+            let set = TrainingSet::new(3, vec![0.2, 0.0, 0.0], vec![0.0]).unwrap();
             stored.model = LearnerConfig::Fake {}.fit(&set).unwrap().save().unwrap();
         }
         models.publish(&published).unwrap();
@@ -1735,10 +1735,10 @@ mod tests {
         let expected = pair
             .expect(&PerSide {
                 long: SideRow {
-                    features: vec![0.4, 0.02],
+                    features: vec![0.4, 0.01, 0.02],
                 },
                 short: SideRow {
-                    features: vec![0.1, 0.02],
+                    features: vec![0.1, 0.01, 0.02],
                 },
             })
             .unwrap();

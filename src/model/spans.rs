@@ -17,9 +17,9 @@
 //!     sqrt((b_i - a_i)(b_j - a_j))`, the correlation of Brownian increments over them.
 //!   - Two spans of no length overlap by 1 at the same time and by nought otherwise.
 //!   - A span of no length has no overlap with a span of positive length, whatever their times.
-//!   As a Gram matrix, `K` is positive semi-definite: `s' K s` is the squared norm of
-//!   `sum s_i phi_i`, never below nought. On a grid of spans of one length, `K` is the Bartlett
-//!   kernel.
+//!
+//! As a Gram matrix, `K` is positive semi-definite: `s' K s` is the squared norm of `sum s_i phi_i`,
+//! never below nought. On a grid of spans of one length, `K` is the Bartlett kernel.
 //!
 //! Both `uniqueness` and `gram_meat_and_neff` run over one sweep of the positive-duration spans'
 //! endpoints in time order (`Spans::sweep`), `O(n log n)` with the sort. Nautilus has no sample
@@ -240,6 +240,7 @@ impl Spans {
             Step::Close { span, idle } => {
                 integral[span] = sum - start_sum[span];
                 covering -= 1;
+
                 if idle {
                     sum = 0.0;
                 }
@@ -264,8 +265,7 @@ impl Spans {
             (starts, settles)
         };
         let covering_instant = |at: UnixNanos| {
-            starts.partition_point(|&start| start <= at)
-                - settles.partition_point(|&end| end < at)
+            starts.partition_point(|&start| start <= at) - settles.partition_point(|&end| end < at)
         };
 
         #[allow(
@@ -539,15 +539,8 @@ mod tests {
     /// span of positive duration is covered by itself alone: an instant has no length.
     #[rstest]
     fn a_span_of_no_duration_shares_its_instant_with_every_span_covering_it() {
-        let weights = nanos(&[
-            (0, 10),
-            (5, 5),
-            (10, 10),
-            (30, 30),
-            (30, 30),
-            (50, 50),
-        ])
-        .uniqueness();
+        let weights =
+            nanos(&[(0, 10), (5, 5), (10, 10), (30, 30), (30, 30), (50, 50)]).uniqueness();
 
         assert_eq!(weights, [1.0, 0.5, 0.5, 0.5, 0.5, 1.0]);
     }

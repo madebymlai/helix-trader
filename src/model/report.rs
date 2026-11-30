@@ -7,8 +7,9 @@
 //! the train failed or not (`train::Reached`):
 //! - The wall time, CPU time (user and system) and peak memory of the train process.
 //! - The dataset days read, built or cached.
-//! - The rows of the windows of the primary, the out-of-fold pair and the meta, and the fewest any
-//!   fold's models of each were fitted on, beside each level's `min_rows`.
+//! - The rows and independent horizons (`spans::Horizons`) of the windows of the primary, the
+//!   out-of-fold pair and the meta, and of each level's smallest fold training set (by horizons),
+//!   beside each level's `min_rows`.
 //!
 //! The process figures are read once at the end of a train (`Meter::lap`). Wall time comes from
 //! Nautilus' real-time clock. CPU time and peak memory come from `getrusage` (`RUSAGE_SELF`),
@@ -22,7 +23,7 @@ use std::{fmt::Display, time::Duration};
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 
-use super::train::{Reached, Rows, Trained};
+use super::train::{Reached, Rows, Slice, Trained};
 
 /// Bytes in a mebibyte, the unit the peak memory is reported in.
 const MIB: f64 = 1024.0 * 1024.0;
@@ -176,10 +177,15 @@ impl Display for Report<'_> {
                 min_rows,
             }) = rows
             {
+                let Slice { rows, horizons } = window;
+                write!(
+                    f,
+                    "  Rows of the {name}: {rows} in the window ({horizons} horizons), "
+                )?;
+                let Slice { rows, horizons } = fold_training;
                 writeln!(
                     f,
-                    "  Rows of the {name}: {window} in the window, at least {fold_training} fitting \
-                     each fold, min_rows {min_rows}"
+                    "{rows} fitting the smallest fold ({horizons} horizons), min_rows {min_rows}"
                 )?;
             }
         }
@@ -200,6 +206,7 @@ mod tests {
     use super::*;
     use crate::model::{
         dataset::DaysRead,
+        spans::Horizons,
         train::{Failure, Outcome},
     };
 
@@ -220,10 +227,15 @@ mod tests {
         }
     }
 
-    fn rows(window: usize, fold_training: usize, min_rows: usize) -> Rows {
+    /// The window and smallest-fold slices of rows of uniqueness `weight` each.
+    fn rows(window: usize, fold_training: usize, weight: f64, min_rows: usize) -> Rows {
+        let slice = |rows| Slice {
+            rows,
+            horizons: Horizons::of(&vec![weight; rows]),
+        };
         Rows {
-            window,
-            fold_training,
+            window: slice(window),
+            fold_training: slice(fold_training),
             min_rows,
         }
     }
@@ -248,9 +260,9 @@ mod tests {
                     built: 1,
                     cached: 2,
                 }),
-                primary: Some(rows(46, 34, 1)),
-                out_of_fold: Some(rows(44, 33, 1)),
-                meta: Some(rows(24, 18, 2)),
+                primary: Some(rows(46, 34, 0.25, 1)),
+                out_of_fold: Some(rows(44, 33, 1.0, 1)),
+                meta: Some(rows(24, 18, 0.5, 2)),
             },
         };
 
@@ -262,10 +274,12 @@ mod tests {
              \x20 CPU time: 1.250 s user, 0.125 s system\n\
              \x20 Peak memory: 150.0 MiB\n\
              \x20 Dataset days: 1 built, 2 cached\n\
-             \x20 Rows of the primary: 46 in the window, at least 34 fitting each fold, min_rows 1\n\
-             \x20 Rows of the out-of-fold pair: 44 in the window, at least 33 fitting each fold, \
-             min_rows 1\n\
-             \x20 Rows of the meta: 24 in the window, at least 18 fitting each fold, min_rows 2\n"
+             \x20 Rows of the primary: 46 in the window (11.50 horizons), 34 fitting the smallest \
+             fold (8.50 horizons), min_rows 1\n\
+             \x20 Rows of the out-of-fold pair: 44 in the window (44.00 horizons), 33 fitting the \
+             smallest fold (33.00 horizons), min_rows 1\n\
+             \x20 Rows of the meta: 24 in the window (12.00 horizons), 18 fitting the smallest \
+             fold (9.00 horizons), min_rows 2\n"
         );
     }
 
@@ -278,7 +292,7 @@ mod tests {
                     built: 3,
                     cached: 0,
                 }),
-                out_of_fold: Some(rows(12, 0, 1)),
+                out_of_fold: Some(rows(12, 0, 1.0, 1)),
                 ..Reached::default()
             },
         };
@@ -290,8 +304,8 @@ mod tests {
              \x20 CPU time: 1.250 s user, 0.125 s system\n\
              \x20 Peak memory: 150.0 MiB\n\
              \x20 Dataset days: 3 built, 0 cached\n\
-             \x20 Rows of the out-of-fold pair: 12 in the window, at least 0 fitting each fold, \
-             min_rows 1\n"
+             \x20 Rows of the out-of-fold pair: 12 in the window (12.00 horizons), 0 fitting the \
+             smallest fold (0.00 horizons), min_rows 1\n"
         );
     }
 

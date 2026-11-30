@@ -8,7 +8,9 @@
 //! steps of the decisions it spans, as Brownian increments over shared time are. The drift moves
 //! every row of the windows before the scored span by `before` and those of the span by `after`.
 //!
-//! The learner is LightGBM at its defaults, trained daily on a window of 20 days, 1920 rows, each
+//! The learner is LightGBM at its defaults, with `min_data_in_leaf` scaled by `1 / spans` (200
+//! for disjoint spans, 20 for 10-span overlapping ones, keeping the same ~13% share of each
+//! fold's independent horizons per leaf), trained daily on a window of 20 days, 1920 rows, each
 //! side trading from 0.05R. Each scenario scores 20 days, 1920 rows, on each of four seeds, and
 //! pools them. The oracle trades the side whose `ic x - 0.05` clears 0.05R, the ranking's whole
 //! worth, which no drift moves. A pick's bias is its realized R less its expected R.
@@ -124,7 +126,12 @@ fn scored() -> (Timestamp, Timestamp) {
 }
 
 fn config(stream: Stream) -> ModelConfig {
-    let learner = LearnerConfig::LightGbm(LightGbmConfig::builder().build());
+    let min_data_in_leaf = 200 / u32::try_from(stream.spans).unwrap();
+    let learner = LearnerConfig::LightGbm(
+        LightGbmConfig::builder()
+            .min_data_in_leaf(min_data_in_leaf)
+            .build(),
+    );
     ModelConfig::builder()
         .decision(DecisionRule::Every(quarter()))
         .target(
@@ -230,8 +237,8 @@ fn rows(stream: Stream) -> Vec<(f64, TargetRow)> {
                     ts_init: ns,
                 },
                 payoff: PerSide {
-                    long: vec![COST],
-                    short: vec![COST],
+                    long: vec![0.0, COST],
+                    short: vec![0.0, COST],
                 },
                 outcomes: Outcomes {
                     long: outcome(m - COST),
