@@ -1,4 +1,4 @@
-# Model cross (`src/strategy/model_cross/`), read into `ModelCrossConfig`:
+# Model cross (`src/strategy/examples/model_cross/`), read into `ModelCrossConfig`:
 # the example strategy of an event filter. It is Model EMA
 # (config/model_ema.toml, which describes the fields both have) deciding
 # only at the hours after its averages cross:

@@ -50,6 +50,7 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Changed the folders of the example strategies to `src/strategy/examples/<name>/`; their modules and command-line names stay as they were
 - Changed `replayed_quotes` to document its batch read as Nautilus' own API rather than a `Temporary` workaround
 - Changed the Nautilus pin to `067cfa2`
 - Added gated live tests filling a day of a CME option's trades and of an option series from LSE, their definitions from Databento
@@ -60,6 +61,7 @@ Released on TBD (UTC).
 
 ### Documentation Updates
 
+- Added `src/strategy/examples/README.md`: the example strategies are reference implementations, not for production, and their results are no evidence
 - Added to the model guide the measured cost of a one-second decision grid against one minute, in a train and in a backtest
 - Changed the README's quick-start commands to wrap over several lines, so they read without scrolling
 - Added to the LSE READMEs how Nautilus' `GreeksCalculator` takes a dividend yield for an option's cost of carry

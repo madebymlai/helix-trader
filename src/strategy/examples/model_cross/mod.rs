@@ -75,7 +75,8 @@ pub struct ModelCrossParams {}
 
 impl Part for ModelCrossParams {
     const INSTRUMENTS: usize = 1;
-    const INDICATORS: &'static [&'static dyn Declaration] = &[&features::FAST, &features::SLOW, &features::CROSS];
+    const INDICATORS: &'static [&'static dyn Declaration] =
+        &[&features::FAST, &features::SLOW, &features::CROSS];
     const TAKES_MODEL: bool = true;
 
     /// Sets only the strategy id, which Nautilus tags orders with.
@@ -204,7 +205,6 @@ impl DataActor for ModelCross {
     }
 }
 
-
 #[cfg(all(test, feature = "strategy-tests"))]
 mod tests {
     use rstest::rstest;
@@ -213,13 +213,13 @@ mod tests {
 
     #[rstest]
     fn the_example_config_loads() {
-        ModelCrossConfig::load(include_str!("../../../config/model_cross.toml")).unwrap();
+        ModelCrossConfig::load(include_str!("../../../../config/model_cross.toml")).unwrap();
     }
 
     /// Without `[base]`, only the strategy id is set.
     #[rstest]
     fn defaults_its_base_to_its_strategy_id_alone() {
-        let base = ModelCrossConfig::load(include_str!("../../../config/model_cross.toml"))
+        let base = ModelCrossConfig::load(include_str!("../../../../config/model_cross.toml"))
             .unwrap()
             .base;
         assert_eq!(base.strategy_id, Some(StrategyId::from("MODEL_CROSS-001")));

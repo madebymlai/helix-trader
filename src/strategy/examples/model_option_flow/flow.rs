@@ -8,12 +8,7 @@
 //! no dividend yield, so a cost of carry of 0: Black-76, as for an option on a future. Its premium
 //! is its price times its size times the option's multiplier.
 
-use std::{
-    cell::RefCell,
-    collections::VecDeque,
-    fmt::Debug,
-    rc::Rc,
-};
+use std::{cell::RefCell, collections::VecDeque, fmt::Debug, rc::Rc};
 
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{cache::Cache, clock::Clock, greeks::GreeksCalculator};

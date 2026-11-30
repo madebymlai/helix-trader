@@ -56,9 +56,9 @@ pub(super) fn features(config: &ModelEmaConfig) -> anyhow::Result<Rc<FeatureSet>
 #[cfg(all(test, feature = "strategy-tests"))]
 mod tests {
     use jiff::SignedDuration;
-    use rstest::rstest;
     use nautilus_common::actor::indicators::ActorIndicator;
     use nautilus_model::data::{Bar, BarType};
+    use rstest::rstest;
 
     use super::*;
     use crate::{model::ModelPart, strategy::model_ema::ModelEmaParams};

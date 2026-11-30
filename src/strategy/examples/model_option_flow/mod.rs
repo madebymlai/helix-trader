@@ -206,7 +206,7 @@ mod tests {
 
     #[rstest]
     fn the_example_config_loads() {
-        ModelOptionFlowConfig::load(include_str!("../../../config/model_option_flow.toml"))
+        ModelOptionFlowConfig::load(include_str!("../../../../config/model_option_flow.toml"))
             .unwrap();
     }
 
@@ -214,7 +214,7 @@ mod tests {
     #[rstest]
     fn defaults_its_base_to_its_strategy_id_alone() {
         let base =
-            ModelOptionFlowConfig::load(include_str!("../../../config/model_option_flow.toml"))
+            ModelOptionFlowConfig::load(include_str!("../../../../config/model_option_flow.toml"))
                 .unwrap()
                 .base;
         assert_eq!(

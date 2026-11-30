@@ -5,8 +5,9 @@
 //! either. It picks a strategy by name (`StrategyName`) and hands it a `Visitor` for its
 //! subcommand.
 //!
-//! Each strategy is a folder `strategy/<name>/mod.rs`. The build script (`build.rs`) finds it.
-//! The folder name is the module name and the command-line name, and no other file names it.
+//! Each strategy is a folder `strategy/<name>/mod.rs`, or `strategy/examples/<name>/mod.rs` for a
+//! committed example. The build script (`build.rs`) finds it. The folder name is the module name
+//! (`strategy::<name>` in either place) and the command-line name, and no other file names it.
 //!
 //! The `mod.rs` is thin Nautilus wiring: a `StrategyCore`, `nautilus_strategy!`, `DataActor`
 //! hooks and Nautilus' own order API. It exposes:

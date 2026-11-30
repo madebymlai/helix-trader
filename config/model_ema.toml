@@ -1,4 +1,4 @@
-# Model EMA (`src/strategy/model_ema/`), read into `ModelEmaConfig`: an
+# Model EMA (`src/strategy/examples/model_ema/`), read into `ModelEmaConfig`: an
 # example strategy trading on a learned model, whose features are a fast
 # and a slow EMA of each bars series it reads, set in [indicators]:
 #   cargo run --release -- train model_ema --config config/model_ema.toml --from ... --to ...
