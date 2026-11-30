@@ -20,6 +20,7 @@ Released on TBD (UTC).
 - Added `option_underlyings` to LSE's client config: an OPRA underlying's chain and a GLBX underlying's options at Level 1, trades with their aggressor side
 - Added `Declared::primary` and `Declared::meta`: a model strategy's feature read by one level alone, its level in the dataset fingerprint
 - Added `LastValue`: a feature of the latest point of a custom series, declared from an empty `[indicators]` table and read by a `ReadCustom`
+- Added a warning on a live or backtest decision not made for a reference size of none, naming the reference stake, the dataset balance and the one R
 
 ### Breaking Changes
 
@@ -42,6 +43,10 @@ Released on TBD (UTC).
 - Changed `Mode::Live` to take `limits`, the contracts the run's live data streams at once; pass `venues::stream_limits`, or `StreamLimits::default()`
 - Removed `FeatureSetBuilder::custom` and `FeatureSet::handled_custom`; declare a `LastValue` from its table and read `FeatureSet::custom`
 - Changed the `warmup` of `config/model_ema.toml`, `model_cross.toml` and `model_option_flow.toml` to `336h`; build their datasets and train again
+- Changed a dataset run to fail on a side whose reference size rounds to none, as on a denial; raise `[model] dataset`'s `balance` or `[trade] risk`
+- Changed `NoTarget` to display its cause, carry its instrument and, on `NoSize`, the stake and balance; match the variants' new fields
+- Changed `Targets::open` to take the run's `SettledRows`, which a size of none fails; pass the rows `on_order_denied` takes
+- Changed the dataset balance of `model_ema`, `model_cross` and `model_option_flow` to 100,000 USD; build their datasets and train again
 
 ### Fixes
 

@@ -162,16 +162,17 @@ pub enum Mode {
     Dataset { rows: SettledRows },
 }
 
-/// The rows a dataset run settles, shared with its caller. A denied order fails the run instead
-/// (`Targets::on_order_denied`).
+/// The rows a dataset run settles, shared with its caller. A failure of the run takes their place:
+/// a denied order (`Targets::on_order_denied`), or a side whose reference size rounds to none
+/// (`Targets::open`).
 #[derive(Debug, Clone, Default)]
 pub struct SettledRows(Rc<RefCell<Settled>>);
 
 #[derive(Debug, Default)]
 struct Settled {
     rows: Vec<TargetRow>,
-    /// The first denial, which failed the run.
-    denial: Option<String>,
+    /// The first failure, which failed the run.
+    failure: Option<String>,
 }
 
 impl SettledRows {
@@ -179,11 +180,11 @@ impl SettledRows {
     ///
     /// # Errors
     ///
-    /// Returns an error if a denial failed the run. The error is the denial.
+    /// Returns an error if the run failed. The error is its first failure.
     pub fn take(&self) -> anyhow::Result<Vec<TargetRow>> {
-        let Settled { rows, denial } = self.0.take();
-        match denial {
-            Some(denial) => Err(anyhow::anyhow!(denial)),
+        let Settled { rows, failure } = self.0.take();
+        match failure {
+            Some(failure) => Err(anyhow::anyhow!(failure)),
             None => Ok(rows),
         }
     }
@@ -192,9 +193,9 @@ impl SettledRows {
         self.0.borrow_mut().rows.push(row);
     }
 
-    /// Fails the run with `denial`, unless an earlier denial already failed it.
-    pub(super) fn fail(&self, denial: String) {
-        self.0.borrow_mut().denial.get_or_insert(denial);
+    /// Fails the run with `failure`, unless an earlier failure already failed it.
+    pub(super) fn fail(&self, failure: String) {
+        self.0.borrow_mut().failure.get_or_insert(failure);
     }
 }
 
@@ -604,8 +605,8 @@ impl ModelHandle {
                         && cache.orders_open_count(None, instrument, owner, None, None) == 0
                 }))
             }
-            Serving::Dataset { targets, .. } => {
-                targets.open(strategy, row)?;
+            Serving::Dataset { targets, rows } => {
+                targets.open(strategy, row, rows)?;
                 Ok(None)
             }
         }
@@ -839,8 +840,10 @@ impl Deciding {
     /// Decides at `now` on the decision's `features`.
     ///
     /// It lists the stores again, then sets the target once for both sides (`TargetSetter::at`).
-    /// With no target there is no decision. Otherwise it decides on the features and the sides'
-    /// payoff features (`DecidingModels::decide`).
+    /// With no target there is no decision. It is logged as a warning when the dataset balance,
+    /// which the payoff features are priced at, has no rate or its reference stake buys none on a
+    /// side, so an account of another balance reads why. Otherwise it decides on the features and
+    /// the sides' payoff features (`DecidingModels::decide`).
     fn decide<S>(
         &self,
         strategy: &S,
@@ -856,16 +859,10 @@ impl Deciding {
         }
         let targets = match self.target.at(strategy)? {
             Ok(targets) => targets,
-            Err(NoTarget::NoRate {
-                balance,
-                pnl,
-                rates,
-            }) => {
+            Err(none @ (NoTarget::NoRate { .. } | NoTarget::NoSize { .. })) => {
                 log::warn!(
-                    "No decision at {now}: the dataset balance {balance}, which the payoff \
-                     features are priced at, has no rate into {pnl}, the currency of the P&L of \
-                     {}, at {rates}",
-                    self.instrument_id
+                    "No decision at {now}: {none}; the payoff features are priced at the \
+                     reference stake of the dataset balance, whatever the account holds"
                 );
                 return Ok(None);
             }
@@ -1361,6 +1358,42 @@ mod tests {
         let decision = decide_now(&handle, &mut probe).unwrap();
 
         assert_eq!(decision, None);
+    }
+
+    /// The stop is 0.00070 from 0.70000. The reference stake of 0.5% of a dataset balance of 0.10
+    /// USD, 0.0005 USD, buys 0.71 of AUD/USD's whole units, which rounds down to none.
+    #[rstest]
+    fn a_decision_whose_reference_size_rounds_to_none_is_not_made_and_logs_why() {
+        let name = "a_decision_whose_reference_size_rounds_to_none_is_not_made_and_logs_why";
+        if !crate::log_capture::alone(module_path!(), name) {
+            return;
+        }
+        crate::log_capture::capture(log::LevelFilter::Warn);
+        let models = tempfile::tempdir().unwrap();
+        let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
+        let mut config = bracket_config(10);
+        config.dataset.balance = Money::from("0.10 USD");
+        let handle = sides_handle(&probe, models.path(), &config, (Some(10), None));
+        handle.start(&mut probe).unwrap();
+
+        let decision = decide_now(&handle, &mut probe).unwrap();
+
+        assert_eq!(decision, None);
+        let lines = crate::log_capture::lines();
+        let line = lines
+            .iter()
+            .find(|line| line.starts_with("WARN") && line.contains(AUD))
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+
+        for named in [
+            "2026-10-22T12:00:00Z",
+            "long",
+            "0.5% × 1",
+            "0.10 USD",
+            "0.00070",
+        ] {
+            assert!(line.contains(named), "{named}: {line}");
+        }
     }
 
     /// A bracket with a take profit 20 bps and a stop `stop` bps from the price.
