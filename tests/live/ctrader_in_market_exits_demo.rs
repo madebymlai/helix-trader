@@ -22,7 +22,10 @@
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use ctrader::{CTraderExecutionClientConfig, CTraderExecutionClientFactory};
-use helix_trader::{live::Live, strategy::requirements::DataRequirements};
+use helix_trader::{
+    live::Live,
+    strategy::{requirements::DataRequirements, warmup::Warmup},
+};
 use jiff::SignedDuration;
 use nautilus_common::{
     cache::Cache, clock::VirtualClock, factories::ExecutionClientFactory,
@@ -48,6 +51,8 @@ fn market(broker: &DemoBroker) -> Market {
         grid: Decimal::new(1, 2),
         into: Decimal::from(3),
         one_r: Decimal::from(10),
+        observed: Duration::from_secs(30),
+        trades: false,
     }
 }
 
@@ -72,14 +77,18 @@ async fn step() {
     let catalog = tempfile::tempdir().unwrap();
 
     let staging = tempfile::tempdir().unwrap();
-    let live = |trader_id| Live {
-        trader_id,
-        venues: crate::venues(&[]),
-        logging: LoggerConfig::default(),
-        catalog: catalog.path().to_path_buf(),
-        recording: crate::recording(staging.path()),
-    };
-    in_market_exits::step(live, market(broker), &requirements(broker)).await;
+    let requirements = requirements(broker);
+    in_market_exits::step(market(broker), async |trader_id, probe| {
+        let live = Live {
+            trader_id,
+            venues: crate::venues(&[]),
+            logging: LoggerConfig::default(),
+            catalog: catalog.path().to_path_buf(),
+            recording: crate::recording(staging.path()),
+        };
+        Box::pin(live.run(&requirements, &Warmup::live(&requirements), probe, None)).await
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -105,7 +114,7 @@ async fn probe(broker: &DemoBroker, case: Case, trader: &'static str) {
         (0, 0),
         "the demo account is not flat: flatten it first\n{start}"
     );
-    let run = Run::new(STEP_TEST, trader);
+    let run = Run::with_flatten_step(STEP_TEST, trader);
     let send_finished = run.step(Step::Send(case));
 
     // Read without panicking, so that the flatten runs whatever the read does

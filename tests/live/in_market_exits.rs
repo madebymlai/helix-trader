@@ -11,7 +11,8 @@
 //! node per process, `main.rs`):
 //!
 //! 1. `Step::Send` sends the bracket on a flat instrument and records every order and position
-//!    event until `OBSERVED` after the entry has ended (filled, rejected, denied or canceled). It
+//!    event until the market's `observed` after the entry has ended (filled, rejected, denied or
+//!    canceled). It
 //!    leaves the position as it is, so that the test reads it at the broker.
 //! 2. `Step::Flatten` cancels every open order of the instrument and closes every open position of
 //!    it, whatever the first step did or left.
@@ -23,19 +24,16 @@
 use std::{cell::Cell, path::PathBuf, process::Command, time::Duration};
 
 use helix_trader::{
-    live::Live,
     strategy::{
         orders::{Bracket, Exits, OrderIds, Trade},
-        requirements::DataRequirements,
         risk::{Risk, Stake},
-        warmup::Warmup,
     },
     venues,
 };
 use nautilus_common::actor::DataActor;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    data::QuoteTick,
+    data::{QuoteTick, TradeTick},
     enums::OrderSide,
     events::{OrderEventAny, PositionEvent},
     identifiers::{InstrumentId, StrategyId, TraderId},
@@ -56,9 +54,6 @@ use crate::common::cache::delete_trader;
 const STEP: &str = "HELIX_IN_MARKET_EXIT_STEP";
 const REPORT: &str = "HELIX_IN_MARKET_EXIT_REPORT";
 const TRADER: &str = "HELIX_IN_MARKET_EXIT_TRADER";
-
-/// How long the probe records after its entry has ended.
-const OBSERVED: Duration = Duration::from_secs(30);
 
 /// How long the probe waits for its entry to end, from the send.
 const ENTRY_WAIT: Duration = Duration::from_secs(90);
@@ -108,6 +103,12 @@ pub(crate) struct Market {
 
     /// One R in price.
     pub(crate) one_r: Decimal,
+
+    /// How long the probe records after its entry has ended.
+    pub(crate) observed: Duration,
+
+    /// Whether the venue's trades are recorded too, from the send.
+    pub(crate) trades: bool,
 }
 
 /// What a step recorded, written to `REPORT` when it finishes.
@@ -123,28 +124,24 @@ pub(crate) fn stepping() -> bool {
     std::env::var_os(STEP).is_some()
 }
 
-/// Runs the step the test asked for, if this process is a step's child.
+/// Runs the step the test asked for, if this process is a step's child, on the node `run` runs
+/// the probe on until it stops.
 ///
 /// # Panics
 ///
 /// Panics if the node fails or does not stop within 5 minutes, or the step did not finish.
 pub(crate) async fn step(
-    live: impl FnOnce(TraderId) -> Live,
     market: Market,
-    requirements: &DataRequirements,
+    run: impl AsyncFnOnce(TraderId, Probe) -> anyhow::Result<()>,
 ) {
     let Ok(step) = std::env::var(STEP) else {
         return;
     };
     let step: Step = serde_json::from_str(&step).unwrap();
     let report = PathBuf::from(std::env::var(REPORT).unwrap());
-    let live = live(TraderId::from(std::env::var(TRADER).unwrap().as_str()));
+    let trader_id = TraderId::from(std::env::var(TRADER).unwrap().as_str());
     let probe = Probe::new(step, market, report.clone());
-    let ran = Box::pin(tokio::time::timeout(
-        Duration::from_secs(300),
-        live.run(requirements, &Warmup::live(requirements), probe, None),
-    ))
-    .await;
+    let ran = tokio::time::timeout(Duration::from_secs(300), Box::pin(run(trader_id, probe))).await;
     ran.expect("the node stops within 5 minutes").unwrap();
     let report: Report = serde_json::from_str(&std::fs::read_to_string(report).unwrap()).unwrap();
     assert!(report.failures.is_empty(), "{:#?}", report.failures);
@@ -153,22 +150,35 @@ pub(crate) async fn step(
 
 /// The steps of one test, each run as a child process of the test binary.
 ///
-/// Dropped after a send without a flatten, as when the test panics between them, it flattens.
+/// Made `with_flatten_step`, it runs the flatten step when dropped after a send without one, as
+/// when the test panics between them.
 pub(crate) struct Run {
     /// The step's test, `<module>::step`.
     test: &'static str,
     trader: &'static str,
     report: tempfile::NamedTempFile,
+    flatten_step: bool,
     sent: Cell<bool>,
     flattened: Cell<bool>,
 }
 
 impl Run {
-    pub(crate) fn new(test: &'static str, trader: &'static str) -> Self {
+    /// Returns the steps of a test whose node flattens the account (`Step::Flatten`).
+    pub(crate) fn with_flatten_step(test: &'static str, trader: &'static str) -> Self {
+        Self::new(test, trader, true)
+    }
+
+    /// Returns the steps of a test that flattens the account itself, not by a node.
+    pub(crate) fn without_flatten_step(test: &'static str, trader: &'static str) -> Self {
+        Self::new(test, trader, false)
+    }
+
+    fn new(test: &'static str, trader: &'static str, flatten_step: bool) -> Self {
         Self {
             test,
             trader,
             report: tempfile::NamedTempFile::new().unwrap(),
+            flatten_step,
             sent: Cell::new(false),
             flattened: Cell::new(false),
         }
@@ -196,7 +206,7 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        if self.sent.get() && !self.flattened.get() {
+        if self.flatten_step && self.sent.get() && !self.flattened.get() {
             self.step(Step::Flatten);
         }
         let deleted = tokio::task::block_in_place(|| {
@@ -206,8 +216,9 @@ impl Drop for Run {
     }
 }
 
+/// The strategy a step runs (see the module doc).
 #[derive(Debug)]
-struct Probe {
+pub(crate) struct Probe {
     core: StrategyCore,
     step: Step,
     market: Market,
@@ -422,7 +433,7 @@ impl Probe {
         trade.send_at(self, stake, equity, ids)
     }
 
-    /// Ends the send once its entry has ended and `OBSERVED` has passed, or `ENTRY_WAIT` after the
+    /// Ends the send once its entry has ended and `observed` has passed, or `ENTRY_WAIT` after the
     /// send.
     fn observe(&mut self, ids: OrderIds, sent_at: UnixNanos, now: UnixNanos) -> anyhow::Result<()> {
         let ended = self
@@ -436,7 +447,7 @@ impl Probe {
         let since = |at: UnixNanos| Duration::from_nanos(now.as_u64().saturating_sub(at.as_u64()));
 
         match self.entry_ended {
-            Some(at) if since(at) >= OBSERVED => self.note("observed".to_string()),
+            Some(at) if since(at) >= self.market.observed => self.note("observed".to_string()),
             None if since(sent_at) >= ENTRY_WAIT => {
                 self.note(format!(
                     "the entry has not ended {ENTRY_WAIT:?} after the send"
@@ -581,6 +592,20 @@ impl DataActor for Probe {
             self.subscribe_quotes(rate, None, None);
         }
         self.subscribe_quotes(self.market.instrument_id, None, None);
+
+        if self.market.trades {
+            self.subscribe_trades(self.market.instrument_id, None, None);
+        }
+        Ok(())
+    }
+
+    fn on_trade(&mut self, trade: &TradeTick) -> anyhow::Result<()> {
+        if self.sent.is_some() && !self.report.done {
+            self.note(format!(
+                "trade {} at {}, ts_event {}",
+                trade.size, trade.price, trade.ts_event
+            ));
+        }
         Ok(())
     }
 

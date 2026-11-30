@@ -8,15 +8,23 @@
 //!   bid.
 //!
 //! The exits are on a 0.10 EUR grid, which is on Xetra's tick at any of its price bands (IB's own
-//! tick, 0.0001, is not Xetra's: see `ib_restart.rs`). Each test prints every order and position
-//! event, what the node holds once the entry has ended, then IB's EXS1 position, open orders and
-//! completed orders, before the flatten. If the flatten's node leaves EXS1 held, as when it cannot
-//! start, the test cancels the nodes' EXS1 orders and trades the position away on IB directly. It
-//! asserts only that the account holds no EXS1 position or order at the start and at the end.
+//! tick, 0.0001, is not Xetra's: see `ib_restart.rs`).
+//!
+//! The send's node is built here from Nautilus' IB clients, configured as helix's live node
+//! configures them, with startup reconciliation off and no Redis cache. A completed order IB lists
+//! that Nautilus' adapter cannot map to an instrument, as a calendar spread's, fails the mass status
+//! that reconciliation asks for, and with it helix's `Live`. So the node knows nothing of what the
+//! account held before, and the test flattens EXS1 on IB directly, not by a node: it cancels the
+//! orders of the nodes' client and trades the position away at market, also if the test panics.
+//!
+//! Each test prints every order and position event and Xetra's EXS1 trades for three minutes after
+//! the entry has ended (`OBSERVED`), what the node holds then, then IB's EXS1 position, open orders
+//! and completed orders. It asserts only that the account holds no EXS1 position or order at the
+//! start and at the end.
 //!
 //! Gated as `ib_restart.rs`, by `NAUTILUS_IB_RUN=1` and `NAUTILUS_IB_LIVE_ORDERS=1` in the shell,
 //! and refused before any request unless `NAUTILUS_IB_ACCOUNT_ID` is a paper account (`DU...`).
-//! Needs the paper gateway, Docker for Redis, and Xetra open:
+//! Needs the paper gateway running (`ib_gateway.rs`) and Xetra open:
 //!
 //! ```sh
 //! NAUTILUS_IB_RUN=1 NAUTILUS_IB_LIVE_ORDERS=1 cargo test --test live ib_in_market_exits:: -- --test-threads=1 --nocapture
@@ -26,11 +34,21 @@
 
 use std::time::Duration;
 
-use helix_trader::{live::Live, strategy::requirements::DataRequirements, venues::ib::IbAccount};
+use helix_trader::venues::ib::IbAccount;
 use ibapi::{Client, accounts::PositionUpdate, contracts::Contract, orders::Orders};
-use jiff::SignedDuration;
-use nautilus_common::logging::logger::LoggerConfig;
-use nautilus_model::{data::BarType, identifiers::InstrumentId};
+use nautilus_common::enums::Environment;
+use nautilus_interactive_brokers::{
+    config::{
+        InteractiveBrokersDataClientConfig, InteractiveBrokersExecutionClientConfig,
+        InteractiveBrokersInstrumentProviderConfig,
+    },
+    factories::{InteractiveBrokersDataClientFactory, InteractiveBrokersExecutionClientFactory},
+};
+use nautilus_live::{
+    builder::LiveNodeBuilder,
+    config::{LiveExecutionEngineConfig, LiveNodeConfig, RoutingConfig},
+};
+use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 
 use crate::in_market_exits::{self, Case, Market, Run, Step};
@@ -38,8 +56,16 @@ use crate::in_market_exits::{self, Case, Market, Run, Step};
 const STEP_TEST: &str = "ib_in_market_exits::step";
 const INSTRUMENT: &str = "EXS1.IBIS";
 const SYMBOL: &str = "EXS1";
-const NODE_CLIENT: u16 = 60;
+const NODE_CLIENT: i32 = 60;
 const CHECK_CLIENT: i32 = 61;
+
+/// How long the probe records after the entry has ended: a stop IB holds unelected may wait for
+/// the next trade on Xetra, which may come minutes apart.
+const OBSERVED: Duration = Duration::from_secs(180);
+
+/// The paper gateway, which `ib_gateway.rs`'s tests start or reuse.
+const HOST: &str = "127.0.0.1";
+const PORT: u16 = 4002;
 
 fn market() -> Market {
     Market {
@@ -48,6 +74,8 @@ fn market() -> Market {
         grid: Decimal::new(1, 1),
         into: Decimal::new(5, 1),
         one_r: Decimal::from(2),
+        observed: OBSERVED,
+        trades: true,
     }
 }
 
@@ -78,37 +106,74 @@ fn opted_in(test: &str) -> Option<IbAccount> {
     Some(account)
 }
 
+/// Runs a step on a node of Nautilus' IB clients, configured as helix's live node configures them
+/// (`venues::ib`), with no startup reconciliation, so that it starts whatever orders IB lists.
 #[tokio::test(flavor = "multi_thread")]
 async fn step() {
     if !in_market_exits::stepping() {
         return;
     }
     let account = opted_in("step").expect("a step runs opted in");
-    let requirements = DataRequirements {
-        bar_types: vec![BarType::from(
-            format!("{INSTRUMENT}-1-MINUTE-MID-INTERNAL").as_str(),
-        )],
-        ticks: vec![],
-        custom: vec![],
-        options: vec![],
-        warmup: SignedDuration::from_mins(10),
-    };
-    let catalog = tempfile::tempdir().unwrap();
-
-    let staging = tempfile::tempdir().unwrap();
-    let live = |trader_id| Live {
-        trader_id,
-        venues: crate::venues(&[
-            "--account",
-            &account.to_string(),
-            "--client-id",
-            &NODE_CLIENT.to_string(),
-        ]),
-        logging: LoggerConfig::default(),
-        catalog: catalog.path().to_path_buf(),
-        recording: crate::recording(staging.path()),
-    };
-    in_market_exits::step(live, market(), &requirements).await;
+    in_market_exits::step(market(), async |trader_id, probe| {
+        let instrument_provider = InteractiveBrokersInstrumentProviderConfig {
+            load_ids: [InstrumentId::from(INSTRUMENT)].into_iter().collect(),
+            ..Default::default()
+        };
+        let data = InteractiveBrokersDataClientConfig {
+            host: HOST.to_string(),
+            port: PORT,
+            client_id: NODE_CLIENT,
+            use_regular_trading_hours: false,
+            batch_quotes: false,
+            instrument_provider: instrument_provider.clone(),
+            ..Default::default()
+        };
+        let exec = InteractiveBrokersExecutionClientConfig {
+            host: HOST.to_string(),
+            port: PORT,
+            client_id: NODE_CLIENT,
+            account_id: Some(account.to_string()),
+            instrument_provider,
+            ..Default::default()
+        };
+        let config = LiveNodeConfig {
+            environment: Environment::Live,
+            trader_id,
+            load_state: false,
+            save_state: false,
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut node = LiveNodeBuilder::from_config(config)?
+            .with_name("IN-MARKET-EXIT")
+            .with_delay_post_stop_secs(5)
+            .add_data_client_with_routing(
+                None,
+                Box::new(InteractiveBrokersDataClientFactory::new()),
+                Box::new(data),
+                RoutingConfig {
+                    default: false,
+                    venues: Some(vec![InstrumentId::from(INSTRUMENT).venue.to_string()]),
+                },
+            )?
+            .add_exec_client_with_routing(
+                None,
+                Box::new(InteractiveBrokersExecutionClientFactory::new()),
+                Box::new(exec),
+                RoutingConfig::builder().default(true).build(),
+            )?
+            .build()?;
+        let ran = match node.add_strategy(probe) {
+            Ok(()) => node.run().await,
+            Err(e) => Err(e),
+        };
+        node.dispose();
+        ran
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -134,7 +199,8 @@ async fn probe(account: &IbAccount, case: Case, trader: &'static str) {
         (0.0, 0),
         "{SYMBOL} is not flat on the paper account: flatten it first\n{start:#?}"
     );
-    let run = Run::new(STEP_TEST, trader);
+    let _flattening = Flattening(account);
+    let run = Run::without_flatten_step(STEP_TEST, trader);
     let send_finished = run.step(Step::Send(case));
 
     // Read without panicking, so that the flatten runs whatever the read does
@@ -142,22 +208,48 @@ async fn probe(account: &IbAccount, case: Case, trader: &'static str) {
         Ok(state) => println!("IB after the send: {state:#?}"),
         Err(e) => println!("IB could not be read after the send: {e:#}"),
     }
-    let flatten_finished = run.step(Step::Flatten);
-    let mut end = at_ib(account, false).await.unwrap();
-    println!("IB after the flatten: {end:#?}");
-
-    if end.held() != (0.0, 0) {
-        flatten_at_ib(account, &end).await.unwrap();
-        end = at_ib(account, false).await.unwrap();
-        println!("IB after flattening on IB directly: {end:#?}");
-    }
+    let end = flatten(account).await.unwrap();
     assert_eq!(
         end.held(),
         (0.0, 0),
         "{SYMBOL} left open on the paper account"
     );
     assert!(send_finished, "the send did not finish");
-    assert!(flatten_finished, "the flatten did not finish");
+}
+
+/// Flattens EXS1 on IB when dropped while the test panics, at any point after its start check,
+/// a failed flat check included.
+struct Flattening<'a>(&'a IbAccount);
+
+impl Drop for Flattening<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let flattened = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(flatten(self.0))
+        });
+        println!("flattened on IB as the test ended: {flattened:?}");
+    }
+}
+
+/// Cancels the nodes' open EXS1 orders and trades the EXS1 position away, on IB directly, until IB
+/// holds none, three times at most, and returns what IB holds then.
+///
+/// A step's node does not reconcile, so it would find neither.
+async fn flatten(account: &IbAccount) -> anyhow::Result<AtIb> {
+    let mut held = at_ib(account, false).await?;
+
+    for _ in 0..3 {
+        if held.held() == (0.0, 0) {
+            break;
+        }
+        println!("IB holds, flattening on IB: {held:#?}");
+        flatten_at_ib(account, &held).await?;
+        held = at_ib(account, false).await?;
+    }
+    println!("IB after the flatten: {held:#?}");
+    Ok(held)
 }
 
 /// IB's EXS1 on the account: its position, its open orders and, if asked, its completed orders.
@@ -179,7 +271,7 @@ impl AtIb {
 }
 
 async fn at_ib(account: &IbAccount, completed: bool) -> anyhow::Result<AtIb> {
-    let client = Client::connect("127.0.0.1:4002", CHECK_CLIENT).await?;
+    let client = Client::connect(&format!("{HOST}:{PORT}"), CHECK_CLIENT).await?;
     let updates = client
         .positions()
         .await?
@@ -212,8 +304,7 @@ async fn at_ib(account: &IbAccount, completed: bool) -> anyhow::Result<AtIb> {
         .iter()
         .filter_map(|order| match order {
             Orders::OrderData(data)
-                if data.contract.symbol == SYMBOL
-                    && data.order.client_id == i32::from(NODE_CLIENT) =>
+                if data.contract.symbol == SYMBOL && data.order.client_id == NODE_CLIENT =>
             {
                 Some(data.order_id)
             }
@@ -240,12 +331,12 @@ async fn at_ib(account: &IbAccount, completed: bool) -> anyhow::Result<AtIb> {
     })
 }
 
-/// Cancels the nodes' open EXS1 orders and trades the EXS1 position away at market, on IB directly,
-/// for when the flatten step's node did not.
+/// Cancels the nodes' open EXS1 orders and trades the position `held` away at market, on IB
+/// directly.
 ///
 /// It connects as the nodes' client, since IB cancels an order only for the client that placed it.
 async fn flatten_at_ib(account: &IbAccount, held: &AtIb) -> anyhow::Result<()> {
-    let client = Client::connect("127.0.0.1:4002", i32::from(NODE_CLIENT)).await?;
+    let client = Client::connect(&format!("{HOST}:{PORT}"), NODE_CLIENT).await?;
 
     for &order_id in &held.nodes_orders {
         let answer = client
