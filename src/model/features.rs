@@ -78,10 +78,21 @@
 //! feature's error and the update goes on.
 //!
 //! The names and their order are fixed when the set is built. `values` snapshots them once every
-//! feature is initialized.
-//! - A side model reads them, then its side's payoff features (`side_names`, `side_row`).
-//! - A meta model reads them, then the side picked and the decision's level and side call
-//!   (`meta_names`, `meta_row`).
+//! feature is initialized, a value for each feature whatever level reads it, which is what a
+//! dataset row holds.
+//!
+//! A feature is read by both model levels, unless its declaration names one alone
+//! (`Declared::primary`, `Declared::meta`). A raw feature is read by both. A level reads the
+//! features of both levels and its own, in the order of the names (`level`, a `LevelFeatures`).
+//! Its rows are those features, then its label's rule's extras:
+//! - A side model reads them, then its side's payoff features (`LevelFeatures::side_names`,
+//!   `LevelFeatures::side_row`).
+//! - A filtering meta model reads them, then the side picked and the decision's level and side
+//!   call (`LevelFeatures::meta_names`, `LevelFeatures::meta_row`).
+//!
+//! The set does not know the model's levels. The blueprint refuses a feature of the meta alone in
+//! a model with no meta (`only`, `blueprint::ModelBlueprint::new`). The event filter has no level:
+//! one declared for a level is refused at build.
 //!
 //! The set records the `ts_init` of the latest update a feature or the event filter read, for each
 //! instrument (`last_update`). A root's is recorded under the root. A decision is fresh only if
@@ -108,6 +119,8 @@
 //! - The names, in order.
 //! - The series each feature reads, which a name from its table alone, or a raw feature's name,
 //!   does not tell.
+//! - The one level that reads each feature of a level alone. A feature of both levels adds
+//!   nothing, so a set without levels keeps its fingerprint.
 //! - The whole data type of each custom series.
 //! - The arguments of each table by value (`IndicatorsConfig::canonical_args`), however the TOML
 //!   spells them.
@@ -150,7 +163,12 @@ use nautilus_model::{
 };
 use sha2::{Digest, Sha256};
 
-use super::{calibration::Expected, targets::BracketWidth};
+use super::{
+    calibration::Expected,
+    config::Level,
+    deciding::SideRow,
+    targets::{BracketWidth, PerSide},
+};
 use crate::{
     option_series::{OptionSeries, Rotation, SetChange},
     rolls::{Transition, front},
@@ -167,19 +185,7 @@ mod tick_rule;
 pub use event_times::EventTimes;
 pub use tick_rule::TickRule;
 
-/// The names of a side model's features: `names`, then the target's `payoff` names.
-#[must_use]
-pub fn side_names(names: &[String], payoff: &[String]) -> Vec<String> {
-    names.iter().chain(payoff).cloned().collect()
-}
-
-/// A side model's row: the decision's `features`, then its side's `payoff` features.
-#[must_use]
-pub fn side_row(features: &[f64], payoff: &[f64]) -> Vec<f64> {
-    features.iter().chain(payoff).copied().collect()
-}
-
-/// The names of the last values of a meta model's rows.
+/// The names of the last values of a filtering meta model's rows.
 pub const PICKED_FEATURES: [&str; 3] = ["picked_side", "level", "side_call"];
 
 fn picked_values(side: OrderSide, expected: Expected) -> [f64; 3] {
@@ -187,25 +193,75 @@ fn picked_values(side: OrderSide, expected: Expected) -> [f64; 3] {
     [side, expected.level, expected.side_call]
 }
 
-/// The names of a meta model's features: `names`, then `PICKED_FEATURES`.
-#[must_use]
-pub fn meta_names(names: &[String]) -> Vec<String> {
-    names
-        .iter()
-        .cloned()
-        .chain(PICKED_FEATURES.map(String::from))
-        .collect()
+/// The features one model level reads (`FeatureSet::level`): those of both levels and its own, in
+/// the order of the set's.
+///
+/// It turns a decision's features, a value for each of the set's, into its level's rows. Each row
+/// holds the level's features, then its label's rule's extras.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LevelFeatures {
+    /// The place of each of its features among the set's.
+    positions: Vec<usize>,
+    names: Vec<String>,
 }
 
-/// A meta model's row: the sides' `features`, then the `side` picked (1 a buy, -1 a sell), then the
-/// level and side call from `expected`.
-#[must_use]
-pub fn meta_row(features: &[f64], side: OrderSide, expected: Expected) -> Vec<f64> {
-    features
-        .iter()
-        .copied()
-        .chain(picked_values(side, expected))
-        .collect()
+impl LevelFeatures {
+    /// The names of its features, in the order of their values.
+    #[must_use]
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// The values of its features, of `features`, a value for each of the set's.
+    #[must_use]
+    pub fn row(&self, features: &[f64]) -> Vec<f64> {
+        self.positions.iter().map(|&i| features[i]).collect()
+    }
+
+    /// The names of a side model's features: its own, then the target's `payoff` names.
+    #[must_use]
+    pub fn side_names(&self, payoff: &[String]) -> Vec<String> {
+        self.names.iter().chain(payoff).cloned().collect()
+    }
+
+    /// A side model's row: its features of the decision's `features`, then the side's `payoff`
+    /// features.
+    #[must_use]
+    pub fn side_row(&self, features: &[f64], payoff: &[f64]) -> SideRow {
+        SideRow {
+            features: self
+                .row(features)
+                .into_iter()
+                .chain(payoff.iter().copied())
+                .collect(),
+        }
+    }
+
+    /// Each side's row (`side_row`), of each side's `payoffs`.
+    #[must_use]
+    pub fn side_rows(&self, features: &[f64], payoffs: PerSide<&[f64]>) -> PerSide<SideRow> {
+        payoffs.map(|payoff| self.side_row(features, payoff))
+    }
+
+    /// The names of a filtering meta model's features: its own, then `PICKED_FEATURES`.
+    #[must_use]
+    pub fn meta_names(&self) -> Vec<String> {
+        self.names
+            .iter()
+            .cloned()
+            .chain(PICKED_FEATURES.map(String::from))
+            .collect()
+    }
+
+    /// A filtering meta model's row: its features of the decision's `features`, then the `side`
+    /// picked (1 a buy, -1 a sell), then the level and side call from `expected`.
+    #[must_use]
+    pub fn meta_row(&self, features: &[f64], side: OrderSide, expected: Expected) -> Vec<f64> {
+        self.row(features)
+            .into_iter()
+            .chain(picked_values(side, expected))
+            .collect()
+    }
 }
 
 /// A Nautilus indicator exposing its current value.
@@ -362,6 +418,8 @@ struct Reading {
 /// A strategy's features, built once with `FeatureSet::builder`.
 pub struct FeatureSet {
     names: Vec<String>,
+    /// The one level that reads each feature, in the order of the names, or `None` if both do.
+    levels: Vec<Option<Level>>,
     slots: RefCell<Vec<Slot>>,
     /// What each slot is in a log: `feature <name>`, or the event filter and its table.
     labels: Vec<String>,
@@ -416,7 +474,9 @@ pub struct FeatureSetBuilder {
 }
 
 enum Name {
-    Table(&'static str),
+    /// A feature from its table, with the one level that reads it, or `None` if both do.
+    Table(&'static str, Option<Level>),
+    /// A raw feature, which both levels read.
     Given(String),
     /// The event filter, by its table. It names no feature.
     EventFilter(&'static str),
@@ -445,6 +505,31 @@ impl FeatureSet {
     #[must_use]
     pub fn names(&self) -> &[String] {
         &self.names
+    }
+
+    /// The features `level` reads: those of both levels and its own, in the order of the names.
+    #[must_use]
+    pub fn level(&self, level: Level) -> LevelFeatures {
+        let (positions, names) = self
+            .names
+            .iter()
+            .zip(&self.levels)
+            .enumerate()
+            .filter(|(_, (_, only))| only.is_none_or(|only| only == level))
+            .map(|(i, (name, _))| (i, name.clone()))
+            .unzip();
+        LevelFeatures { positions, names }
+    }
+
+    /// The names of the features `level` alone reads, in their order.
+    #[must_use]
+    pub fn only(&self, level: Level) -> Vec<&str> {
+        self.names
+            .iter()
+            .zip(&self.levels)
+            .filter(|(_, only)| **only == Some(level))
+            .map(|(name, _)| name.as_str())
+            .collect()
     }
 
     /// The value of each feature, in the order of the names, if every feature is initialized.
@@ -1028,7 +1113,8 @@ impl ActorIndicator for FeatureSet {
 }
 
 impl FeatureSetBuilder {
-    /// Declares the feature of `declared`, built from its table in `indicators`, on `series`.
+    /// Declares the feature of `declared`, built from its table in `indicators`, on `series`, for
+    /// the level `declared` names, or both.
     ///
     /// `build` refuses an empty list of series, a custom series if the feature has no custom
     /// handler, and an option series if it has no reset hook. The load refuses a missing, unparsable or refused table for an indicator the
@@ -1051,13 +1137,14 @@ impl FeatureSetBuilder {
         A::Indicator: Feature + 'static,
     {
         let feature = Box::new(self.built(declared, indicators));
-        self.indicator(declared.name(), series, feature)
+        self.indicator(declared.name(), declared.level(), series, feature)
     }
 
     /// Declares the event filter of `declared`, built from its table in `indicators`, on `series`.
     ///
-    /// A filter of time alone reads no series. `build` refuses a second event filter, a custom
-    /// series if the filter has no custom handler, and an option series if it has no reset hook.
+    /// A filter of time alone reads no series. `build` refuses a second event filter, one declared
+    /// for a level alone (`Declared::primary`, `Declared::meta`), a custom series if the filter has
+    /// no custom handler, and an option series if it has no reset hook.
     /// The load refuses its table as a feature's
     /// (`feature`).
     ///
@@ -1080,13 +1167,21 @@ impl FeatureSetBuilder {
         let table = declared.name();
         let declared_first = self.names.iter().find_map(|name| match name {
             Name::EventFilter(first) => Some(*first),
-            Name::Table(_) | Name::Given(_) => None,
+            Name::Table(..) | Name::Given(_) => None,
         });
 
         if let Some(first) = declared_first {
             self.refused.push(format!(
                 "the set declares the event filter of [indicators.{table}] beside that of \
                  [indicators.{first}]: a strategy decides on one event filter"
+            ));
+        }
+
+        if let Some(level) = declared.level() {
+            self.refused.push(format!(
+                "the event filter of [indicators.{table}] is declared for the {} level alone: the \
+                 event filter decides when the strategy decides, and has no level",
+                level.name()
             ));
         }
         let mut filter: Box<dyn EventFilter> = Box::new(self.built(declared, indicators));
@@ -1174,6 +1269,7 @@ impl FeatureSetBuilder {
     /// (`Fingerprint::with`):
     /// - The names in order.
     /// - `series <series>` of each feature.
+    /// - `level <name> <level>` of each feature of a level alone.
     /// - `event filter indicators.<table> series <series>`, with an event filter.
     /// - `indicators.<table> <arguments>` of each table by name
     ///   (`IndicatorsConfig::canonical_args`), the event filter's among them.
@@ -1186,8 +1282,8 @@ impl FeatureSetBuilder {
     /// - No feature is declared.
     /// - A feature is declared on no series, on a custom series it has no custom handler for, or on
     ///   an option series it has no reset hook for (see `feature`).
-    /// - A second event filter is declared, or one on a custom series it has no custom handler for
-    ///   or an option series it has no reset hook for (see `event_filter`).
+    /// - A second event filter is declared, one for a level alone, or one on a custom series it has
+    ///   no custom handler for or an option series it has no reset hook for (see `event_filter`).
     /// - Two features share a name.
     /// - A feature or the event filter over the target's bracket is given no width.
     /// - A width is given twice or read by no feature or event filter (see `bracket`).
@@ -1203,14 +1299,14 @@ impl FeatureSetBuilder {
         if let Some(refused) = self.refused.first() {
             anyhow::bail!("{refused}");
         }
-        let (mut names, mut labels, mut filtering) = (vec![], vec![], None);
+        let (mut names, mut levels, mut labels, mut filtering) = (vec![], vec![], vec![], None);
         for (name, slot) in self.names.iter().zip(&self.slots) {
-            let feature = match name {
-                Name::Table(table) if self.feeds_several(table) => {
-                    format!("{}:{table}", slot.series())
+            let (feature, level) = match name {
+                Name::Table(table, level) if self.feeds_several(table) => {
+                    (format!("{}:{table}", slot.series()), *level)
                 }
-                Name::Table(table) => (*table).to_string(),
-                Name::Given(name) => name.clone(),
+                Name::Table(table, level) => ((*table).to_string(), *level),
+                Name::Given(name) => (name.clone(), None),
                 Name::EventFilter(table) => {
                     labels.push(format!("event filter of [indicators.{table}]"));
                     filtering = Some(format!(
@@ -1222,6 +1318,7 @@ impl FeatureSetBuilder {
             };
             labels.push(format!("feature {feature}"));
             names.push(feature);
+            levels.push(level);
         }
         let mut seen = BTreeSet::new();
         if let Some(name) = names.iter().find(|name| !seen.insert(*name)) {
@@ -1265,6 +1362,9 @@ impl FeatureSetBuilder {
             .iter()
             .filter(|slot| !matches!(slot, Slot::EventFilter(..)))
             .map(|slot| format!("series {}", slot.series()));
+        let read_by = names.iter().zip(&levels).filter_map(|(name, level)| {
+            level.map(|level| format!("level {name} {}", level.name()))
+        });
         let arguments = self
             .arguments
             .iter()
@@ -1275,6 +1375,7 @@ impl FeatureSetBuilder {
             .iter()
             .cloned()
             .chain(series)
+            .chain(read_by)
             .chain(filtering)
             .chain(arguments)
             .chain([version, warmup])
@@ -1283,6 +1384,7 @@ impl FeatureSetBuilder {
             });
         Ok(Rc::new(FeatureSet {
             names,
+            levels,
             slots: RefCell::new(slots),
             labels,
             width: self.width,
@@ -1308,6 +1410,7 @@ impl FeatureSetBuilder {
     fn indicator(
         mut self,
         table: &'static str,
+        level: Option<Level>,
         series: &[Series],
         mut feature: Box<dyn Feature>,
     ) -> Self {
@@ -1333,7 +1436,7 @@ impl FeatureSetBuilder {
             );
         }
         let sources = series.iter().map(Source::of).collect();
-        self.declare(Name::Table(table), Slot::Feature(sources, feature))
+        self.declare(Name::Table(table, level), Slot::Feature(sources, feature))
     }
 
     /// Refuses each custom series among `series` of `reader`, which has no custom `handler`.
@@ -1363,7 +1466,7 @@ impl FeatureSetBuilder {
     fn feeds_several(&self, table: &str) -> bool {
         self.names
             .iter()
-            .filter(|name| matches!(name, Name::Table(of) if *of == table))
+            .filter(|name| matches!(name, Name::Table(of, _) if *of == table))
             .nth(1)
             .is_some()
     }

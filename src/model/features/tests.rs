@@ -23,6 +23,7 @@ use rust_decimal::Decimal;
 use super::{testing::BOOK, *};
 use crate::{
     model::{
+        config,
         decide::DecisionRule,
         targets::{BracketSpec, Distance, Target, TargetConfig},
     },
@@ -1853,4 +1854,160 @@ fn the_fingerprint_changes_with_the_option_series_a_feature_reads() {
     ] {
         assert_ne!(base, fingerprint(other.clone()), "{other}");
     }
+}
+
+/// Last mids of AUD (the meta's alone), of GBP (both levels') and of EUR (the primary's alone).
+fn by_level() -> Rc<FeatureSet> {
+    let tables = tables();
+    FeatureSet::builder()
+        .feature(&[quotes(AUD)], LAST.meta(), &tables)
+        .feature(&[quotes(GBP)], LAST, &tables)
+        .feature(&[quotes("EUR/USD.SIM")], LAST.primary(), &tables)
+        .build()
+        .unwrap()
+}
+
+#[rstest]
+fn the_set_names_every_feature_whatever_its_level() {
+    assert_eq!(
+        by_level().names(),
+        [
+            "QuoteTick of AUD/USD.SIM:last",
+            "QuoteTick of GBP/USD.SIM:last",
+            "QuoteTick of EUR/USD.SIM:last",
+        ]
+    );
+}
+
+#[rstest]
+#[case::the_primary(
+    config::Level::Primary,
+    &["QuoteTick of GBP/USD.SIM:last", "QuoteTick of EUR/USD.SIM:last"]
+)]
+#[case::the_meta(
+    config::Level::Meta,
+    &["QuoteTick of AUD/USD.SIM:last", "QuoteTick of GBP/USD.SIM:last"]
+)]
+fn a_level_reads_the_features_of_both_levels_and_its_own_in_their_order(
+    #[case] level: config::Level,
+    #[case] names: &[&str],
+) {
+    assert_eq!(by_level().level(level).names(), names);
+}
+
+#[rstest]
+fn a_set_without_a_level_reads_every_feature_at_each_level() {
+    let tables = tables();
+    let features = FeatureSet::builder()
+        .feature(&[quotes(AUD)], LAST, &tables)
+        .feature(&[quotes(GBP)], TWO, &tables)
+        .build()
+        .unwrap();
+
+    for level in [config::Level::Primary, config::Level::Meta] {
+        assert_eq!(features.level(level).names(), features.names(), "{level:?}");
+        assert_eq!(
+            features.level(level).row(&[0.7, 0.9]),
+            [0.7, 0.9],
+            "{level:?}"
+        );
+    }
+}
+
+#[rstest]
+fn a_side_models_row_is_its_levels_features_then_its_sides_payoff() {
+    let primary = by_level().level(config::Level::Primary);
+
+    assert_eq!(
+        primary.side_names(&["stop_loss_r".to_string()]),
+        [
+            "QuoteTick of GBP/USD.SIM:last",
+            "QuoteTick of EUR/USD.SIM:last",
+            "stop_loss_r"
+        ]
+    );
+    assert_eq!(
+        primary.side_row(&[0.7, 0.9, 1.1], &[2.0]).features,
+        [0.9, 1.1, 2.0]
+    );
+}
+
+#[rstest]
+fn a_filtering_metas_row_is_its_levels_features_then_the_side_picked_its_level_and_side_call() {
+    let meta = by_level().level(config::Level::Meta);
+    let expected = Expected {
+        level: 0.25,
+        side_call: -0.5,
+    };
+
+    assert_eq!(
+        meta.meta_names(),
+        [
+            "QuoteTick of AUD/USD.SIM:last",
+            "QuoteTick of GBP/USD.SIM:last",
+            "picked_side",
+            "level",
+            "side_call",
+        ]
+    );
+    assert_eq!(
+        meta.meta_row(&[0.7, 0.9, 1.1], OrderSide::Sell, expected),
+        [0.7, 0.9, -1.0, 0.25, -0.5]
+    );
+}
+
+#[rstest]
+fn the_features_a_level_alone_reads_are_named_by_it() {
+    let features = by_level();
+
+    assert_eq!(
+        features.only(config::Level::Meta),
+        ["QuoteTick of AUD/USD.SIM:last"]
+    );
+    assert_eq!(
+        features.only(config::Level::Primary),
+        ["QuoteTick of EUR/USD.SIM:last"]
+    );
+}
+
+fn read_by(declared: Declared<EmaArgs>) -> Rc<FeatureSet> {
+    let tables = tables();
+    FeatureSet::builder()
+        .feature(&[quotes(AUD)], declared, &tables)
+        .feature(&[quotes(GBP)], TWO, &tables)
+        .build()
+        .unwrap()
+}
+
+#[rstest]
+fn the_fingerprint_changes_with_a_features_level_and_the_names_do_not() {
+    let both = read_by(LAST);
+    let (primary, meta) = (read_by(LAST.primary()), read_by(LAST.meta()));
+
+    assert_eq!(both.fingerprint(), read_by(LAST).fingerprint());
+    assert_ne!(both.fingerprint(), primary.fingerprint());
+    assert_ne!(both.fingerprint(), meta.fingerprint());
+    assert_ne!(primary.fingerprint(), meta.fingerprint());
+    for features in [&primary, &meta] {
+        assert_eq!(features.names(), both.names());
+    }
+}
+
+#[rstest]
+#[case::for_the_primary(testing::RISE.primary())]
+#[case::for_the_meta(testing::RISE.meta())]
+fn an_event_filter_declared_for_a_level_is_refused_when_the_set_is_built(
+    #[case] filter: Declared<testing::RiseArgs>,
+) {
+    let tables = filter_tables("0.0");
+
+    let err = FeatureSet::builder()
+        .event_filter(&[quotes(AUD)], filter, &tables)
+        .feature(&[quotes(AUD)], LAST, &tables)
+        .build()
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("[indicators.rise]"), "{err}");
+    assert!(err.contains("level"), "{err}");
 }

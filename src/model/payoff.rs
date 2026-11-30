@@ -10,7 +10,7 @@
 //!
 //! An expected R is a finite `R` (`deciding::DecidingModels::pick_among`). The rules for picking
 //! (`pick`):
-//! - A side trades if its expected R is at or above its margin (`ModelConfig::margins`,
+//! - A side trades if its expected R is at or above its margin (`config::Margin::PerSide`,
 //!   `deciding::DecidingModels::pick_among`).
 //! - Of two sides that trade, the one with the larger expected R is picked.
 //! - At a tie, no side is picked.

@@ -6,8 +6,9 @@
 //! - The model config.
 //! - The data requirements.
 //!
-//! The blueprint checks the decision rule and the target against the requirements as it is built,
-//! so nothing built from it checks them again.
+//! The blueprint checks the decision rule and the target against the requirements, and the
+//! features' levels against the model's, as it is built, so nothing built from it checks them
+//! again.
 //!
 //! Every part of the strategy's model is built from its blueprint, the only caller of the dataset
 //! fingerprint (`dataset::fingerprint`).
@@ -23,7 +24,7 @@ use std::{path::Path, rc::Rc};
 use nautilus_model::identifiers::StrategyId;
 
 use super::{
-    config::ModelConfig,
+    config::{Level, ModelConfig},
     dataset::{self, Dataset},
     features::{FeatureSet, Fingerprint},
     schedule::Schedule,
@@ -59,6 +60,8 @@ impl ModelBlueprint {
     /// - The decision rule is invalid (`DecisionRule::validate`).
     /// - The target is invalid for the decision rule and `requirements`
     ///   (`TargetConfig::validate`).
+    /// - A feature is declared for the meta alone and the model has no meta, naming each such
+    ///   feature.
     pub fn new(
         strategy_id: StrategyId,
         features: Rc<FeatureSet>,
@@ -67,6 +70,12 @@ impl ModelBlueprint {
     ) -> anyhow::Result<Self> {
         config.decision.validate()?;
         config.target.validate(config.decision, &requirements)?;
+        let unread = features.only(Level::Meta);
+        anyhow::ensure!(
+            config.levels.meta.is_some() || unread.is_empty(),
+            "the features {unread:?} are declared for the meta alone (`Declared::meta`), and the \
+             model has no [model.meta] to read them"
+        );
         Ok(Self {
             strategy_id,
             features,
@@ -161,9 +170,16 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::model::{
-        decide::DecisionRule,
-        deciding::testing::{STRATEGY, at, baseline, config, features, requirements},
+    use crate::{
+        model::{
+            decide::DecisionRule,
+            deciding::testing::{
+                AUD, STRATEGY, at, baseline, config, features, meta, requirements, with_meta,
+            },
+            features::testing::{MID, tables},
+            store::StoredLevel,
+        },
+        strategy::{Declared, EmaArgs, Series},
     };
 
     fn blueprint(config: ModelConfig) -> anyhow::Result<ModelBlueprint> {
@@ -200,6 +216,47 @@ mod tests {
         assert!(err.contains("EUR/USD.SIM"), "{err}");
     }
 
+    /// The last mid of AUD/USD, as the meta alone, or the primary alone, reads it.
+    fn mid_of(declared: Declared<EmaArgs>) -> Rc<FeatureSet> {
+        FeatureSet::builder()
+            .feature(
+                &[Series::quotes(InstrumentId::from(AUD))],
+                declared,
+                &tables(),
+            )
+            .build()
+            .unwrap()
+    }
+
+    fn blueprint_on(
+        features: Rc<FeatureSet>,
+        config: ModelConfig,
+    ) -> anyhow::Result<ModelBlueprint> {
+        ModelBlueprint::new(StrategyId::from(STRATEGY), features, config, requirements())
+    }
+
+    #[rstest]
+    fn a_feature_of_the_meta_alone_without_a_meta_is_refused_naming_it() {
+        let err = format!(
+            "{:#}",
+            blueprint_on(mid_of(MID.meta()), config()).unwrap_err()
+        );
+
+        assert!(err.contains("mid"), "{err}");
+        assert!(err.contains("model.meta"), "{err}");
+    }
+
+    #[rstest]
+    #[case::of_the_meta_beside_a_meta(MID.meta(), with_meta(meta()))]
+    #[case::of_the_primary_without_a_meta(MID.primary(), config())]
+    #[case::of_the_primary_beside_a_meta(MID.primary(), with_meta(meta()))]
+    fn a_feature_of_a_level_the_strategy_has_is_built(
+        #[case] declared: Declared<EmaArgs>,
+        #[case] config: ModelConfig,
+    ) {
+        assert!(blueprint_on(mid_of(declared), config).is_ok());
+    }
+
     #[rstest]
     fn the_dataset_and_the_model_store_of_a_model_stored_carry_one_fingerprint() {
         let dir = tempfile::tempdir().unwrap();
@@ -208,7 +265,10 @@ mod tests {
             .stored(&dir.path().join("catalog"), &dir.path().join("models"))
             .unwrap();
         let mut published = baseline("2026-10-22T00:00:00Z", 8);
-        published.sides[0].manifest.fingerprint = model.dataset.fingerprint().to_string();
+        let StoredLevel::Pair { sides, .. } = &mut published.levels.primary else {
+            panic!("{published:?}");
+        };
+        sides[0].manifest.fingerprint = model.dataset.fingerprint().to_string();
         model.models.publish(&published).unwrap();
         let mut model_sets = model.models.swap();
 

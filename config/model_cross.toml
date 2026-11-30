@@ -64,9 +64,12 @@ target = { bracket = { take_profit = { atr = 2.0 }, stop = { atr = 1.0 }, atr = 
 # models are retrained weekly on the last 180 days, about 128 weekdays and
 # 105 rows, the last 60 days the calibration slice, about 35 rows.
 retrain = "168h"
+dataset = { commission = { rate = "0.00003" }, balance = "10000 USD" }
+
+[model.primary]
+label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
 window = "4320h"
 calibration = "1440h"
-margins = { long = "0.03R", short = "0.03R" }
 # A train fails, publishing nothing, if its fit slice or its calibration
 # slice holds fewer than 20 rows.
 min_rows = 20
@@ -75,4 +78,3 @@ min_rows = 20
 # or so split into two or three leaves, too few for the learner's default
 # leaves of 200 rows.
 learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.05, num_leaves = 4, min_data_in_leaf = 20 }
-dataset = { commission = { rate = "0.00003" }, balance = "10000 USD" }

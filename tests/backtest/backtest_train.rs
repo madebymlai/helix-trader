@@ -13,10 +13,10 @@ use std::{path::Path, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{Margins, ModelConfig},
-        features::{Feature, FeatureSet, side_names},
+        config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
+        features::{Feature, FeatureSet},
         learner::{LearnerConfig, LightGbmConfig},
-        store::StoredModelSet,
+        store::{StoredLevel, StoredModelSet},
         targets::Side,
         train::{Outcome, Training},
     },
@@ -106,16 +106,23 @@ fn config() -> ModelConfig {
         .target(target())
         .retrain(SignedDuration::from_hours(24))
         .dataset(venue())
-        .window(SignedDuration::from_hours(70))
-        .calibration(SignedDuration::from_hours(12))
-        .margins(Margins {
-            long: Some(R::new(0.0)),
-            short: Some(R::new(0.0)),
+        .levels(Levels {
+            primary: LevelConfig::builder()
+                .label(Label::NetR(NetR {
+                    margin: Margin::PerSide(Margins {
+                        long: Some(R::new(0.0)),
+                        short: Some(R::new(0.0)),
+                    }),
+                }))
+                .window(SignedDuration::from_hours(70))
+                .calibration(SignedDuration::from_hours(12))
+                .min_rows(5)
+                .learner(LearnerConfig::LightGbm(
+                    LightGbmConfig::builder().min_data_in_leaf(20).build(),
+                ))
+                .build(),
+            meta: None,
         })
-        .min_rows(5)
-        .learner(LearnerConfig::LightGbm(
-            LightGbmConfig::builder().min_data_in_leaf(20).build(),
-        ))
         .build()
 }
 
@@ -170,12 +177,17 @@ fn train_at_t_publishes_each_side_whose_probes_reload_to_identical_predictions()
         .to_string();
 
     // A side's model reads the strategy's features, then the bracket's payoff features
-    let names = side_names(features().names(), &target().payoff_names());
+    let names = features()
+        .level(Level::Primary)
+        .side_names(&target().payoff_names());
     let model_set = model_set(models.path(), t());
     assert_eq!(model_set.valid_from, t());
-    assert!(model_set.calibration.side_call.is_some());
-    assert_eq!(model_set.meta, None);
-    for (side, stored) in Side::BOTH.into_iter().zip(model_set.sides) {
+    let StoredLevel::Pair { sides, calibration } = model_set.levels.primary else {
+        panic!("{:?}", model_set.levels.primary);
+    };
+    assert!(calibration.side_call.is_some());
+    assert_eq!(model_set.levels.meta, None);
+    for (side, stored) in Side::BOTH.into_iter().zip(sides) {
         assert_eq!(stored.manifest.side, Some(side));
         assert_eq!(stored.manifest.calibration, None, "{side:?}");
         assert_eq!(

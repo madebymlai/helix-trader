@@ -3,54 +3,49 @@
 //!
 //! `deciding` picks the side among the side models by each side's calibrated expected R
 //! (`store::Pair::expect`, `payoff::pick`). The meta decides only when a side is picked. Its
-//! input is the strategy's features without the payoff features of either side, then the side
-//! picked and the decision's calibrated level and side call (`PICKED_FEATURES`).
+//! input is the features it reads (`features::LevelFeatures`) without the payoff features of either
+//! side, then the side picked and the decision's calibrated level and side call
+//! (`PICKED_FEATURES`).
 //!
 //! The meta learns the realized net R of the trade on the side picked, as a regression. That R is
 //! the trade's net P&L over its unit. The meta reads both from its row, as the side models do
 //! (`dataset::DatasetRow`). A row opens a long and a short at every decision, so the meta needs no
 //! replay of its own. It takes the trade when its calibrated expected R clears its margin
-//! (`earnings::MetaMargin`).
+//! (`R::reached_by`).
 //!
 //! The meta's rows come from its window, which reaches back from its train. Each row is decided
 //! through the code a strategy decides through (`deciding::DecidingModels::pick_among`). The
 //! decider is the out-of-fold pair that the train fits as of the window's start (`train`), so the
-//! rows are out of sample. No store holds the out-of-fold pair. The meta decides beside the sides
+//! rows are out of sample. No store holds the out-of-fold pair. The meta decides beside the primary
 //! that its train fits as of its own time, in the one model set the train publishes. A row with no
 //! side picked is not a row of the meta.
 //!
 //! There are two levels at most: a meta section has no meta of its own (`config`).
 
-use super::{
-    dataset::DatasetRow,
-    deciding::{Picked, SideRow},
-    earnings::Example,
-    features::meta_row,
-    targets::PerSide,
-};
+use super::{dataset::DatasetRow, deciding::Picked, earnings::Example, features::LevelFeatures};
 
 /// Returns the meta's examples from the dataset `rows`, in time order.
 ///
-/// Each row on which `pick` picks a side gives one example. It holds the row's features with that
-/// side and the decision's level and side call, and the trade on that side with its unit.
+/// Each row on which `pick` picks a side gives one example. It holds the row's values of the
+/// meta's `features` with that side and the decision's level and side call, and the trade on that
+/// side with its unit.
 ///
 /// # Errors
 ///
 /// Returns an error if `pick` fails.
 pub(super) fn examples(
     rows: &[&DatasetRow],
-    mut pick: impl FnMut(&PerSide<SideRow>) -> anyhow::Result<Option<Picked>>,
+    features: &LevelFeatures,
+    mut pick: impl FnMut(&DatasetRow) -> anyhow::Result<Option<Picked>>,
 ) -> anyhow::Result<Vec<Example>> {
     let mut examples = vec![];
 
     for row in rows {
-        let Some(picked) = pick(&row.sides())? else {
+        let Some(picked) = pick(row)? else {
             continue;
         };
-        examples.push(Example {
-            features: meta_row(&row.features, picked.side.order_side(), picked.expected),
-            ..Example::of_side(row, picked.side)
-        });
+        let meta_row = features.meta_row(&row.features, picked.side.order_side(), picked.expected);
+        examples.push(Example::on(row, picked.side, meta_row));
     }
     Ok(examples)
 }
@@ -65,7 +60,8 @@ mod tests {
     use crate::{
         model::{
             calibration::Expected,
-            deciding::testing::at,
+            config::Level,
+            deciding::testing::{at, features},
             targets::{Exit, Side},
         },
         strategy::risk::R,
@@ -93,6 +89,11 @@ mod tests {
         }
     }
 
+    /// The meta's features: the last mid alone.
+    fn meta_features() -> LevelFeatures {
+        features().level(Level::Meta)
+    }
+
     fn picked(side: Side) -> Picked {
         Picked {
             side,
@@ -113,7 +114,7 @@ mod tests {
         ];
         let mut picks = [None, Some(picked(Side::Long)), Some(picked(Side::Short))].into_iter();
 
-        let examples = examples(&rows.iter().collect::<Vec<_>>(), |_| {
+        let examples = examples(&rows.iter().collect::<Vec<_>>(), &meta_features(), |_| {
             Ok(picks.next().unwrap())
         })
         .unwrap();
@@ -129,7 +130,7 @@ mod tests {
     fn a_pick_failing_fails_the_metas_examples() {
         let rows = [row("2026-01-06T08:00:00Z")];
 
-        let err = examples(&rows.iter().collect::<Vec<_>>(), |_| {
+        let err = examples(&rows.iter().collect::<Vec<_>>(), &meta_features(), |_| {
             anyhow::bail!("the model fails to predict")
         })
         .unwrap_err();

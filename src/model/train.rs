@@ -3,28 +3,32 @@
 //! The binary's `train` uses it at one time, or at each retrain time of a span
 //! (`Training::retrain_times`). Live retrains use it too. A backtest trains nothing (`walk`).
 //!
-//! A strategy has a model for each side it trades (`ModelConfig::margins`). It has a meta model if
-//! it has one (`model::meta`). A side's model regresses that side's realized net R
-//! (`earnings::Example::realized`) on a row's features, then the side's payoff features
+//! A strategy's levels (`config::Levels`) are a primary and, if it has one, a meta
+//! (`model::meta`). Each level's models follow its label's rule, and the train branches on the pair
+//! of rules in one place (`Training::model_set`). The primary's per-side `margin` gives it a model
+//! for each side it trades. A side's model regresses that side's realized net R
+//! (`earnings::Example::realized`) on a row's values of the primary's features
+//! (`features::LevelFeatures`), then the side's payoff features
 //! (`dataset::DatasetRow::side`). It uses the names its model store checks
-//! (`store::SideLevel::feature_names`). The sides share rows, window and calibration.
+//! (`store::ModelLevel::feature_names`). The sides share rows, window and calibration. The meta's
+//! single `margin` gives it one model.
 //!
 //! A train publishes the models as one model set (`store::StoredModelSet`) valid from its time, or
-//! publishes nothing. A decision uses the sides and meta of one train together.
+//! publishes nothing. A decision uses the primary and meta of one train together.
 //!
 //! The schedule's plan (`schedule::Schedule::plan`) decides what a train at `t` does:
 //! - If the store holds a model set valid exactly from `t`, the train keeps it and replays nothing.
-//! - Otherwise it trains a model set. The sides are fitted as of `t`. The meta is fitted at `t` on
+//! - Otherwise it trains a model set. The primary is fitted as of `t`. The meta is fitted at `t` on
 //!   the picks of an out-of-fold pair, which is fitted as of `t` less the meta's window.
 //!
 //! The train reads nothing else from the store.
 //!
 //! A model fitted as of `t'` takes the rows of the window that ends at `t'`
-//! (`ModelConfig::window`). It drops the rows not settled at `t'`, so no row's target reaches past
+//! (`LevelConfig::window`). It drops the rows not settled at `t'`, so no row's target reaches past
 //! `t'`. The purge is the target's limit, by construction. One replay builds the dataset's missing
 //! days (`Dataset::settled`).
 //!
-//! The last `C` of the window is the calibration slice (`ModelConfig::calibration`). The rest
+//! The last `C` of the window is the calibration slice (`LevelConfig::calibration`). The rest
 //! before it is the fit slice. Both slices are purged the same way (`split`).
 //! - Each side is fitted on the rows of `[t' - W, t' - C)` settled by `t' - C`.
 //! - The pair is calibrated together (`calibration::Ksplit`) on both sides' predictions and R, on
@@ -32,31 +36,31 @@
 //!
 //! There is no holdout and no gate. Out-of-sample evidence comes from a backtest
 //! (`walk::WalkForward::scores`). A train fails, and publishes nothing, when:
-//! - A slice has fewer rows than its level's minimum (`ModelConfig::min_rows`).
+//! - A slice has fewer rows than its level's minimum (`LevelConfig::min_rows`).
 //! - A model's prediction on a calibration row, or a calibration, is no finite number.
 //! - A model reloaded from what it saved does not predict its probes as fitted. A reader makes this
 //!   check before use (`store::StoredModel`).
 //!
 //! Otherwise the model set publishes whole (`store::ModelStore::publish`). It holds:
-//! - The sides, with the pair's calibration.
+//! - The primary's sides, with the pair's calibration.
 //! - Each model's baseline: the training mean of R on the rows it was fitted and calibrated on.
 //! - A manifest that probes each model on rows of the calibration slice.
 //!
 //! The manifest is written last, and it makes the set visible.
 //!
 //! A meta's rows are the picks of an out-of-fold pair. The train fits the pair in the same train on
-//! the same replay as of `t - Wm`, where `Wm` is the meta's window (`MetaConfig::window`). The pair
-//! is held to the sides' minimum, so a short slice fails the train, naming the pair.
+//! the same replay as of `t - Wm`, where `Wm` is the meta's window (`LevelConfig::window`). The
+//! pair is held to the primary's minimum, so a short slice fails the train, naming the pair.
 //!
 //! The pair decides every row of `[t - Wm, t)` settled by `t` through the decision path, and its
 //! picks come before any meta (`deciding::DecidingModels::pick_among`). It does so whatever the
 //! store holds. These rows are out of sample for the pair (`meta::examples`).
 //!
 //! The meta regresses the realized net R of the picked side's trade. It has its own calibration
-//! slice (`MetaConfig::calibration`) and is calibrated by its level line alone. It is held to its
-//! own minimum (`MetaConfig::min_rows`) and checked as a side is. Its manifest records the pair's
+//! slice (`LevelConfig::calibration`) and is calibrated by its level line alone. It is held to its
+//! own minimum (`LevelConfig::min_rows`) and checked as a side is. Its manifest records the pair's
 //! time (`store::ModelManifest::out_of_fold`). The pair is not published: the model set ships the
-//! sides fitted as of `t`. Every model set of a strategy with a meta holds a meta.
+//! primary fitted as of `t`. Every model set of a strategy with a meta holds a meta.
 //!
 //! A train never errors. A failure is an outcome with its reason (`Failure`). It publishes nothing,
 //! and the current model set keeps deciding. `Reached` holds the figures the train reached, whether
@@ -72,33 +76,39 @@ use nautilus_core::UnixNanos;
 use super::{
     blueprint::Stored,
     calibration::{self, Ksplit},
+    config::{Label, Levels, Margin, Margins, NetR},
     dataset::{Dataset, DatasetRow, DaysRead, SchemaMismatch},
-    deciding::{self, DecidingModels},
+    deciding::DecidingModels,
     earnings::Example,
+    features::LevelFeatures,
     learner::{LearnerConfig, SavedModel, TrainingSet},
     meta,
-    schedule::{Fit, Fits, Models, Plan, Schedule},
+    schedule::{Fit, Fits, Plan, Schedule},
     store::{
-        Baselined, MetaLevel, ModelManifest, ModelStore, Pair, Probe, SideModel, StoredModel,
-        StoredModelSet,
+        Baselined, ModelLevel, ModelManifest, ModelStore, Pair, Probe, SideModel, StoredLevel,
+        StoredModel, StoredModelSet,
     },
     targets::{Side, TargetConfig, TargetRow},
 };
 
 const PROBES: usize = 16;
 
-/// The training of one strategy's models: its sides, its meta model, or both.
+/// The training of one strategy's models: its primary, and its meta if it has one.
 #[derive(Debug)]
 pub struct Training {
     target: TargetConfig,
     dataset: Dataset,
     schedule: Schedule,
     models: ModelStore,
-    levels: Models<Level>,
+    levels: Levels<Fitting>,
 }
 
+/// How a level's models are fitted.
 #[derive(Debug)]
-struct Level {
+struct Fitting {
+    label: Label,
+    /// The features the level reads.
+    features: LevelFeatures,
     feature_names: Vec<String>,
     calibration: SignedDuration,
     min_rows: usize,
@@ -116,16 +126,15 @@ struct Fitted {
 }
 
 #[derive(Debug)]
-struct SideFit<'a> {
+struct SideFit {
     side: Side,
-    level: &'a Level,
     model: SideModel,
     saved: SavedModel,
 }
 
-struct PairFit<'a> {
+struct PairFit {
     pair: Pair,
-    sides: Vec<(&'a Level, Fitted)>,
+    sides: Vec<Fitted>,
 }
 
 /// What a train did, and the figures it reached doing it.
@@ -151,8 +160,8 @@ pub enum Outcome {
 pub struct Reached {
     /// The days of the dataset it read.
     pub days: Option<DaysRead>,
-    /// The slices of the sides fitted as of its time.
-    pub sides: Option<Slices>,
+    /// The slices of the primary fitted as of its time.
+    pub primary: Option<Slices>,
     /// The slices of the out-of-fold pair, if the strategy has a meta.
     pub out_of_fold: Option<Slices>,
     /// The slices of the meta.
@@ -186,19 +195,7 @@ impl Training {
             schedule,
         } = model;
         let config = blueprint.config();
-        let side = |side| {
-            models.side(side).map(|traded| Level {
-                feature_names: traded.feature_names().to_vec(),
-                calibration: config.calibration,
-                min_rows: config.min_rows,
-                learner: config.learner.clone(),
-            })
-        };
-        let levels = Models {
-            long: side(Side::Long),
-            short: side(Side::Short),
-            meta: models.meta().map(Level::of_meta),
-        };
+        let levels = models.levels().map(|_, level| Fitting::of(level));
         Self {
             dataset,
             schedule,
@@ -251,6 +248,10 @@ impl Training {
     ///
     /// Returns an error if the replay, a fit, a check or the store fails, or a slice has fewer rows
     /// than its level's minimum. An error for the out-of-fold pair or the meta names it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pair of levels is one the config refuses at load (`config::Levels`).
     fn model_set(
         &self,
         fits: &Fits,
@@ -260,27 +261,48 @@ impl Training {
         let at = fits.at;
         let (rows, days) = self.dataset.settled(fits.replay_from(), at, replay)?;
         reached.days = Some(days);
-        let meta = fits
-            .out_of_fold
-            .zip(self.levels.meta.as_ref())
-            .map(|(out_of_fold, level)| self.meta(level, out_of_fold, at, &rows, reached))
-            .transpose()?;
-        let pair = self.pair(fits.sides, &rows, &mut reached.sides)?;
-        let calibration = pair.pair.calibration();
-        let sides = pair
+        let Label::NetR(NetR {
+            margin: Margin::PerSide(margins),
+        }) = self.levels.primary.label
+        else {
+            unreachable!("a primary with a single `margin` is refused at load")
+        };
+        let meta = match (&self.levels.meta, fits.out_of_fold) {
+            (Some(level), Some(out_of_fold))
+                if matches!(
+                    level.label,
+                    Label::NetR(NetR {
+                        margin: Margin::Single(_)
+                    })
+                ) =>
+            {
+                let meta = self.meta(level, margins, out_of_fold, at, &rows, reached)?;
+                Some(StoredLevel::One(Box::new(meta)))
+            }
+            (Some(_), _) => unreachable!(
+                "a meta behind a primary has a single `margin`, or is refused at load, and its \
+                 train fits out of fold (`Schedule::plan`)"
+            ),
+            _ => None,
+        };
+        let primary = self.pair(margins, fits.primary, &rows, &mut reached.primary)?;
+        let calibration = primary.pair.calibration();
+        let sides = primary
             .sides
             .into_iter()
-            .map(|(level, fitted)| self.stored(level, fitted))
+            .map(|fitted| self.stored(&self.levels.primary, fitted))
             .collect::<anyhow::Result<_>>()?;
         self.models.publish(&StoredModelSet {
             valid_from: at,
-            sides,
-            calibration,
-            meta,
+            levels: Levels {
+                primary: StoredLevel::Pair { sides, calibration },
+                meta,
+            },
         })
     }
 
-    /// Learns the meta model of `level` at `at` from the out-of-fold pair's picks on `rows`.
+    /// Learns the meta model of `level` at `at` from the picks on `rows` of the out-of-fold pair,
+    /// whose sides trade from `margins`.
     ///
     /// # Errors
     ///
@@ -290,14 +312,15 @@ impl Training {
     /// - The meta's fit or check fails, naming the meta.
     fn meta(
         &self,
-        level: &Level,
+        level: &Fitting,
+        margins: Margins,
         out_of_fold: Fit,
         at: Timestamp,
         rows: &[DatasetRow],
         reached: &mut Reached,
     ) -> anyhow::Result<StoredModel> {
         let pair = self
-            .pair(out_of_fold, rows, &mut reached.out_of_fold)
+            .pair(margins, out_of_fold, rows, &mut reached.out_of_fold)
             .with_context(|| format!("fitting the out-of-fold pair as of {}", out_of_fold.at))?
             .pair;
         let window = in_fit(
@@ -307,8 +330,10 @@ impl Training {
                 at,
             },
         );
-        let examples = meta::examples(&window, |sides| {
-            DecidingModels::pick_among(&pair, deciding::margins(&self.models), sides)
+        let primary = &self.levels.primary.features;
+        let examples = meta::examples(&window, &level.features, |row| {
+            let sides = primary.side_rows(&row.features, row.payoffs());
+            DecidingModels::pick_among(&pair, margins, &sides)
         })
         .context("making the meta model's rows")?;
         let fitted = level
@@ -318,8 +343,8 @@ impl Training {
             .context("checking the meta model")
     }
 
-    /// Fits the pair of sides on `rows` as `fit` says, and calibrates them together
-    /// (`Ksplit::fit`).
+    /// Fits the primary's pair of the sides `margins` trade on `rows` as `fit` says, and calibrates
+    /// them together (`Ksplit::fit`).
     ///
     /// # Errors
     ///
@@ -330,28 +355,20 @@ impl Training {
     /// - The calibration is no finite line.
     fn pair(
         &self,
+        margins: Margins,
         fit: Fit,
         rows: &[DatasetRow],
         slices: &mut Option<Slices>,
-    ) -> anyhow::Result<PairFit<'_>> {
+    ) -> anyhow::Result<PairFit> {
         let at = fit.at;
-        let levels: Vec<(Side, &Level)> = self
-            .models
-            .sides()
-            .filter_map(|traded| {
-                let side = traded.side();
-                self.levels.side(side).map(|level| (side, level))
-            })
-            .collect();
-        let cut = at - levels[0].1.calibration;
+        let level = &self.levels.primary;
+        let cut = at - level.calibration;
         let (fitted, calibrating) =
             split(in_fit(rows, fit), cut, |row| (row.ts_event, row.settled_at));
-        levels[0]
-            .1
-            .ensure_rows((cut, at), fitted.len(), calibrating.len(), slices)?;
-        let fits = levels
-            .iter()
-            .map(|&(side, level)| {
+        level.ensure_rows((cut, at), fitted.len(), calibrating.len(), slices)?;
+        let fits = margins
+            .sides()
+            .map(|(side, _)| {
                 fit_side(side, level, &fitted, &calibrating)
                     .with_context(|| format!("fitting the {} model", side.name()))
             })
@@ -361,7 +378,7 @@ impl Training {
             .map(|row| {
                 fits.iter()
                     .map(|fit| {
-                        let example = Example::of_side(row, fit.side);
+                        let example = Example::of_side(row, fit.side, &level.features);
                         let prediction = finite_prediction(
                             fit.model.predict(&example.features)?,
                             fit.side.name(),
@@ -390,7 +407,7 @@ impl Training {
         for (i, fit) in fits.into_iter().enumerate() {
             let probes = spread(calibrating.len())
                 .map(|row| Probe {
-                    row: calibrating[row].side(fit.side).features,
+                    row: calibrating[row].side(fit.side, &level.features).features,
                     prediction: predicted[row][i].0,
                 })
                 .collect();
@@ -402,7 +419,7 @@ impl Training {
                 saved: fit.saved,
                 probes,
             };
-            sides.push((fit.level, fitted));
+            sides.push(fitted);
             models.push((fit.side, fit.model));
         }
         Ok(PairFit {
@@ -416,7 +433,7 @@ impl Training {
     /// # Errors
     ///
     /// Returns an error if the model fails its check.
-    fn stored(&self, level: &Level, fitted: Fitted) -> anyhow::Result<StoredModel> {
+    fn stored(&self, level: &Fitting, fitted: Fitted) -> anyhow::Result<StoredModel> {
         let fingerprint = self.dataset.fingerprint().to_string();
         let stored = StoredModel {
             manifest: ModelManifest {
@@ -439,11 +456,13 @@ impl Training {
     }
 }
 
-impl Level {
-    fn of_meta(meta: &MetaLevel) -> Self {
-        let config = meta.config();
+impl Fitting {
+    fn of(level: &ModelLevel) -> Self {
+        let config = level.config();
         Self {
-            feature_names: meta.feature_names().to_vec(),
+            label: config.label,
+            features: level.features().clone(),
+            feature_names: level.feature_names().to_vec(),
             calibration: config.calibration,
             min_rows: config.min_rows,
             learner: config.learner.clone(),
@@ -599,12 +618,12 @@ fn finite_prediction(prediction: f64, model: &str, ts_event: UnixNanos) -> anyho
 /// # Errors
 ///
 /// Returns an error if a label is no finite number, or the learner fails.
-fn fit_side<'a>(
+fn fit_side(
     side: Side,
-    level: &'a Level,
+    level: &Fitting,
     fitted: &[&DatasetRow],
     calibrating: &[&DatasetRow],
-) -> anyhow::Result<SideFit<'a>> {
+) -> anyhow::Result<SideFit> {
     let width = level.feature_names.len();
     let set = |rows: &[Example]| {
         TrainingSet::new(
@@ -615,19 +634,22 @@ fn fit_side<'a>(
     };
     let fitting: Vec<Example> = fitted
         .iter()
-        .map(|row| Example::of_side(row, side))
+        .map(|row| Example::of_side(row, side, &level.features))
         .collect();
     let model = level
         .learner
         .fit(&set(&fitting).context("fitting on the fit slice")?)?;
     let trained: Vec<Example> = fitting
         .into_iter()
-        .chain(calibrating.iter().map(|row| Example::of_side(row, side)))
+        .chain(
+            calibrating
+                .iter()
+                .map(|row| Example::of_side(row, side, &level.features)),
+        )
         .collect();
     let baseline = baseline(&set(&trained)?, &trained[0].features)?;
     Ok(SideFit {
         side,
-        level,
         saved: model.save()?,
         model: SideModel::new(model, baseline),
     })
@@ -723,11 +745,11 @@ mod tests {
         model::{
             blueprint::ModelBlueprint,
             calibration::Line,
-            config::{Margins, MetaConfig, ModelConfig},
+            config::{Level, LevelConfig, Margins, ModelConfig},
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
             deciding::testing::unchanged,
-            features::{FeatureSet, meta_names, side_names, side_row},
+            features::FeatureSet,
             learner::LearnerConfig,
             schedule::Retrain,
             store::ModelStore,
@@ -745,9 +767,16 @@ mod tests {
     const STRATEGY: &str = "TRAIN-001";
 
     const MID: Declared<EmaArgs> = Declared::new("mid_0");
+    const MID_1: Declared<EmaArgs> = Declared::new("mid_1");
 
     fn tables() -> IndicatorsConfig {
-        toml::from_str(r#"mid_0 = { period = 1, price_type = "MID" }"#).unwrap()
+        toml::from_str(
+            r#"
+            mid_0 = { period = 1, price_type = "MID" }
+            mid_1 = { period = 2, price_type = "MID" }
+            "#,
+        )
+        .unwrap()
     }
 
     fn features() -> Rc<FeatureSet> {
@@ -781,15 +810,39 @@ mod tests {
             )
             .retrain(SignedDuration::from_hours(24))
             .dataset(venue())
-            .window(SignedDuration::from_hours(24))
-            .calibration(SignedDuration::from_hours(12))
-            .margins(Margins {
-                long: Some(R::new(1.0)),
-                short: Some(R::new(0.5)),
+            .levels(Levels {
+                primary: level(
+                    24,
+                    NetR {
+                        margin: Margin::PerSide(Margins {
+                            long: Some(R::new(1.0)),
+                            short: Some(R::new(0.5)),
+                        }),
+                    },
+                ),
+                meta: None,
             })
+            .build()
+    }
+
+    /// A level labeled with the net R `rule`, its window `window` hours, the last 12 its
+    /// calibration.
+    fn level(window: i64, rule: NetR) -> LevelConfig {
+        LevelConfig::builder()
+            .label(Label::NetR(rule))
+            .window(SignedDuration::from_hours(window))
+            .calibration(SignedDuration::from_hours(12))
             .min_rows(1)
             .learner(LearnerConfig::Fake {})
             .build()
+    }
+
+    fn with_margins(config: ModelConfig, margins: Margins) -> ModelConfig {
+        let mut config = config;
+        config.levels.primary.label = Label::NetR(NetR {
+            margin: Margin::PerSide(margins),
+        });
+        config
     }
 
     fn requirements() -> DataRequirements {
@@ -814,26 +867,32 @@ mod tests {
     }
 
     fn blueprint(config: ModelConfig) -> ModelBlueprint {
-        ModelBlueprint::new(
-            StrategyId::from(STRATEGY),
-            features(),
-            config,
-            requirements(),
-        )
-        .unwrap()
+        blueprint_on(features(), config)
+    }
+
+    fn blueprint_on(features: Rc<FeatureSet>, config: ModelConfig) -> ModelBlueprint {
+        ModelBlueprint::new(StrategyId::from(STRATEGY), features, config, requirements()).unwrap()
     }
 
     /// The catalog holds no instrument because none is read.
     fn training(dir: &Path, config: ModelConfig) -> Training {
+        training_on(dir, features(), config)
+    }
+
+    fn training_on(dir: &Path, features: Rc<FeatureSet>, config: ModelConfig) -> Training {
         let catalog = dir.join("catalog");
         std::fs::create_dir_all(&catalog).unwrap();
-        blueprint(config)
+        blueprint_on(features, config)
             .training(&catalog, &dir.join("models"))
             .unwrap()
     }
 
     fn models(dir: &Path, config: &ModelConfig) -> ModelStore {
-        blueprint(config.clone())
+        models_on(dir, features(), config)
+    }
+
+    fn models_on(dir: &Path, features: Rc<FeatureSet>, config: &ModelConfig) -> ModelStore {
+        blueprint_on(features, config.clone())
             .model_store(&dir.join("models"))
             .unwrap()
     }
@@ -865,11 +924,19 @@ mod tests {
     }
 
     fn side_of(model_set: &StoredModelSet, side: Side) -> &StoredModel {
-        model_set
-            .sides
+        primary_of(model_set)
+            .0
             .iter()
             .find(|model| model.manifest.side == Some(side))
             .unwrap()
+    }
+
+    /// The primary's side models and calibration.
+    fn primary_of(model_set: &StoredModelSet) -> (&[StoredModel], Ksplit) {
+        let StoredLevel::Pair { sides, calibration } = &model_set.levels.primary else {
+            panic!("{model_set:?}");
+        };
+        (sides, *calibration)
     }
 
     fn at(time: &str) -> Timestamp {
@@ -976,20 +1043,20 @@ mod tests {
                 outcome: published(dir.path(), &config(), t),
                 reached: Reached {
                     days: Some(days(1, 0)),
-                    sides: Some(slices(2, 2, 1)),
+                    primary: Some(slices(2, 2, 1)),
                     ..Reached::default()
                 },
             }
         );
         let model_set = model_set(dir.path(), &config(), t);
-        assert_eq!(model_set.calibration, LINES);
+        assert_eq!(primary_of(&model_set).1, LINES);
         for side in Side::BOTH {
             let stored = side_of(&model_set, side);
             assert_eq!(stored.manifest.calibration, None, "{side:?}");
             let fake = LearnerConfig::Fake {}.load(&stored.model).unwrap();
 
             let payoff = bracket_payoff().of(side).clone();
-            let row = |feature| side_row(&[feature], &payoff);
+            let row = |feature| [&[feature][..], &payoff].concat();
             assert_eq!(fake.predict(&row(f64::NAN)).unwrap(), 0.25, "{side:?}");
             let probes: Vec<(Vec<f64>, f64)> = stored
                 .manifest
@@ -1080,13 +1147,13 @@ mod tests {
     /// The short's win at 15:00 is made a loss, which the long's line never reads.
     #[rstest]
     fn a_one_sided_strategy_calibrates_its_level_line_alone_on_its_sides_r() {
-        let long_only = ModelConfig {
-            margins: Margins {
+        let long_only = with_margins(
+            config(),
+            Margins {
                 long: Some(R::new(0.5)),
                 short: None,
             },
-            ..config()
-        };
+        );
         let dir = tempfile::tempdir().unwrap();
         let t = at("2026-01-07T00:00:00Z");
         let mut rows = rows();
@@ -1099,7 +1166,7 @@ mod tests {
             "{trained:?}"
         );
         assert_eq!(
-            model_set(dir.path(), &long_only, t).calibration,
+            primary_of(&model_set(dir.path(), &long_only, t)).1,
             Ksplit {
                 side_call: None,
                 ..LINES
@@ -1237,13 +1304,13 @@ mod tests {
     #[rstest]
     fn a_long_only_model_trains_no_short() {
         let dir = tempfile::tempdir().unwrap();
-        let long_only = ModelConfig {
-            margins: Margins {
+        let long_only = with_margins(
+            config(),
+            Margins {
                 long: Some(R::new(0.5)),
                 short: None,
             },
-            ..config()
-        };
+        );
         let training = training(dir.path(), long_only.clone());
 
         let trained = training.train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows()));
@@ -1252,7 +1319,13 @@ mod tests {
             matches!(trained.outcome, Outcome::Published { .. }),
             "{trained:?}"
         );
-        assert!(models(dir.path(), &long_only).side(Side::Short).is_none());
+        let model_set = model_set(dir.path(), &long_only, at("2026-01-07T00:00:00Z"));
+        let sides: Vec<Option<Side>> = primary_of(&model_set)
+            .0
+            .iter()
+            .map(|model| model.manifest.side)
+            .collect();
+        assert_eq!(sides, [Some(Side::Long)]);
     }
 
     #[rstest]
@@ -1291,7 +1364,7 @@ mod tests {
             trained.reached,
             Reached {
                 days: Some(days(1, 0)),
-                sides: Some(slices(2, 0, 1)),
+                primary: Some(slices(2, 0, 1)),
                 ..Reached::default()
             }
         );
@@ -1320,20 +1393,14 @@ mod tests {
     }
 
     fn with_meta(window: i64) -> ModelConfig {
-        ModelConfig {
-            meta: Some(meta(window)),
-            ..config()
-        }
-    }
-
-    fn meta(window: i64) -> MetaConfig {
-        MetaConfig::builder()
-            .window(SignedDuration::from_hours(window))
-            .calibration(SignedDuration::from_hours(12))
-            .margin(R::new(0.5))
-            .min_rows(1)
-            .learner(LearnerConfig::Fake {})
-            .build()
+        let mut config = config();
+        config.levels.meta = Some(level(
+            window,
+            NetR {
+                margin: Margin::Single(R::new(0.5)),
+            },
+        ));
+        config
     }
 
     /// Each side is a baseline predicting its R of `(long, short)`, left as it is by `unchanged`.
@@ -1366,9 +1433,16 @@ mod tests {
                 model: model.save().unwrap(),
             }
         };
-        let names = side_names(features().names(), &config.target.payoff_names());
-        let sides = config
-            .margins
+        let names = features()
+            .level(Level::Primary)
+            .side_names(&config.target.payoff_names());
+        let Label::NetR(NetR {
+            margin: Margin::PerSide(margins),
+        }) = config.levels.primary.label
+        else {
+            panic!("{config:?}");
+        };
+        let sides = margins
             .sides()
             .map(|(traded, _)| {
                 let r = match traded {
@@ -1378,16 +1452,23 @@ mod tests {
                 baseline(names.clone(), Some(traded), r)
             })
             .collect();
-        let meta = config
-            .meta
-            .as_ref()
-            .map(|_| baseline(meta_names(features().names()), None, 0.0));
+        let meta = config.levels.meta.as_ref().map(|_| {
+            StoredLevel::One(Box::new(baseline(
+                features().level(Level::Meta).meta_names(),
+                None,
+                0.0,
+            )))
+        });
         models(dir, config)
             .publish(&StoredModelSet {
                 valid_from: at(valid_from),
-                sides,
-                calibration: unchanged(config),
-                meta,
+                levels: Levels {
+                    primary: StoredLevel::Pair {
+                        sides,
+                        calibration: unchanged(config),
+                    },
+                    meta,
+                },
             })
             .unwrap();
     }
@@ -1438,11 +1519,12 @@ mod tests {
     }
 
     fn meta_of_the_eighth(models: &ModelStore) -> StoredModel {
-        models
-            .read(at("2026-01-08T00:00:00Z"))
-            .unwrap()
-            .meta
-            .unwrap()
+        let Some(StoredLevel::One(meta)) =
+            models.read(at("2026-01-08T00:00:00Z")).unwrap().levels.meta
+        else {
+            panic!("no meta");
+        };
+        *meta
     }
 
     /// The meta's level line, calibrated on its slice of the 7th's shorts.
@@ -1473,7 +1555,7 @@ mod tests {
             trained.reached,
             Reached {
                 days: Some(days(2, 0)),
-                sides: Some(slices(2, 2, 1)),
+                primary: Some(slices(2, 2, 1)),
                 out_of_fold: Some(slices(2, 2, 1)),
                 meta: Some(slices(2, 2, 1)),
             }
@@ -1511,6 +1593,112 @@ mod tests {
         assert_eq!(model.predict(&[f64::NAN, -1.0, 0.6, 0.0]).unwrap(), 0.25);
     }
 
+    /// `mid_0`, which both levels read, then `mid_1` as `declared`.
+    fn with_mid_1(declared: Declared<EmaArgs>) -> Rc<FeatureSet> {
+        let (tables, quotes) = (tables(), [Series::quotes(InstrumentId::from(AUD))]);
+        FeatureSet::builder()
+            .feature(&quotes, MID, &tables)
+            .feature(&quotes, declared, &tables)
+            .build()
+            .unwrap()
+    }
+
+    /// `two_days` with `mid_1` at 9.
+    fn two_days_with_mid_1() -> Vec<TargetRow> {
+        two_days()
+            .into_iter()
+            .map(|mut row| {
+                row.decision.features.push(9.0);
+                row
+            })
+            .collect()
+    }
+
+    /// Trains `day_meta` at the eighth on `features`, `mid_1` declared as `declared`, returning
+    /// the primary's models and the meta's.
+    fn levels_trained_with(declared: Declared<EmaArgs>) -> (Vec<StoredModel>, StoredModel) {
+        let dir = tempfile::tempdir().unwrap();
+        let features = with_mid_1(declared);
+        let models = models_on(dir.path(), Rc::clone(&features), &day_meta());
+        let trained = training_on(dir.path(), features, day_meta())
+            .train_at(at("2026-01-08T00:00:00Z"), |_, _| Ok(two_days_with_mid_1()));
+        assert!(trained.succeeded(), "{trained:?}");
+        let model_set = models.read(at("2026-01-08T00:00:00Z")).unwrap();
+        (
+            primary_of(&model_set).0.to_vec(),
+            meta_of_the_eighth(&models),
+        )
+    }
+
+    const PAYOFF: [&str; 3] = ["take_profit_r", "stop_loss_r", "entry_cost"];
+
+    /// The rows of each of the primary's sides: `mid_0` at a probe of the calibration slice, then
+    /// `with`, then the side's payoff features.
+    fn side_probes(side: Side, with: &[f64]) -> Vec<Vec<f64>> {
+        [0.55, 0.65]
+            .map(|mid| [&[mid][..], with, bracket_payoff().of(side)].concat())
+            .to_vec()
+    }
+
+    fn probe_rows(model: &StoredModel) -> Vec<Vec<f64>> {
+        model
+            .manifest
+            .probes
+            .iter()
+            .map(|p| p.row.clone())
+            .collect()
+    }
+
+    /// The fake reads `mid_0` first at both levels, so the picks and fits are those without
+    /// `mid_1`.
+    #[rstest]
+    fn a_feature_of_the_meta_alone_reaches_the_metas_manifest_and_rows_alone() {
+        let (primary, meta) = levels_trained_with(MID_1.meta());
+
+        for side in &primary {
+            let traded = side.manifest.side.unwrap();
+            assert_eq!(
+                side.manifest.feature_names,
+                [&["mid_0"][..], &PAYOFF].concat()
+            );
+            assert_eq!(probe_rows(side), side_probes(traded, &[]), "{traded:?}");
+        }
+        assert_eq!(
+            meta.manifest.feature_names,
+            ["mid_0", "mid_1", "picked_side", "level", "side_call"]
+        );
+        let probes: Vec<[f64; 3]> = probe_rows(&meta)
+            .iter()
+            .map(|row| [row[0], row[1], row[2]])
+            .collect();
+        assert_eq!(probes, [[0.55, 9.0, -1.0], [0.65, 9.0, -1.0]]);
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 5));
+    }
+
+    #[rstest]
+    fn a_feature_of_the_primary_alone_reaches_the_primarys_manifests_and_rows_alone() {
+        let (primary, meta) = levels_trained_with(MID_1.primary());
+
+        for side in &primary {
+            let traded = side.manifest.side.unwrap();
+            assert_eq!(
+                side.manifest.feature_names,
+                [&["mid_0", "mid_1"][..], &PAYOFF].concat()
+            );
+            assert_eq!(probe_rows(side), side_probes(traded, &[9.0]), "{traded:?}");
+        }
+        assert_eq!(
+            meta.manifest.feature_names,
+            ["mid_0", "picked_side", "level", "side_call"]
+        );
+        let probes: Vec<[f64; 2]> = probe_rows(&meta)
+            .iter()
+            .map(|row| [row[0], row[1]])
+            .collect();
+        assert_eq!(probes, [[0.55, -1.0], [0.65, -1.0]]);
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 4));
+    }
+
     #[rstest]
     fn a_metas_rows_are_its_out_of_fold_pairs_picks_over_its_window_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1528,7 +1716,7 @@ mod tests {
 
         let model_set = models.read(at("2026-01-08T00:00:00Z")).unwrap();
 
-        let calibration = model_set.calibration;
+        let calibration = primary_of(&model_set).1;
         close(calibration.level.alpha, -0.65);
         close(calibration.level.beta, 1.5);
         assert_eq!(calibration.side_call, Some(0.0));
@@ -1540,9 +1728,44 @@ mod tests {
             assert_eq!(stored.manifest.out_of_fold, None, "{side:?}");
         }
         assert_eq!(
-            model_set.meta.unwrap().manifest.out_of_fold,
+            meta_of_the_eighth(&models).manifest.out_of_fold,
             Some(at("2026-01-07T00:00:00Z"))
         );
+    }
+
+    /// The files under the one publish directory of the model set `valid_from`, relative to it.
+    fn published_files(models: &ModelStore, valid_from: Timestamp) -> Vec<String> {
+        let model_set = models.directory().join(valid_from.to_string());
+        let publish = std::fs::read_dir(&model_set)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        let mut files = vec![];
+
+        for level in std::fs::read_dir(&publish).unwrap() {
+            for file in std::fs::read_dir(level.unwrap().path()).unwrap() {
+                let file = file.unwrap().path();
+                files.push(file.strip_prefix(&publish).unwrap().display().to_string());
+            }
+        }
+        files.sort();
+        files
+    }
+
+    #[rstest]
+    fn a_train_with_a_meta_publishes_a_directory_per_level_that_loads_with_its_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let eighth = at("2026-01-08T00:00:00Z");
+
+        let (models, _, _) = at_the_eighth(dir.path(), day_meta(), two_days());
+
+        assert_eq!(
+            published_files(&models, eighth),
+            ["meta/model.json", "primary/long.json", "primary/short.json"]
+        );
+        let loaded = models.swap().at(eighth, &[eighth]).map(|set| set.is_some());
+        assert!(matches!(loaded, Ok(true)), "{loaded:?}");
     }
 
     #[rstest]
@@ -1580,10 +1803,8 @@ mod tests {
     #[rstest]
     fn an_out_of_fold_pairs_slice_of_fewer_rows_than_the_sides_minimum_fails_the_train_naming_it() {
         let dir = tempfile::tempdir().unwrap();
-        let three = ModelConfig {
-            min_rows: 3,
-            ..day_meta()
-        };
+        let mut three = day_meta();
+        three.levels.primary.min_rows = 3;
         let short = |time, wins| row_of(time, vec![0.6], (wins, wins), hour());
         let mut rows = two_days();
         rows.extend([
@@ -1662,13 +1883,13 @@ mod tests {
     #[rstest]
     fn a_long_only_strategy_gives_its_meta_model_buys_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let long_only = ModelConfig {
-            margins: Margins {
+        let long_only = with_margins(
+            day_meta(),
+            Margins {
                 long: Some(R::new(0.0)),
                 short: None,
             },
-            ..day_meta()
-        };
+        );
 
         let (models, _, _) = at_the_eighth(dir.path(), long_only, two_days());
 
@@ -1685,17 +1906,21 @@ mod tests {
 
     #[rstest]
     fn a_meta_prediction_on_its_calibration_slice_that_is_no_finite_number_fails_its_fit() {
-        let level = Level {
-            feature_names: meta_names(features().names()),
+        let level = Fitting {
+            label: Label::NetR(NetR {
+                margin: Margin::Single(R::new(0.5)),
+            }),
+            features: features().level(Level::Meta),
+            feature_names: features().level(Level::Meta).meta_names(),
             calibration: SignedDuration::from_hours(12),
             min_rows: 1,
             learner: LearnerConfig::Fake {},
         };
-        let example = |time, p| Example {
-            features: vec![p, -1.0, 0.65, 0.0],
-            ..Example::of_side(
+        let example = |time, p| {
+            Example::on(
                 &DatasetRow::of(&row_of(time, vec![p], (true, true), hour())),
                 Side::Short,
+                vec![p, -1.0, 0.65, 0.0],
             )
         };
         let examples = vec![

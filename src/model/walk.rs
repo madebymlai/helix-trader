@@ -31,7 +31,7 @@
 //! - A row where both sides clear counts one trade, for the side expected the most.
 //! - A tie counts none.
 //!
-//! A meta takes the trades of the side picked that its margin accepts (`earnings::MetaMargin`).
+//! A meta takes the trades of the side picked that its margin accepts (`R::reached_by`).
 //! This judges the decision the handle returns, on the target's trade, at the events the strategy's
 //! event filter marks. What the strategy actually traded differs from it only where it filters the
 //! model's answer on account or execution state, such as an open position or a loss limit.
@@ -48,7 +48,7 @@ use super::{
     earnings::{Earnings, Example, STRESS, in_r},
     schedule::{Models, Schedule},
     score::ExpectedScore,
-    store::{Baselined, ModelStore},
+    store::{Baselined, LoadedLevel, ModelStore},
 };
 
 /// Checks the store before a backtest and scores the backtest after it, for one strategy.
@@ -158,14 +158,15 @@ impl WalkForward {
     fn judged(&self, rows: &[DatasetRow]) -> anyhow::Result<Models<Vec<Judged>>> {
         let listed = self.models.model_sets()?;
         let mut model_sets = self.models.swap();
+        let levels = self.models.levels();
         let mut judged = Models {
             long: None,
             short: None,
-            meta: self.models.meta().map(|_| vec![]),
+            meta: levels.meta.as_ref().map(|_| vec![]),
         };
 
-        for level in self.models.sides() {
-            judged.set_side(level.side(), vec![]);
+        for side in levels.primary.sides() {
+            judged.set_side(side, vec![]);
         }
 
         for row in rows {
@@ -174,16 +175,19 @@ impl WalkForward {
             else {
                 continue;
             };
-            let evaluation =
-                DecidingModels::evaluate(&self.models, model_set, &row.features, &row.sides())?;
-            for level in self.models.sides() {
-                let side = level.side();
+            let evaluation = DecidingModels::evaluate(model_set, &row.features, row.payoffs())?;
+            let loaded = model_set.levels();
+            let LoadedLevel::Pair { pair, .. } = &loaded.primary else {
+                unreachable!("a primary with a `margin` is refused at load")
+            };
+
+            for side in levels.primary.sides() {
                 if let Some(judged) = judged.side_mut(side) {
                     judged.push(Judged {
                         valid_from,
-                        example: Example::of_side(row, side),
+                        example: Example::of_side(row, side, levels.primary.features()),
                         expected: evaluation.expected.of(side),
-                        baseline: model_set.pair().side(side).baseline(),
+                        baseline: pair.side(side).baseline(),
                         taken: evaluation
                             .pick
                             .as_ref()
@@ -192,10 +196,20 @@ impl WalkForward {
                 }
             }
 
-            if let (Some(pick), Some(meta), Some(judged)) =
-                (evaluation.pick, model_set.meta(), judged.meta.as_mut())
+            if let (
+                Some(pick),
+                Some(LoadedLevel::Filter {
+                    model: meta,
+                    features,
+                    ..
+                }),
+                Some(judged),
+            ) = (evaluation.pick, &loaded.meta, judged.meta.as_mut())
                 && let Some(verdict) = pick.meta
             {
+                let side = pick.picked.side;
+                let meta_row =
+                    features.meta_row(&row.features, side.order_side(), pick.picked.expected);
                 let (expected, taken) = match verdict {
                     MetaVerdict::Accepted(r) => (r.as_f64(), true),
                     MetaVerdict::Declined(r) => (r, false),
@@ -205,7 +219,7 @@ impl WalkForward {
                     expected,
                     baseline: meta.baseline(),
                     taken,
-                    example: Example::of_side(row, pick.picked.side),
+                    example: Example::on(row, side, meta_row),
                 });
             }
         }
@@ -357,15 +371,15 @@ mod tests {
         model::{
             blueprint::ModelBlueprint,
             calibration::Line,
-            config::{Margins, MetaConfig, ModelConfig},
+            config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
             deciding::testing::unchanged,
             earnings::Trades,
-            features::{FeatureSet, meta_names, side_names, testing::last_mid},
+            features::{FeatureSet, testing::last_mid},
             learner::{LearnerConfig, TrainingSet},
             schedule::Retrain,
-            store::{ModelManifest, StoredModel, StoredModelSet},
+            store::{ModelManifest, StoredLevel, StoredModel, StoredModelSet},
             targets::{
                 BracketSpec, Distance, Exit, Outcome, Outcomes, PerSide, Side, Target,
                 TargetConfig, TargetRow,
@@ -400,15 +414,41 @@ mod tests {
             )
             .retrain(SignedDuration::from_hours(24))
             .dataset(venue())
-            .window(SignedDuration::from_hours(24))
-            .calibration(SignedDuration::from_hours(6))
-            .margins(Margins {
-                long: Some(R::new(0.0)),
-                short: Some(R::new(0.0)),
+            .levels(Levels {
+                primary: level(
+                    24,
+                    NetR {
+                        margin: Margin::PerSide(Margins {
+                            long: Some(R::new(0.0)),
+                            short: Some(R::new(0.0)),
+                        }),
+                    },
+                ),
+                meta: None,
             })
+            .build()
+    }
+
+    /// A fake learner labeled with the net R `rule`, its window `window` hours, the last 6 its
+    /// calibration.
+    fn level(window: i64, rule: NetR) -> LevelConfig {
+        LevelConfig::builder()
+            .label(Label::NetR(rule))
+            .window(SignedDuration::from_hours(window))
+            .calibration(SignedDuration::from_hours(6))
             .min_rows(1)
             .learner(LearnerConfig::Fake {})
             .build()
+    }
+
+    fn margins_of(config: &ModelConfig) -> Margins {
+        let Label::NetR(NetR {
+            margin: Margin::PerSide(margins),
+        }) = config.levels.primary.label
+        else {
+            panic!("{config:?}");
+        };
+        margins
     }
 
     fn requirements() -> DataRequirements {
@@ -534,7 +574,9 @@ mod tests {
         fingerprint: String,
         baseline: f64,
     ) -> StoredModel {
-        let names = side_names(features().names(), &config.target.payoff_names());
+        let names = features()
+            .level(Level::Primary)
+            .side_names(&config.target.payoff_names());
         let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
         let model = LearnerConfig::Fake {}.fit(&set).unwrap();
         StoredModel {
@@ -567,17 +609,20 @@ mod tests {
         models(dir, config)
             .publish(&StoredModelSet {
                 valid_from,
-                sides,
-                calibration: unchanged(config),
-                meta,
+                levels: Levels {
+                    primary: StoredLevel::Pair {
+                        sides,
+                        calibration: unchanged(config),
+                    },
+                    meta: meta.map(|meta| StoredLevel::One(Box::new(meta))),
+                },
             })
             .unwrap();
     }
 
     fn publish(dir: &Path, config: &ModelConfig, valid_from: Timestamp) {
         let fingerprint = dataset(dir, config).fingerprint().to_string();
-        let sides = config
-            .margins
+        let sides = margins_of(config)
             .sides()
             .map(|(side, _)| {
                 model_of(
@@ -667,13 +712,13 @@ mod tests {
 
     fn one_sided_scores(dir: &Path, side: Side) -> Scores {
         let margin = |traded| (traded == side).then_some(R::new(0.5));
-        let config = ModelConfig {
-            margins: Margins {
+        let mut config = config();
+        config.levels.primary.label = Label::NetR(NetR {
+            margin: Margin::PerSide(Margins {
                 long: margin(Side::Long),
                 short: margin(Side::Short),
-            },
-            ..config()
-        };
+            }),
+        });
         let walk = walk_of(dir, &config);
         let span = ("2026-01-07T00:00:00Z", "2026-01-09T00:00:00Z");
         trained(dir, &config);
@@ -784,8 +829,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config();
         if has_meta {
-            config.meta = with_meta().meta;
-            config.meta.as_mut().unwrap().margin = R::new(0.15);
+            config.levels.meta = Some(level(
+                48,
+                NetR {
+                    margin: Margin::Single(R::new(0.15)),
+                },
+            ));
         }
         let walk = walk_of(dir.path(), &config);
         let start = at("2026-01-07T08:00:00Z");
@@ -802,7 +851,7 @@ mod tests {
                 model
             })
             .collect();
-        let meta = config.meta.as_ref().map(|_| {
+        let meta = config.levels.meta.as_ref().map(|_| {
             let mut meta = meta_model(dataset.fingerprint().to_string());
             predict_constant(&mut meta, 0.0); // Calibrates to 0.1 + 0.5 * 0.
             meta
@@ -812,7 +861,9 @@ mod tests {
         let rows = dataset.read(start, end).unwrap();
         let row = &rows[0];
 
-        let taken = deciding.decide(start, &row.features, &row.sides()).unwrap();
+        let taken = deciding
+            .decide(start, &row.features, row.payoffs())
+            .unwrap();
         let scores = walk.scores(start, end).unwrap();
 
         if has_meta {
@@ -989,7 +1040,7 @@ mod tests {
 
     /// Its R is the first feature of the row, calibrated by `CALIBRATION`. Its baseline is 0.5.
     fn meta_model(fingerprint: String) -> StoredModel {
-        let names = meta_names(features().names());
+        let names = features().level(Level::Meta).meta_names();
         let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
         let mut meta = model_of(&config(), Side::Long, fingerprint, 0.5);
         meta.manifest.side = None;
@@ -1331,15 +1382,12 @@ Meta model scores, out of sample, over the span
 
     fn with_meta() -> ModelConfig {
         let mut config = config();
-        config.meta = Some(
-            MetaConfig::builder()
-                .window(SignedDuration::from_hours(48))
-                .calibration(SignedDuration::from_hours(6))
-                .margin(R::new(0.3))
-                .min_rows(1)
-                .learner(LearnerConfig::Fake {})
-                .build(),
-        );
+        config.levels.meta = Some(level(
+            48,
+            NetR {
+                margin: Margin::Single(R::new(0.3)),
+            },
+        ));
         config
     }
 

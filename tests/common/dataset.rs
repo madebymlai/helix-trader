@@ -17,13 +17,13 @@ use helix_trader::{
     model::{
         blueprint::ModelBlueprint,
         calibration::{Ksplit, Line},
-        config::{Margins, ModelConfig},
+        config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         decide::{self, DecisionRule, FeatureRow},
-        features::{Feature, FeatureSet, FeatureSetBuilder, PICKED_FEATURES, side_names},
+        features::{Feature, FeatureSet, FeatureSetBuilder, PICKED_FEATURES},
         handle::{Decision, Mode, ModelHandle, SettledRows},
         learner::{LearnerConfig, TrainingSet},
-        store::{ModelManifest, Probe, StoredModel, StoredModelSet},
+        store::{ModelManifest, Probe, StoredLevel, StoredModel, StoredModelSet},
         targets::{BracketSpec, Distance, Side, Target, TargetConfig, TargetRow},
     },
     strategy::{
@@ -202,15 +202,56 @@ pub(crate) fn config() -> ModelConfig {
         .target(target())
         .retrain(SignedDuration::from_hours(24))
         .dataset(venue())
-        .window(SignedDuration::from_hours(46))
-        .calibration(SignedDuration::from_hours(12))
-        .margins(Margins {
-            long: Some(R::new(0.0)),
-            short: Some(R::new(0.0)),
+        .levels(Levels {
+            primary: level(
+                SignedDuration::from_hours(46),
+                SignedDuration::from_hours(12),
+                NetR {
+                    margin: Margin::PerSide(Margins {
+                        long: Some(R::new(0.0)),
+                        short: Some(R::new(0.0)),
+                    }),
+                },
+            ),
+            meta: None,
         })
+        .build()
+}
+
+/// Builds a fake learner's level labeled with the net R `rule`: a window of `window`, the last
+/// `calibration` of it calibrated on, and a row in each slice at the fewest.
+pub(crate) fn level(
+    window: SignedDuration,
+    calibration: SignedDuration,
+    rule: NetR,
+) -> LevelConfig {
+    LevelConfig::builder()
+        .label(Label::NetR(rule))
+        .window(window)
+        .calibration(calibration)
         .min_rows(1)
         .learner(LearnerConfig::Fake {})
         .build()
+}
+
+/// Returns `config` with its primary trading the sides of `margins`.
+pub(crate) fn with_margins(config: ModelConfig, margins: Margins) -> ModelConfig {
+    let mut config = config;
+    config.levels.primary.label = Label::NetR(NetR {
+        margin: Margin::PerSide(margins),
+    });
+    config
+}
+
+/// Returns the margins of `config`'s primary.
+pub(crate) fn margins_of(config: &ModelConfig) -> Margins {
+    let Label::NetR(NetR {
+        margin: Margin::PerSide(margins),
+    }) = config.levels.primary.label
+    else {
+        panic!("{:?}", config.levels.primary.label);
+    };
+    margins
 }
 
 /// Lets an hourly decision trade even when its predecessor reached its time limit.
@@ -503,7 +544,7 @@ pub(crate) fn unchanged(config: &ModelConfig) -> Ksplit {
             alpha: 0.0,
             beta: 1.0,
         },
-        side_call: (config.margins.sides().count() == 2).then_some(1.0),
+        side_call: (margins_of(config).sides().count() == 2).then_some(1.0),
     }
 }
 
@@ -515,9 +556,13 @@ pub(crate) fn model_set(
 ) -> StoredModelSet {
     StoredModelSet {
         valid_from,
-        sides,
-        calibration: unchanged(config),
-        meta,
+        levels: Levels {
+            primary: StoredLevel::Pair {
+                sides,
+                calibration: unchanged(config),
+            },
+            meta: meta.map(|meta| StoredLevel::One(Box::new(meta))),
+        },
     }
 }
 
@@ -529,7 +574,9 @@ pub(crate) fn baseline_of(
     side: Side,
     tenths: usize,
 ) -> StoredModel {
-    let names = side_names(features.names(), &config.target.payoff_names());
+    let names = features
+        .level(Level::Primary)
+        .side_names(&config.target.payoff_names());
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
     stored_baseline(features, config, names, Some(side), &set)

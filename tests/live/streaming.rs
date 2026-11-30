@@ -575,9 +575,11 @@ const MODEL_EMA_CONFIG: &str = r#"
     decision = { every = "2s" }
     target = { limit = "1s", atr = { period = 1, bar_interval = "2s" } }
     retrain = "24h"
+
+    [model.primary]
     window = "46h"
     calibration = "12h"
-    margins = { long = "0R", short = "0R" }
+    label = { net_r = { margin = { long = "0R", short = "0R" } } }
     min_rows = 1
     learner = { kind = "fake" }
 "#;

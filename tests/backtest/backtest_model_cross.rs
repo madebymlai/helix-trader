@@ -66,12 +66,14 @@ const CONFIG: &str = r#"
     decision = { every = "1h" }
     target = { limit = "30m", atr = { period = 1 } }
     retrain = "24h"
+    dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
+
+    [model.primary]
     window = "46h"
     calibration = "12h"
-    margins = { long = "-1e9R" }
+    label = { net_r = { margin = { long = "-1e9R" } } }
     min_rows = 1
     learner = { kind = "fake" }
-    dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
 "#;
 
 fn day(day: i64) -> Timestamp {
@@ -190,7 +192,7 @@ fn the_dataset_has_rows_only_at_the_grid_ticks_after_a_cross_and_each_trade_ente
 
     assert_eq!(
         trained
-            .matches("  Rows of the sides: 17 fit, 6 calibration, min_rows 1\n")
+            .matches("  Rows of the primary: 17 fit, 6 calibration, min_rows 1\n")
             .count(),
         2,
         "{trained}"

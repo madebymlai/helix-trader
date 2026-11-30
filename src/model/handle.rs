@@ -18,7 +18,7 @@
 //! Then the mode decides what happens:
 //!
 //! - `Mode::Backtest`, `Mode::Live`: takes the latest model set valid at the decision
-//!   (`store::ModelSet`). Each side's model predicts its R on the side's row
+//!   (`store::ModelSet`). Each side's model predicts its R on the side's row of its level
 //!   (`deciding::SideRow`). The pair calibrates the prediction (`calibration::Ksplit`) on the
 //!   target the decision sets (`targets::TargetSetter`). The handle returns the `Decision` of the
 //!   side whose expected R clears its margin, the larger if both do (`payoff::pick`). It returns
@@ -35,10 +35,10 @@
 //!
 //! With a meta model (`model::meta`), the handle takes the trade of the picked side only if the
 //! meta model's calibrated expected net R on that row is at least its margin
-//! (`MetaConfig::margin`). Every model set of a strategy with a meta holds one.
+//! (`config::Margin::Single`). Every model set of a strategy with a meta holds one.
 //!
 //! A model set is swapped in only inside `decide`, before it predicts, and always whole. No
-//! decision mixes two model sets, or a meta with the sides of another train. The store must be
+//! decision mixes two model sets, or a meta with the primary of another train. The store must be
 //! readable when the handle is built. The handle lists it again at each decision. A failed listing
 //! is logged and the previous list is kept. So a model set published meanwhile is used from the
 //! first decision at or after its valid-from.
@@ -126,7 +126,7 @@ use nautilus_trading::strategy::{Strategy, StrategyNative};
 use super::{
     blueprint::ModelBlueprint,
     decide::{self, DecisionRule},
-    deciding::{DecidingModels, SideRow},
+    deciding::DecidingModels,
     features::FeatureSet,
     targets::{NoTarget, TargetRow, TargetSetter, Targets},
 };
@@ -839,8 +839,8 @@ impl Deciding {
     /// Decides at `now` on the decision's `features`.
     ///
     /// It lists the stores again, then sets the target once for both sides (`TargetSetter::at`).
-    /// With no target there is no decision. Otherwise it decides on the sides' rows
-    /// (`DecidingModels::decide`, `SideRow::new`).
+    /// With no target there is no decision. Otherwise it decides on the features and the sides'
+    /// payoff features (`DecidingModels::decide`).
     fn decide<S>(
         &self,
         strategy: &S,
@@ -871,10 +871,8 @@ impl Deciding {
             }
             Err(_) => return Ok(None),
         };
-        let sides = targets
-            .as_ref()
-            .map(|target| SideRow::new(features, &target.payoff));
-        let Some(taken) = models.decide(now, features, &sides)? else {
+        let payoffs = targets.as_ref().map(|target| target.payoff.as_slice());
+        let Some(taken) = models.decide(now, features, payoffs)? else {
             return Ok(None);
         };
         Ok(Some(Decision {
@@ -939,7 +937,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            config::{Margins, ModelConfig},
+            config::{Label, Margin, Margins, ModelConfig, NetR},
             decide::FeatureRow,
             deciding::testing::{
                 AUD, GOLD, STRATEGY, at, baseline, blueprint_of, both_sides, config, features,
@@ -1371,10 +1369,12 @@ mod tests {
             limit: SignedDuration::from_hours(2),
             atr: None,
         };
-        config.margins = Margins {
-            long: Some(R::new(0.3)),
-            short: None,
-        };
+        config.levels.primary.label = Label::NetR(NetR {
+            margin: Margin::PerSide(Margins {
+                long: Some(R::new(0.3)),
+                short: None,
+            }),
+        });
         config
     }
 
@@ -1415,13 +1415,13 @@ mod tests {
     fn a_short_trade_is_on_the_exits_its_decision_sets_on_the_short() {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
-        let config = ModelConfig {
-            margins: Margins {
+        let mut config = bracket_config(10);
+        config.levels.primary.label = Label::NetR(NetR {
+            margin: Margin::PerSide(Margins {
                 long: Some(R::new(0.3)),
                 short: Some(R::new(0.3)),
-            },
-            ..bracket_config(10)
-        };
+            }),
+        });
         let handle = sides_handle(&probe, models.path(), &config, (Some(6), Some(10)));
         handle.start(&mut probe).unwrap();
 
@@ -1499,10 +1499,8 @@ mod tests {
     fn a_side_expected_to_gain_on_a_half_tick_stop_trades_its_stop_in_the_market() {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = on_a_half_tick(at("2026-10-22T12:00:00Z"));
-        let config = ModelConfig {
-            margins: both_sides().margins,
-            ..half_tick_config()
-        };
+        let mut config = half_tick_config();
+        config.levels.primary.label = both_sides().levels.primary.label;
         let handle = sides_handle(&probe, models.path(), &config, (Some(2), Some(8)));
 
         let decision = decide_now(&handle, &mut probe).unwrap().unwrap();
