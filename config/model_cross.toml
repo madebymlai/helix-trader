@@ -21,8 +21,11 @@ series = [
   { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
   { data = "bars", instrument_id = "EURUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
 ]
-# Enough for the slow averages' 30 bars and the target's ATR.
-warmup = "72h"
+# Model EMA's, in calendar time: 14 days hold about 230 of gold's hourly
+# bars across its weekend closure, enough for the slow averages' 30 bars and
+# the target's ATR to forget where a replay started, a holiday weekend
+# included.
+warmup = "336h"
 
 # The model's two averages of each bars series' closes, Nautilus
 # ExponentialMovingAverages, as Model EMA's: features named after their
