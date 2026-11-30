@@ -21,15 +21,15 @@ Released on TBD (UTC).
 - Added `Declared::primary` and `Declared::meta`: a model strategy's feature read by one level alone, its level in the dataset fingerprint
 - Added `LastValue`: a feature of the latest point of a custom series, declared from an empty `[indicators]` table and read by a `ReadCustom`
 - Added a warning on a live or backtest decision not made for a reference size of none, naming the reference stake, the dataset balance and the one R
+- Added the picked side's payoff features to a filtering meta's row, after its features and before `PICKED_FEATURES`
 
 ### Breaking Changes
 
 - Changed `[model]` to share `decision`, `target`, `retrain` and `dataset`; move `window`, `calibration`, `min_rows` and `learner` to `[model.primary]`
 - Changed `[model.meta]` to take a `label`; write `margin = "0.2R"` as `label = { net_r = { margin = "0.2R" } }`
 - Changed `[model] margins` to the primary's label's `margin`; write `label = { net_r = { margin = { long = "0.5R" } } }` in `[model.primary]`
-- Changed the store version to 13 and a model set to a directory per level, `primary/` and `meta/`; train again
+- Changed the store version to 14 and a model set to a directory per level, `primary/` and `meta/`; train again
 - Changed `Ksplit::fit` to take `calibration::Row`s, each with its span; pass each calibration row's `ts_event` and `settled_at`
-- Changed the store version to 14 for the calibration's shrunk slopes; train again
 - Changed `ModelConfig`, `StoredModelSet` and `ModelSet` to hold their levels in `Levels`, and replaced `MetaConfig` with `LevelConfig`; read each level there
 - Removed `MetaMargin`; a meta's margin is the `R` of its `label`'s `Margin::Single`, taken at `R::reached_by`
 - Renamed `Fits::sides`, `Reached::sides` and train's `Rows of the sides` to `primary`; match `Rows of the primary`
@@ -41,6 +41,7 @@ Released on TBD (UTC).
 - Changed `Backtest` and `DataRequirements` to take `options` and `Series` to have `Options`; set `options: vec![]` where no option series is read
 - Changed `Subscriptions::roll` to take what the option series read, kept on the pre contract; pass `Rotator::reads`, or `&[]` with no option series
 - Changed `Mode::Live` to take `limits`, the contracts the run's live data streams at once; pass `venues::stream_limits`, or `StreamLimits::default()`
+- Changed `LevelFeatures::meta_names` and `meta_row` to take the picked side's payoff; pass it
 - Removed `FeatureSetBuilder::custom` and `FeatureSet::handled_custom`; declare a `LastValue` from its table and read `FeatureSet::custom`
 - Changed the `warmup` of `config/model_ema.toml`, `model_cross.toml` and `model_option_flow.toml` to `336h`; build their datasets and train again
 - Changed a dataset run to fail on a side whose reference size rounds to none, as on a denial; raise `[model] dataset`'s `balance` or `[trade] risk`

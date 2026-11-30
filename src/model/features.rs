@@ -81,8 +81,9 @@
 //! Its rows are those features, then its label's rule's extras:
 //! - A side model reads them, then its side's payoff features (`LevelFeatures::side_names`,
 //!   `LevelFeatures::side_row`).
-//! - A filtering meta model reads them, then the side picked and the decision's level and side
-//!   call (`LevelFeatures::meta_names`, `LevelFeatures::meta_row`).
+//! - A filtering meta model reads them, then the picked side's payoff features, then the side
+//!   picked and the decision's level and side call (`LevelFeatures::meta_names`,
+//!   `LevelFeatures::meta_row`).
 //!
 //! The set does not know the model's levels. The blueprint refuses a feature of the meta alone in
 //! a model with no meta (`only`, `blueprint::ModelBlueprint::new`). The event filter has no level:
@@ -238,21 +239,29 @@ impl LevelFeatures {
         payoffs.map(|payoff| self.side_row(features, payoff))
     }
 
-    /// The names of a filtering meta model's features: its own, then `PICKED_FEATURES`.
+    /// The names of a filtering meta model's features: its own, then the target's `payoff` names,
+    /// then `PICKED_FEATURES`.
     #[must_use]
-    pub fn meta_names(&self) -> Vec<String> {
-        self.names
-            .iter()
-            .cloned()
+    pub fn meta_names(&self, payoff: &[String]) -> Vec<String> {
+        self.side_names(payoff)
+            .into_iter()
             .chain(PICKED_FEATURES.map(String::from))
             .collect()
     }
 
-    /// A filtering meta model's row: its features of the decision's `features`, then the `side`
-    /// picked (1 a buy, -1 a sell), then the level and side call from `expected`.
+    /// A filtering meta model's row: its features of the decision's `features`, then the picked
+    /// side's `payoff` features, then the `side` picked (1 a buy, -1 a sell), then the level and
+    /// side call from `expected`.
     #[must_use]
-    pub fn meta_row(&self, features: &[f64], side: OrderSide, expected: Expected) -> Vec<f64> {
-        self.row(features)
+    pub fn meta_row(
+        &self,
+        features: &[f64],
+        payoff: &[f64],
+        side: OrderSide,
+        expected: Expected,
+    ) -> Vec<f64> {
+        self.side_row(features, payoff)
+            .features
             .into_iter()
             .chain(picked_values(side, expected))
             .collect()

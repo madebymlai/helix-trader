@@ -31,8 +31,8 @@
 //!   (`store::Pair::expect`) is held to its margin in R. `payoff::pick` picks among the sides by
 //!   `E'`.
 //! - The side picked is taken if the filtering meta expects a net R of at least its margin
-//!   (`R::reached_by`). The meta model reads its features with that side and the decision's
-//!   `C'` and `D'` (`features::LevelFeatures::meta_row`).
+//!   (`R::reached_by`). The meta model reads its features with that side's payoff, that side and
+//!   the decision's `C'` and `D'` (`features::LevelFeatures::meta_row`).
 //! - A model set of a strategy with a meta holds a meta model (`store::ModelStore::load`).
 //! - An expected R that is not finite clears no margin.
 
@@ -214,8 +214,12 @@ impl DecidingModels {
                 margin,
                 features: reads,
             }) => {
-                let estimate =
-                    model.predict(&reads.meta_row(features, picked.side.order_side(), expected))?;
+                let estimate = model.predict(&reads.meta_row(
+                    features,
+                    payoffs.of(picked.side),
+                    picked.side.order_side(),
+                    expected,
+                ))?;
                 Some(
                     match R::finite(estimate).filter(|r| margin.reached_by(r.as_f64())) {
                         Some(r) => MetaVerdict::Accepted(r),

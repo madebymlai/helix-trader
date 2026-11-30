@@ -396,7 +396,7 @@ impl ModelStore {
                     }) => features.side_names(&config.target.payoff_names()),
                     Label::NetR(NetR {
                         margin: Margin::Single(_),
-                    }) => features.meta_names(),
+                    }) => features.meta_names(&config.target.payoff_names()),
                 },
                 features,
                 config: level.clone(),
