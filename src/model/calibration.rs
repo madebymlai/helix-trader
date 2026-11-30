@@ -375,15 +375,59 @@ mod tests {
         one_side(&xs, &ys)
     }
 
-    #[rstest]
-    fn a_slope_shrinks_more_the_noisier_its_rows_down_to_a_third() {
-        let slopes: Vec<f64> = [0.5, 2.0, 8.0, 32.0, 128.0]
-            .into_iter()
-            .map(|k| Ksplit::fit(&noisy(k), &disjoint(40)).unwrap().level.beta)
-            .collect();
+    /// `count` spans of one, two and three hours in turn, each opening an hour after the one
+    /// before: a span of one hour overlaps no later span, of two hours the next, and of three the
+    /// next two.
+    fn staggered(count: usize) -> Spans {
+        let hour = 3_600_000_000_000_u64;
+        Spans::new((0..count as u64).map(|i| {
+            (
+                UnixNanos::from(i * hour),
+                UnixNanos::from((i + 1 + i % 3) * hour),
+            )
+        }))
+    }
 
-        assert!(slopes.windows(2).all(|two| two[0] > two[1]), "{slopes:?}");
-        assert!(slopes[0] < 0.5 && slopes[4] > 0.5 / 3.0, "{slopes:?}");
+    /// The least-squares slope 0.5 of `noisy(k)` shrunk by its t-statistic, the noisier the rows
+    /// the more, towards a third, the intercept `9.75 - 19.5 beta` through the means.
+    ///
+    /// Worked outside the code from the estimator's formulas in 50-digit `mpmath`: `S_xx = 5330`,
+    /// `S_xy = 2665`, the residuals `±k`, the leverages `1/40 + x_i^2 / S_xx`, the HC2 scores
+    /// `x_i e_i / sqrt(1 - h_i)`, the meat `s' K s` with `K_ij` taken pair by pair from its
+    /// definition, `N_eff = 40^2 / sum_ij K_ij`, `t^2 = S_xy^2 (N_eff - 2) / (meat N_eff)` and the
+    /// Horseshoe's weight by quadrature of its two integrals, checked against SciPy's `dawsn`:
+    /// - Disjoint spans, `N_eff = 40`: `t^2` 4707.17, 294.198, 18.3874, 1.14921 and 0.0718258.
+    /// - Staggered spans, `N_eff = 21.2135`: `t^2` 22.4282 and 1.40176. The overlaps lower the
+    ///   meat, to 0.78 of its disjoint value, by more than the smaller `N_eff` raises it, so the
+    ///   slope shrinks less than over disjoint spans.
+    #[rstest]
+    #[case::barely_noisy(0.5, disjoint(40), 0.499_787_513_129_581_86, 0.004_143_493_973_154_016)]
+    #[case::a_little_noisy(2.0, disjoint(40), 0.496_589_177_824_194_37, 0.066_511_032_428_209_23)]
+    #[case::noisy(8.0, disjoint(40), 0.441_101_450_010_888_63, 1.148_521_724_787_671_6)]
+    #[case::very_noisy(32.0, disjoint(40), 0.193_476_831_819_326_37, 5.977_201_779_523_136)]
+    #[case::all_noise(128.0, disjoint(40), 0.168_268_227_769_431_48, 6.468_769_558_496_087)]
+    #[case::noisy_over_staggered_spans(
+        8.0,
+        staggered(40),
+        0.452_687_477_931_565_2,
+        0.922_594_180_334_478_3
+    )]
+    #[case::very_noisy_over_staggered_spans(
+        32.0,
+        staggered(40),
+        0.199_661_497_953_413_2,
+        5.856_600_789_908_443
+    )]
+    fn a_slope_shrinks_by_its_t_statistic_over_its_rows_spans(
+        #[case] k: f64,
+        #[case] spans: Spans,
+        #[case] beta: f64,
+        #[case] alpha: f64,
+    ) {
+        let fit = Ksplit::fit(&noisy(k), &spans).unwrap();
+
+        near(fit.level.beta, beta);
+        near(fit.level.alpha, alpha);
     }
 
     /// The weight against Dawson's function `F`: `(sqrt(a) / F(sqrt(a)) - 1) / (2a)` at
@@ -447,28 +491,38 @@ mod tests {
         near(fit.level.alpha, 9.75);
     }
 
-    #[rstest]
-    fn the_same_rows_over_disjoint_spans_fit_a_slope() {
-        let fit = Ksplit::fit(&noisy(2.0), &disjoint(40)).unwrap();
-
-        assert!(fit.level.beta > 0.0, "{fit:?}");
+    /// `count` rows of a pair whose sides both predict 0.1, the long's R `i mod 3 + 0.1` on row `i`
+    /// and the short's 0.3.
+    fn never_varying(count: u8) -> Vec<Vec<(f64, f64)>> {
+        (0..count)
+            .map(|i| vec![(0.1, f64::from(i % 3) + 0.1), (0.1, 0.3)])
+            .collect()
     }
 
-    #[rstest]
-    #[case::two_rows(2)]
-    #[case::rows_that_never_vary(5)]
-    fn predictions_that_never_vary_or_two_rows_fit_no_slope(#[case] count: usize) {
-        let rows: Vec<Vec<(f64, f64)>> = (0..count)
-            .map(|i| {
-                let p = if count == 2 { i as f64 } else { 0.2 };
-                vec![(p, i as f64 + 0.5), (p / 2.0, 0.1)]
-            })
-            .collect();
+    /// Two rows of a pair whose predictions vary, the mean R 0.3 and 0.8 and `D` 0 and 0.5.
+    fn two_rows() -> Vec<Vec<(f64, f64)>> {
+        vec![vec![(0.0, 0.5), (0.0, 0.1)], vec![(1.0, 1.5), (0.5, 0.1)]]
+    }
 
-        let fit = Ksplit::fit(&rows, &disjoint(count)).unwrap();
+    /// Predictions that never vary fit no slope even where their mean rounds away from them, as
+    /// 0.1's does over 24, 30, 37 and 50 rows, whose mean R is `(i mod 3 + 0.4) / 2` over the
+    /// rows. Two rows fit none however they vary.
+    #[rstest]
+    #[case::never_varying_over_24_rows(never_varying(24), 0.7, 0.0)]
+    #[case::never_varying_over_30_rows(never_varying(30), 0.7, 0.0)]
+    #[case::never_varying_over_37_rows(never_varying(37), (36.0 / 37.0 + 0.4) / 2.0, 0.0)]
+    #[case::never_varying_over_50_rows(never_varying(50), 0.69, 0.0)]
+    #[case::two_rows(two_rows(), 0.55, 0.25)]
+    fn predictions_that_never_vary_or_two_rows_fit_no_slope(
+        #[case] rows: Vec<Vec<(f64, f64)>>,
+        #[case] mean_r: f64,
+        #[case] center: f64,
+    ) {
+        let fit = Ksplit::fit(&rows, &disjoint(rows.len())).unwrap();
 
         assert_eq!(fit.level.beta, 0.0);
-        assert_eq!(fit.side_call.unwrap().beta, 0.0);
+        near(fit.level.alpha, mean_r);
+        assert_eq!(fit.side_call, Some(CenteredSlope { center, beta: 0.0 }));
     }
 
     /// A trend over the window moves every long's R by `drift` and every short's by `-drift`, and
