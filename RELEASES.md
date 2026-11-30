@@ -56,6 +56,7 @@ Released on TBD (UTC).
 - Added drift tests of IB's and Databento's definitions of a GLBX and an OPRA option and of IB's weekly expiry against LSE's listing, and a gated IB chain test
 - Changed the files vendored from `nautilus_engineering` to `6d56c40`: markdownlint-cli2 0.24.2 and two rustfmt options
 - Changed the Rust formatting check to `nautilus_engineering`'s `check-rust-formatting`, over whole files and module declaration order
+- Added gated live probes of a bracket whose stop or take profit is past the bid when sent, on the cTrader demos and IB's paper account
 
 ### Documentation Updates
 
