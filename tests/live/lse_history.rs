@@ -37,7 +37,7 @@
 //! NAUTILUS_LSE_RUN=1 cargo test --test live lse_history:: -- --nocapture
 //! ```
 
-use std::num::NonZeroUsize;
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
 use clap::{Args, Command, FromArgMatches};
 use helix_trader::{
@@ -523,7 +523,10 @@ async fn a_day_of_a_cme_option_s_trades_fills_from_lse_its_definition_from_datab
 }
 
 /// OG3 lists one expiry on 25 November 2026, 18 December, so the set is its 94 calls and puts,
-/// each filled over the day. LSE stores three trades of its 3700 call, captured on 27 November.
+/// each filled over the day. Each is defined from the 24th, the last weekday before the window,
+/// and the 25th, defining none earlier, adds one definition stamped that day, the record that it
+/// was asked (`src/venues/databento/README.md`). LSE stores three trades of its 3700 call,
+/// captured on 27 November.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento_by_product() {
     if !opted_in(
@@ -564,8 +567,27 @@ async fn a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento
             _ => None,
         })
         .collect();
-    println!("OG3: {} contracts defined", contracts.len());
-    assert_eq!(contracts.len(), 94);
+    let mut earliest: BTreeMap<InstrumentId, UnixNanos> = BTreeMap::new();
+    for contract in &contracts {
+        let known = earliest.entry(contract.id).or_insert(contract.ts_init);
+        *known = (*known).min(contract.ts_init);
+    }
+    println!("OG3: {} contracts defined", earliest.len());
+    let the_24th = UnixNanos::from(start - SignedDuration::from_hours(24));
+    assert_eq!(earliest.len(), 94);
+    assert!(
+        earliest.values().all(|&defined| defined == the_24th),
+        "a contract not defined from the 24th"
+    );
+    let the_25th = UnixNanos::from(start);
+    assert_eq!(
+        contracts
+            .iter()
+            .filter(|contract| contract.ts_init == the_25th)
+            .count(),
+        1,
+        "the 25th's record"
+    );
     assert!(
         contracts.iter().all(
             |contract| contract.id.symbol.as_str().starts_with("OG3Z26 ")
@@ -573,10 +595,7 @@ async fn a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento
         ),
         "a contract not of OG3Z26 on GCG27"
     );
-    let ids: Vec<String> = contracts
-        .iter()
-        .map(|contract| contract.id.to_string())
-        .collect();
+    let ids: Vec<String> = earliest.keys().map(ToString::to_string).collect();
     let trades = catalog.trades().identifiers(ids).execute().unwrap();
     println!("OG3: {} trades", trades.len());
     let (from, to) = (UnixNanos::from(start), UnixNanos::from(end));
