@@ -732,7 +732,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            config::{Level, Levels, Margins, ModelConfig, NetR},
+            config::{Level, Levels, Margin, Margins, ModelConfig, NetR},
             decide::FeatureRow,
             deciding::testing::net_r,
             targets::{BracketSpec, Distance, Exit, Outcome, Outcomes, Target},
@@ -834,10 +834,12 @@ mod tests {
             .target(target)
             .dataset(venue)
             .levels(Levels {
-                primary: net_r(NetR::Margins(Margins {
-                    long: Some(R::new(0.0)),
-                    short: Some(R::new(0.0)),
-                })),
+                primary: net_r(NetR {
+                    margin: Margin::PerSide(Margins {
+                        long: Some(R::new(0.0)),
+                        short: Some(R::new(0.0)),
+                    }),
+                }),
                 meta: None,
             })
             .build();

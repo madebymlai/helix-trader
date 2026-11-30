@@ -35,7 +35,7 @@
 //!
 //! With a meta model (`model::meta`), the handle takes the trade of the picked side only if the
 //! meta model's calibrated expected net R on that row is at least its margin
-//! (`config::NetR::Margin`). Every model set of a strategy with a meta holds one.
+//! (`config::Margin::Single`). Every model set of a strategy with a meta holds one.
 //!
 //! A model set is swapped in only inside `decide`, before it predicts, and always whole. No
 //! decision mixes two model sets, or a meta with the primary of another train. The store must be
@@ -937,7 +937,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            config::{Label, Margins, ModelConfig, NetR},
+            config::{Label, Margin, Margins, ModelConfig, NetR},
             decide::FeatureRow,
             deciding::testing::{
                 AUD, GOLD, STRATEGY, at, baseline, blueprint_of, both_sides, config, features,
@@ -1369,10 +1369,12 @@ mod tests {
             limit: SignedDuration::from_hours(2),
             atr: None,
         };
-        config.levels.primary.label = Label::NetR(NetR::Margins(Margins {
-            long: Some(R::new(0.3)),
-            short: None,
-        }));
+        config.levels.primary.label = Label::NetR(NetR {
+            margin: Margin::PerSide(Margins {
+                long: Some(R::new(0.3)),
+                short: None,
+            }),
+        });
         config
     }
 
@@ -1414,10 +1416,12 @@ mod tests {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
         let mut config = bracket_config(10);
-        config.levels.primary.label = Label::NetR(NetR::Margins(Margins {
-            long: Some(R::new(0.3)),
-            short: Some(R::new(0.3)),
-        }));
+        config.levels.primary.label = Label::NetR(NetR {
+            margin: Margin::PerSide(Margins {
+                long: Some(R::new(0.3)),
+                short: Some(R::new(0.3)),
+            }),
+        });
         let handle = sides_handle(&probe, models.path(), &config, (Some(6), Some(10)));
         handle.start(&mut probe).unwrap();
 

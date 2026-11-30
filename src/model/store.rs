@@ -3,8 +3,8 @@
 //! A model set (`StoredModelSet`) holds the models of one train, level by level
 //! (`config::Levels`): the primary, and the meta if the strategy has one. Every model set then
 //! holds one. A level holds the models of its label's rule (`config::Label`):
-//! - A `margins` rule: each side traded, with the calibration of their pair (`Pair`).
-//! - A `margin` rule: one model, with its level line (`LoadedModel`).
+//! - A per-side `margin`: each side traded, with the calibration of their pair (`Pair`).
+//! - A single `margin`: one model, with its level line (`LoadedModel`).
 //!
 //! A model set is self-contained. Its train alone fixes it as of its retrain time, and it derives
 //! nothing from another model set. Its meta is learned from an out-of-fold primary that the train
@@ -17,8 +17,8 @@
 //! - The model set key.
 //!
 //! The key covers the store `VERSION`, the retrain interval, and each level's training settings, or
-//! none for a strategy without a meta: its label with its rule and settings (the margins decide the
-//! meta's rows), learner, window, calibration and fewest rows.
+//! none for a strategy without a meta: its label with its rule and settings (the primary's margins
+//! decide the meta's rows), learner, window, calibration and fewest rows.
 //!
 //! Backtest and live read the same list.
 //!
@@ -36,8 +36,8 @@
 //! - Its manifest `model_set.json` (`ModelSetManifest`). It holds the calibration of each level
 //!   holding a pair.
 //! - The directory of the publish that wrote it, with a directory per level, `primary/` and
-//!   `meta/`. A level of a `margins` rule holds a file per side, `long.json` and `short.json`. A
-//!   level of a `margin` rule holds `model.json`.
+//!   `meta/`. A level with a per-side `margin` holds a file per side, `long.json` and
+//!   `short.json`. A level with a single `margin` holds `model.json`.
 //!
 //! A publish works in this order:
 //! 1. It writes and syncs the models in a directory named by the process and the publish.
@@ -76,9 +76,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use super::{
     blueprint::ModelBlueprint,
     calibration::{Expected, Ksplit, Line},
-    config::{Label, Level, LevelConfig, Levels, Margins, ModelConfig, NetR},
+    config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
     deciding::SideRow,
-    earnings::MetaMargin,
     features::{Fingerprint, LevelFeatures},
     learner::{LearnerConfig, Model, SavedModel},
     schedule::Retrain,
@@ -130,12 +129,12 @@ pub struct StoredModelSet {
 /// The models of a level as published and read back, by its label's rule.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StoredLevel {
-    /// A `margins` rule: each side traded, the long first, and the calibration of their pair.
+    /// A per-side `margin`: each side traded, the long first, and the calibration of their pair.
     Pair {
         sides: Vec<StoredModel>,
         calibration: Ksplit,
     },
-    /// A `margin` rule: one model, with its level line in its manifest.
+    /// A single `margin`: one model, with its level line in its manifest.
     One(Box<StoredModel>),
 }
 
@@ -158,16 +157,16 @@ pub struct ModelSet {
 /// the features the level reads.
 #[derive(Debug)]
 pub enum LoadedLevel {
-    /// A `margins` rule: picks the side.
+    /// A per-side `margin`: picks the side.
     Pair {
         pair: Pair,
         margins: Margins,
         features: LevelFeatures,
     },
-    /// A `margin` rule: takes or leaves the side picked.
+    /// A single `margin`: takes or leaves the side picked, at or above the margin.
     Filter {
         model: LoadedModel,
-        margin: MetaMargin,
+        margin: R,
         features: LevelFeatures,
     },
 }
@@ -392,10 +391,12 @@ impl ModelStore {
             let features = features.level(of);
             ModelLevel {
                 feature_names: match level.label {
-                    Label::NetR(NetR::Margins(_)) => {
-                        features.side_names(&config.target.payoff_names())
-                    }
-                    Label::NetR(NetR::Margin(_)) => features.meta_names(),
+                    Label::NetR(NetR {
+                        margin: Margin::PerSide(_),
+                    }) => features.side_names(&config.target.payoff_names()),
+                    Label::NetR(NetR {
+                        margin: Margin::Single(_),
+                    }) => features.meta_names(),
                 },
                 features,
                 config: level.clone(),
@@ -510,7 +511,12 @@ impl ModelStore {
                 .with_context(|| format!("creating the model set {}", directory.display()))?;
 
             match (config.config.label, stored) {
-                (Label::NetR(NetR::Margins(_)), StoredLevel::Pair { sides, calibration }) => {
+                (
+                    Label::NetR(NetR {
+                        margin: Margin::PerSide(_),
+                    }),
+                    StoredLevel::Pair { sides, calibration },
+                ) => {
                     for model in sides {
                         let side = model
                             .manifest
@@ -520,7 +526,12 @@ impl ModelStore {
                     }
                     calibrations.insert(level, *calibration);
                 }
-                (Label::NetR(NetR::Margin(_)), StoredLevel::One(model)) => {
+                (
+                    Label::NetR(NetR {
+                        margin: Margin::Single(_),
+                    }),
+                    StoredLevel::One(model),
+                ) => {
                     write(&level_models.join(file(MODEL)), model)?;
                 }
                 (label, _) => anyhow::bail!(
@@ -565,7 +576,9 @@ impl ModelStore {
             let level_models = models.join(level.name());
 
             match config.config.label {
-                Label::NetR(NetR::Margins(margins)) => Ok(StoredLevel::Pair {
+                Label::NetR(NetR {
+                    margin: Margin::PerSide(margins),
+                }) => Ok(StoredLevel::Pair {
                     sides: margins
                         .sides()
                         .map(|(side, _)| read(&level_models.join(file(side.name()))))
@@ -577,7 +590,9 @@ impl ModelStore {
                         )
                     })?,
                 }),
-                Label::NetR(NetR::Margin(_)) => Ok(StoredLevel::One(Box::new(read(
+                Label::NetR(NetR {
+                    margin: Margin::Single(_),
+                }) => Ok(StoredLevel::One(Box::new(read(
                     &level_models.join(file(MODEL)),
                 )?))),
             }
@@ -638,7 +653,12 @@ impl ModelStore {
     ) -> anyhow::Result<LoadedLevel> {
         let names = &config.feature_names;
         match (config.config.label, stored) {
-            (Label::NetR(NetR::Margins(margins)), StoredLevel::Pair { sides, calibration }) => {
+            (
+                Label::NetR(NetR {
+                    margin: Margin::PerSide(margins),
+                }),
+                StoredLevel::Pair { sides, calibration },
+            ) => {
                 let models = sides
                     .iter()
                     .zip(margins.sides())
@@ -656,15 +676,18 @@ impl ModelStore {
                     features: config.features.clone(),
                 })
             }
-            (Label::NetR(NetR::Margin(margin)), StoredLevel::One(model)) => {
-                Ok(LoadedLevel::Filter {
-                    model: model
-                        .load(names, &self.fingerprint)
-                        .with_context(|| format!("the {} model", level.name()))?,
-                    margin: MetaMargin(margin),
-                    features: config.features.clone(),
-                })
-            }
+            (
+                Label::NetR(NetR {
+                    margin: Margin::Single(margin),
+                }),
+                StoredLevel::One(model),
+            ) => Ok(LoadedLevel::Filter {
+                model: model
+                    .load(names, &self.fingerprint)
+                    .with_context(|| format!("the {} model", level.name()))?,
+                margin,
+                features: config.features.clone(),
+            }),
             (label, _) => anyhow::bail!(
                 "the {} level holds other models than its label {label:?} has",
                 level.name()
@@ -737,19 +760,23 @@ impl ModelLevel {
     }
 
     /// Returns the feature names of the level's models, in the order of their rows
-    /// (`LevelFeatures::side_names` for a `margins` rule, `LevelFeatures::meta_names` for a
-    /// `margin`).
+    /// (`LevelFeatures::side_names` for a per-side `margin`, `LevelFeatures::meta_names` for a
+    /// single `margin`).
     #[must_use]
     pub fn feature_names(&self) -> &[String] {
         &self.feature_names
     }
 
-    /// Iterates over each side that a `margins` rule trades, the long first. A `margin` rule
+    /// Iterates over each side that a per-side `margin` trades, the long first. A single `margin`
     /// trades none of its own.
     pub fn sides(&self) -> impl Iterator<Item = Side> {
         let margins = match self.config.label {
-            Label::NetR(NetR::Margins(margins)) => Some(margins),
-            Label::NetR(NetR::Margin(_)) => None,
+            Label::NetR(NetR {
+                margin: Margin::PerSide(margins),
+            }) => Some(margins),
+            Label::NetR(NetR {
+                margin: Margin::Single(_),
+            }) => None,
         };
         margins
             .into_iter()
@@ -930,12 +957,16 @@ fn label_text(label: Label) -> String {
     let margin = |margin: Option<R>| margin.map_or_else(|| "none".to_string(), |r| r.to_string());
 
     match label {
-        Label::NetR(NetR::Margins(margins)) => format!(
+        Label::NetR(NetR {
+            margin: Margin::PerSide(margins),
+        }) => format!(
             "net_r margins long {} short {}",
             margin(margins.long),
             margin(margins.short)
         ),
-        Label::NetR(NetR::Margin(r)) => format!("net_r margin {r}"),
+        Label::NetR(NetR {
+            margin: Margin::Single(r),
+        }) => format!("net_r margin {r}"),
     }
 }
 
@@ -1148,10 +1179,12 @@ mod tests {
             .dataset(venue())
             .levels(Levels {
                 primary: LevelConfig::builder()
-                    .label(Label::NetR(NetR::Margins(Margins {
-                        long: Some(R::new(0.5)),
-                        short: Some(R::new(0.5)),
-                    })))
+                    .label(Label::NetR(NetR {
+                        margin: Margin::PerSide(Margins {
+                            long: Some(R::new(0.5)),
+                            short: Some(R::new(0.5)),
+                        }),
+                    }))
                     .window(SignedDuration::from_hours(48))
                     .calibration(SignedDuration::from_hours(12))
                     .min_rows(30)
@@ -1164,7 +1197,9 @@ mod tests {
 
     fn meta_config() -> LevelConfig {
         LevelConfig::builder()
-            .label(Label::NetR(NetR::Margin(R::new(0.55))))
+            .label(Label::NetR(NetR {
+                margin: Margin::Single(R::new(0.55)),
+            }))
             .window(SignedDuration::from_hours(48))
             .calibration(SignedDuration::from_hours(12))
             .min_rows(20)
@@ -1360,10 +1395,12 @@ mod tests {
     fn a_long_only_level_reads_its_long_alone() {
         let dir = tempfile::tempdir().unwrap();
         let mut long_only = config();
-        long_only.levels.primary.label = Label::NetR(NetR::Margins(Margins {
-            long: Some(R::new(0.5)),
-            short: None,
-        }));
+        long_only.levels.primary.label = Label::NetR(NetR {
+            margin: Margin::PerSide(Margins {
+                long: Some(R::new(0.5)),
+                short: None,
+            }),
+        });
         let models = models(dir.path(), &long_only);
         let mut published = model_set(MIDNIGHT, &[vec![0.5]], false);
         sides_of(&mut published).truncate(1);
@@ -1531,7 +1568,10 @@ mod tests {
 
     fn margins_changed(change: fn(&mut Margins)) -> ModelConfig {
         let mut config = with_meta();
-        let Label::NetR(NetR::Margins(margins)) = &mut config.levels.primary.label else {
+        let Label::NetR(NetR {
+            margin: Margin::PerSide(margins),
+        }) = &mut config.levels.primary.label
+        else {
             panic!("no margins");
         };
         change(margins);
@@ -1566,7 +1606,7 @@ mod tests {
     #[case::another_meta_calibration(meta_changed(|meta| {
         meta.calibration = SignedDuration::from_hours(6);
     }))]
-    #[case::another_meta_margin(meta_changed(|meta| meta.label = Label::NetR(NetR::Margin(R::new(0.6)))))]
+    #[case::another_meta_margin(meta_changed(|meta| meta.label = Label::NetR(NetR { margin: Margin::Single(R::new(0.6)) })))]
     #[case::more_meta_rows(meta_changed(|meta| meta.min_rows = 30))]
     fn any_other_setting_of_a_level_lists_none_of_the_model_sets(#[case] other: ModelConfig) {
         let dir = tempfile::tempdir().unwrap();

@@ -59,7 +59,7 @@ retrain = "168h"
 dataset = { commission = { rate = "0.00003" }, balance = "10000 USD" }
 
 [model.primary]
-label = { net_r = { margins = { long = "0.03R", short = "0.03R" } } }
+label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
 window = "2880h"
 calibration = "720h"
 min_rows = 20

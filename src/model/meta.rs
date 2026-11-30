@@ -11,7 +11,7 @@
 //! the trade's net P&L over its unit. The meta reads both from its row, as the side models do
 //! (`dataset::DatasetRow`). A row opens a long and a short at every decision, so the meta needs no
 //! replay of its own. It takes the trade when its calibrated expected R clears its margin
-//! (`earnings::MetaMargin`).
+//! (`R::reached_by`).
 //!
 //! The meta's rows come from its window, which reaches back from its train. Each row is decided
 //! through the code a strategy decides through (`deciding::DecidingModels::pick_among`). The

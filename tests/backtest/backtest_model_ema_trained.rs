@@ -47,7 +47,7 @@ const CONFIG: &str = r#"
     [model.primary]
     window = "46h"
     calibration = "12h"
-    label = { net_r = { margins = { short = "0R" } } }
+    label = { net_r = { margin = { short = "0R" } } }
     min_rows = 1
     learner = { kind = "fake" }
 "#;

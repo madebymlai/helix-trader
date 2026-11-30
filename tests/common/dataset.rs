@@ -17,7 +17,7 @@ use helix_trader::{
     model::{
         blueprint::ModelBlueprint,
         calibration::{Ksplit, Line},
-        config::{Label, Level, LevelConfig, Levels, Margins, ModelConfig, NetR},
+        config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         decide::{self, DecisionRule, FeatureRow},
         features::{Feature, FeatureSet, FeatureSetBuilder, PICKED_FEATURES},
@@ -206,10 +206,12 @@ pub(crate) fn config() -> ModelConfig {
             primary: level(
                 SignedDuration::from_hours(46),
                 SignedDuration::from_hours(12),
-                NetR::Margins(Margins {
-                    long: Some(R::new(0.0)),
-                    short: Some(R::new(0.0)),
-                }),
+                NetR {
+                    margin: Margin::PerSide(Margins {
+                        long: Some(R::new(0.0)),
+                        short: Some(R::new(0.0)),
+                    }),
+                },
             ),
             meta: None,
         })
@@ -235,13 +237,18 @@ pub(crate) fn level(
 /// Returns `config` with its primary trading the sides of `margins`.
 pub(crate) fn with_margins(config: ModelConfig, margins: Margins) -> ModelConfig {
     let mut config = config;
-    config.levels.primary.label = Label::NetR(NetR::Margins(margins));
+    config.levels.primary.label = Label::NetR(NetR {
+        margin: Margin::PerSide(margins),
+    });
     config
 }
 
 /// Returns the margins of `config`'s primary.
 pub(crate) fn margins_of(config: &ModelConfig) -> Margins {
-    let Label::NetR(NetR::Margins(margins)) = config.levels.primary.label else {
+    let Label::NetR(NetR {
+        margin: Margin::PerSide(margins),
+    }) = config.levels.primary.label
+    else {
         panic!("{:?}", config.levels.primary.label);
     };
     margins

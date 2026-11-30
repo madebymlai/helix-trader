@@ -8,7 +8,7 @@ use std::{collections::VecDeque, path::PathBuf, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{ModelConfig, NetR},
+        config::{Margin, ModelConfig, NetR},
         dataset::DatasetRow,
         features::{Feature, FeatureSet, Fingerprint},
         targets::{BracketSpec, Distance, Target, TargetConfig},
@@ -110,7 +110,9 @@ fn with_meta() -> ModelConfig {
     config.levels.meta = Some(level(
         SignedDuration::from_hours(46),
         SignedDuration::from_hours(12),
-        NetR::Margin(R::new(0.0)),
+        NetR {
+            margin: Margin::Single(R::new(0.0)),
+        },
     ));
     config
 }

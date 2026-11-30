@@ -83,14 +83,14 @@ retrain = "168h"
 dataset = { commission = { rate = "0.00003" }, balance = "10000 USD" }
 
 # The primary level of models, which decides first. Its label is what it
-# learns, with the rule it decides by: each side's net R, and it picks the
-# side. Both sides traded, each from an expected net 0.03R a trade, R the
-# money its stop risks: 3% of that, whatever the trade's size. A margin is
-# in R, written with its suffix. A [model.meta] table, with a `label = {
-# net_r = { margin = "0.2R" } }` and the other keys of this table, would take
-# or leave each side picked.
+# learns, with the rule it decides by: each side's net R, and a margin per
+# side, so it picks the side. Both sides traded, each from an expected net
+# 0.03R a trade, R the money its stop risks: 3% of that, whatever the
+# trade's size. A margin is in R, written with its suffix. A [model.meta]
+# table, with a single margin, `label = { net_r = { margin = "0.2R" } }`,
+# and the other keys of this table, would take or leave each side picked.
 [model.primary]
-label = { net_r = { margins = { long = "0.03R", short = "0.03R" } } }
+label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
 # Fitted on the last 30 days, the last 10 the calibration slice, which the
 # models are calibrated on and not fitted on.
 window = "720h"

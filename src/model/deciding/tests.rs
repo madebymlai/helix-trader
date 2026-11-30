@@ -16,7 +16,7 @@ use crate::{
     backtest::Commission,
     model::{
         calibration::{Ksplit, Line},
-        config::{Label, Level, LevelConfig, Margins, ModelConfig, NetR},
+        config::{Label, Level, LevelConfig, Margin, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         features::{FeatureSet, testing::MID},
         learner::{LearnerConfig, LightGbmConfig, TrainingSet},
@@ -392,10 +392,10 @@ fn a_side_expected_to_clear_its_margin_is_taken_with_its_expected_r_level_and_si
 #[case::neither_clearing_its_margin(
     {
         let mut config = config();
-        config.levels.primary.label = Label::NetR(NetR::Margins(Margins {
+        config.levels.primary.label = Label::NetR(NetR { margin: Margin::PerSide(Margins {
             long: Some(R::new(0.5)),
             short: Some(R::new(0.5)),
-        }));
+        }) });
         config
     },
     (7, 3),

@@ -22,7 +22,6 @@ use nautilus_core::UnixNanos;
 use serde::{Deserialize, Serialize};
 
 use super::{dataset::DatasetRow, features::LevelFeatures, targets::Side};
-use crate::strategy::risk::R;
 
 /// The multiple of the commission that the stressed earnings use.
 pub const STRESS: f64 = 1.5;
@@ -69,22 +68,6 @@ pub struct Earnings {
     pub every: Trades,
     pub taken_stressed: Trades,
     pub every_stressed: Trades,
-}
-
-/// A meta model's decision rule, the same in a decision as in a backtest's scores.
-///
-/// The trade of the side picked is taken when the meta's expected R is at least the margin
-/// (`config::NetR::Margin`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MetaMargin(pub R);
-
-impl MetaMargin {
-    /// Returns whether a meta expecting `expected_r` takes the trade, which it does at or above the
-    /// margin.
-    #[must_use]
-    pub fn takes(self, expected_r: R) -> bool {
-        expected_r >= self.0
-    }
 }
 
 impl Trade {
@@ -185,20 +168,6 @@ mod tests {
             commission: 0.3,
             unit,
         }
-    }
-
-    #[rstest]
-    #[case::at_the_margin(0.25, 0.25, true)]
-    #[case::above_the_margin(0.25, 0.26, true)]
-    #[case::below_the_margin(0.25, 0.24, false)]
-    #[case::at_a_margin_below_nought(-0.5, -0.5, true)]
-    #[case::below_a_margin_below_nought(-0.5, -0.75, false)]
-    fn a_meta_margin_takes_an_expected_r_at_or_above_it(
-        #[case] margin: f64,
-        #[case] expected_r: f64,
-        #[case] taken: bool,
-    ) {
-        assert_eq!(MetaMargin(R::new(margin)).takes(R::new(expected_r)), taken);
     }
 
     /// The stressed run charges 1.5 times the commission of 0.3, so each trade loses 0.15 more.

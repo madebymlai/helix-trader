@@ -5,21 +5,25 @@
 //! and `[model.meta]` (optional), with its label, learner, window, calibration and fewest rows
 //! (`LevelConfig`). The two are one value, `Levels`.
 //!
-//! A level's label is what it learns, and carries the level's decision rule (`Label`). Its rule
-//! decides the level's models:
-//! - `net_r` with `margins = { long, short }` picks the side: a long and a short side model,
+//! A level's label is what it learns, and carries the level's decision rule (`Label`). A `net_r`
+//! label has one key, `margin`, whose form is the rule and decides the level's models (`Margin`):
+//! - A per-side table, `margin = { long, short }`, picks the side: a long and a short side model,
 //!   calibrated together, each side held to its margin (`store::Pair`, `payoff::pick`).
-//! - `net_r` with `margin` takes or leaves the side picked: one model, calibrated by its level line,
-//!   held to its margin (`store::LoadedModel`, `earnings::MetaMargin`).
+//! - A single value, `margin = "0.2R"`, takes or leaves the side picked: one model, calibrated by
+//!   its level line, held to the margin (`store::LoadedModel`).
 //!
-//! Only these pairs of levels load: a primary with `margins` and no meta, or with a meta with
-//! `margin`. Any other pair is refused at parsing, naming the field. The keys of the earlier flat
-//! layout are refused by name, each with the place it now goes (`ModelFields`, `LevelFields`). A
-//! meta section has no meta section of its own. Writing one is refused at load as an unknown field.
+//! Only these pairs of levels load: a primary with a per-side `margin` and no meta, or with a meta
+//! with a single `margin`. Any other pair is refused at parsing, naming the field. The keys of the
+//! earlier flat layout are refused by name, each with the place it now goes (`ModelFields`,
+//! `LevelFields`). A meta section has no meta section of its own. Writing one is refused at load
+//! as an unknown field.
 
 use jiff::SignedDuration;
 use nautilus_common::config::{ConfigError, ConfigErrorCollector, ConfigResult};
-use serde::{Deserialize, Serialize, de::IgnoredAny};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, IgnoredAny, IntoDeserializer},
+};
 
 use super::{
     dataset::DatasetVenue,
@@ -47,7 +51,7 @@ use crate::strategy::{
 /// dataset = { commission = { rate = "0.00003" }, balance = "10000 USD" }
 ///
 /// [model.primary]
-/// label = { net_r = { margins = { long = "0.5R", short = "0.5R" } } }
+/// label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
 /// learner = { kind = "lightgbm" }
 /// window = "720h"
 /// calibration = "120h"
@@ -131,9 +135,9 @@ impl<T> TryFrom<ModelFields<T>> for ModelConfig<T> {
 
         if margins.is_some() {
             return Err(
-                "`margins` is no key of [model]: they are the rule of the primary's label, \
-                 `label = { net_r = { margins = { long = \"0.5R\", short = \"0.5R\" } } }` of \
-                 [model.primary]"
+                "`margins` is no key of [model]: they are the per-side `margin` of the primary's \
+                 label, `label = { net_r = { margin = { long = \"0.5R\", short = \"0.5R\" } } }` \
+                 of [model.primary]"
                     .to_string(),
             );
         }
@@ -253,7 +257,7 @@ impl TryFrom<LevelFields> for LevelConfig {
 }
 
 /// What a level learns, with the rule that decides on what it learned, such as
-/// `{ net_r = { margins = { long = "0.5R", short = "0.5R" } } }`.
+/// `{ net_r = { margin = { long = "0.5R", short = "0.5R" } } }`.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Label {
@@ -261,42 +265,53 @@ pub enum Label {
     NetR(NetR),
 }
 
-/// The rule of a `net_r` label: exactly one of `margins` or `margin`.
+/// The settings of a `net_r` label.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-#[serde(try_from = "NetRFields")]
-pub enum NetR {
-    /// Picks the side: a model for each side traded, whose calibrated expected R must clear the
-    /// side's margin (`payoff::pick`).
-    Margins(Margins),
-    /// Takes or leaves the side picked: one model, whose calibrated expected R of the picked
-    /// side's trade must clear the margin (`earnings::MetaMargin`).
-    Margin(R),
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NetRFields {
-    margins: Option<Margins>,
-    margin: Option<R>,
+pub struct NetR {
+    /// The margin, whose form is the level's rule.
+    pub margin: Margin,
 }
 
-impl TryFrom<NetRFields> for NetR {
-    type Error = String;
+/// A `net_r` label's `margin`: the calibrated expected net R a trade must clear. Its form is the
+/// level's rule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Margin {
+    /// A per-side table, `{ long = "0.5R", short = "0.5R" }`, picks the side: a model for each side
+    /// traded, whose calibrated expected R must clear the side's margin (`payoff::pick`).
+    PerSide(Margins),
+    /// A single value, `"0.2R"`, takes or leaves the side picked: one model, whose calibrated
+    /// expected R of the picked side's trade must be at least the margin (`R::reached_by`).
+    Single(R),
+}
 
-    fn try_from(fields: NetRFields) -> Result<Self, String> {
-        match (fields.margins, fields.margin) {
-            (Some(margins), None) => Ok(Self::Margins(margins)),
-            (None, Some(margin)) => Ok(Self::Margin(margin)),
-            (margins, _) => Err(format!(
-                "a `net_r` label takes {} of `margins = {{ long, short }}`, for the level that \
-                 picks the side, or `margin`, for a meta that takes or leaves the side picked",
-                if margins.is_some() {
-                    "one, not both,"
-                } else {
-                    "one"
-                }
-            )),
-        }
+impl<'de> Deserialize<'de> for Margin {
+    /// Reads a table as `PerSide` and a string as `Single`, refusing any other value naming both
+    /// forms.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(MarginForm)
+    }
+}
+
+struct MarginForm;
+
+impl<'de> de::Visitor<'de> for MarginForm {
+    type Value = Margin;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "a `net_r` label's `margin`: a per-side table, such as \
+             `{ long = \"0.5R\", short = \"0.5R\" }`, for the level that picks the side, or a \
+             single value, such as `\"0.2R\"`, for a meta that takes or leaves the side picked",
+        )
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Margin, E> {
+        R::deserialize(text.into_deserializer()).map(Margin::Single)
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Margin, A::Error> {
+        Margins::deserialize(de::value::MapAccessDeserializer::new(map)).map(Margin::PerSide)
     }
 }
 
@@ -334,26 +349,31 @@ impl Levels {
     /// # Errors
     ///
     /// Returns an error if the pair is not one of those that load, naming the field: a primary
-    /// with `margins`, alone or with a meta with `margin`.
+    /// with a per-side `margin`, alone or with a meta with a single `margin`.
     fn paired(primary: LevelConfig, meta: Option<LevelConfig>) -> Result<Self, String> {
-        if let Label::NetR(NetR::Margin(_)) = primary.label {
+        if let Label::NetR(NetR {
+            margin: Margin::Single(_),
+        }) = primary.label
+        {
             return Err(
-                "`model.primary.label.net_r.margin`: the primary picks the side, from \
-                 `margins = { long, short }`; a `margin` takes or leaves the side picked, on the \
-                 label of [model.meta]"
+                "`model.primary.label.net_r.margin`: the primary picks the side, from a per-side \
+                 `margin = { long, short }`; a single `margin` takes or leaves the side picked, on \
+                 the label of [model.meta]"
                     .to_string(),
             );
         }
 
         if let Some(LevelConfig {
-            label: Label::NetR(NetR::Margins(_)),
+            label: Label::NetR(NetR {
+                margin: Margin::PerSide(_),
+            }),
             ..
         }) = meta
         {
             return Err(
-                "`model.meta.label.net_r.margins`: a meta behind a primary with `margins` takes \
-                 or leaves the side the primary picks, from a `margin`, such as \
-                 `label = { net_r = { margin = \"0.2R\" } }`"
+                "`model.meta.label.net_r.margin`: a meta behind a primary with a per-side \
+                 `margin` takes or leaves the side the primary picks, from a single `margin`, \
+                 such as `label = { net_r = { margin = \"0.2R\" } }`"
                     .to_string(),
             );
         }
@@ -511,7 +531,7 @@ impl LevelConfig {
     /// - A target's limit not shorter than the window.
     /// - A calibration that is not positive or leaves no fit slice.
     /// - A minimum number of rows below one.
-    /// - Margins naming no side.
+    /// - A per-side margin naming no side.
     pub fn validate(&self, level: Level, target: &TargetConfig, errors: &mut ConfigErrorCollector) {
         let section = format!("model.{}", level.name());
         errors.collect(self.learner.validate().map_err(|e| {
@@ -520,12 +540,15 @@ impl LevelConfig {
         validate_window(self.window, self.calibration, target, &section, errors);
         validate_min_rows(self.min_rows, &section, errors);
 
-        if let Label::NetR(NetR::Margins(margins)) = self.label {
+        if let Label::NetR(NetR {
+            margin: Margin::PerSide(margins),
+        }) = self.label
+        {
             errors.check(
                 margins.sides().next().is_some(),
                 ConfigError::invalid_value(
-                    format!("{section}.label.net_r.margins"),
-                    "the margins name no side to trade",
+                    format!("{section}.label.net_r.margin"),
+                    "the per-side margin names no side to trade",
                 ),
             );
         }
@@ -638,7 +661,7 @@ mod tests {
 
     const PRIMARY: &str = r#"
         [primary]
-        label = { net_r = { margins = { long = "0.5R", short = "0.5R" } } }
+        label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
         window = "48h"
         calibration = "12h"
         min_rows = 30
@@ -757,10 +780,12 @@ mod tests {
             config.levels,
             Levels {
                 primary: LevelConfig {
-                    label: Label::NetR(NetR::Margins(Margins {
-                        long: Some(R::new(0.5)),
-                        short: Some(R::new(0.5))
-                    })),
+                    label: Label::NetR(NetR {
+                        margin: Margin::PerSide(Margins {
+                            long: Some(R::new(0.5)),
+                            short: Some(R::new(0.5))
+                        })
+                    }),
                     learner: LearnerConfig::Fake {},
                     window: SignedDuration::from_hours(48),
                     calibration: SignedDuration::from_hours(12),
@@ -887,27 +912,30 @@ mod tests {
     }
 
     #[rstest]
-    fn margins_naming_no_side_are_refused() {
+    fn a_per_side_margin_naming_no_side_is_refused() {
         assert_eq!(
-            refused_fields(&primary("label = { net_r = { margins = {} } }")),
-            ["model.primary.label.net_r.margins"]
+            refused_fields(&primary("label = { net_r = { margin = {} } }")),
+            ["model.primary.label.net_r.margin"]
         );
         assert!(
             refused(&primary(
-                r#"label = { net_r = { margins = { both = "0.5R" } } }"#
+                r#"label = { net_r = { margin = { both = "0.5R" } } }"#
             ))
             .contains("both")
         );
     }
 
     #[rstest]
-    fn margins_of_one_side_trade_that_side_alone() {
+    fn a_per_side_margin_of_one_side_trades_that_side_alone() {
         let config = load(&primary(
-            r#"label = { net_r = { margins = { long = "0.5R" } } }"#,
+            r#"label = { net_r = { margin = { long = "0.5R" } } }"#,
         ))
         .unwrap();
 
-        let Label::NetR(NetR::Margins(margins)) = config.levels.primary.label else {
+        let Label::NetR(NetR {
+            margin: Margin::PerSide(margins),
+        }) = config.levels.primary.label
+        else {
             panic!("{:?}", config.levels.primary.label);
         };
         assert_eq!(
@@ -1453,7 +1481,9 @@ mod tests {
         assert_eq!(
             config.levels.meta,
             Some(LevelConfig {
-                label: Label::NetR(NetR::Margin(R::new(0.25))),
+                label: Label::NetR(NetR {
+                    margin: Margin::Single(R::new(0.25))
+                }),
                 learner: LearnerConfig::Baseline {},
                 window: SignedDuration::from_hours(36),
                 calibration: SignedDuration::from_hours(12),
@@ -1586,15 +1616,40 @@ mod tests {
     }
 
     #[rstest]
-    #[case::both(r#"{ margins = { long = "0.5R" }, margin = "0.2R" }"#)]
-    #[case::neither("{}")]
-    fn a_net_r_label_without_exactly_one_rule_is_refused_at_parsing(#[case] rule: &str) {
+    fn a_net_r_label_without_a_margin_is_refused_at_parsing_naming_it() {
+        let err = refused_parsing(&primary("label = { net_r = {} }"));
+
+        assert!(err.contains("`margin`"), "{err}");
+    }
+
+    #[rstest]
+    #[case::alone(r#"{ margins = { long = "0.5R" } }"#)]
+    #[case::beside_a_margin(r#"{ margin = { long = "0.5R" }, margins = { long = "0.5R" } }"#)]
+    fn a_margins_key_is_refused_at_parsing_as_unknown_naming_it(#[case] rule: &str) {
         let err = refused_parsing(&primary(&format!("label = {{ net_r = {rule} }}")));
 
+        assert!(err.contains("unknown field `margins`"), "{err}");
+    }
+
+    #[rstest]
+    #[case::a_float("0.2")]
+    #[case::an_integer("1")]
+    #[case::a_boolean("true")]
+    #[case::an_array(r#"["0.2R"]"#)]
+    fn a_margin_of_neither_form_is_refused_at_parsing_naming_it_and_both_forms(
+        #[case] margin: &str,
+    ) {
+        let err = refused_parsing(&primary(&format!(
+            "label = {{ net_r = {{ margin = {margin} }} }}"
+        )));
+
+        assert!(err.contains("`margin`"), "{err}");
         assert!(
-            err.contains("`margins") && err.contains("`margin`"),
-            "{err}"
+            err.contains("long = ") && err.contains("short = "),
+            "the per-side form: {err}"
         );
+        assert!(err.contains(r#""0.2R""#), "the single form: {err}");
+        assert!(!err.contains("variant"), "{err}");
     }
 
     #[rstest]
@@ -1605,28 +1660,30 @@ mod tests {
     }
 
     #[rstest]
-    fn a_primary_with_a_margin_is_refused_at_parsing_naming_its_field_and_the_margins() {
+    fn a_primary_with_a_single_margin_is_refused_at_parsing_naming_its_field_and_the_per_side_form()
+    {
         let err = refused_parsing(&primary(r#"label = { net_r = { margin = "0.2R" } }"#));
 
         assert!(
-            err.contains("model.primary.label.net_r.margin") && err.contains("`margins"),
+            err.contains("model.primary.label.net_r.margin") && err.contains("{ long"),
             "{err}"
         );
+        assert!(!err.contains("margins"), "{err}");
     }
 
     #[rstest]
-    fn a_meta_with_margins_behind_a_primary_with_margins_is_refused_at_parsing_naming_its_field_and_the_margin()
-     {
+    fn a_meta_with_a_per_side_margin_is_refused_at_parsing_naming_its_field_and_the_single_form() {
         let meta = META.replace(
             r#"label = { net_r = { margin = "0.25R" } }"#,
-            r#"label = { net_r = { margins = { long = "0.25R" } } }"#,
+            r#"label = { net_r = { margin = { long = "0.25R" } } }"#,
         );
 
         let err = refused_parsing(&with_meta(&meta));
 
         assert!(
-            err.contains("model.meta.label.net_r.margins") && err.contains("`margin`"),
+            err.contains("model.meta.label.net_r.margin") && err.contains(r#"margin = "0.2R""#),
             "{err}"
         );
+        assert!(!err.contains("margins"), "{err}");
     }
 }

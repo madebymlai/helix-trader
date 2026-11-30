@@ -15,7 +15,7 @@ use std::{path::Path, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{LevelConfig, Levels, Margins, ModelConfig, NetR},
+        config::{LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
         features::FeatureSet,
         handle::Decision,
         schedule::Retrain,
@@ -47,7 +47,9 @@ fn meta() -> LevelConfig {
     level(
         SignedDuration::from_hours(46),
         SignedDuration::from_hours(6),
-        NetR::Margin(R::new(f64::MIN)),
+        NetR {
+            margin: Margin::Single(R::new(f64::MIN)),
+        },
     )
 }
 

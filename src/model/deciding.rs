@@ -31,7 +31,7 @@
 //!   (`store::Pair::expect`) is held to its margin in R. `payoff::pick` picks among the sides by
 //!   `E'`.
 //! - The side picked is taken if the filtering meta expects a net R of at least its margin
-//!   (`earnings::MetaMargin`). The meta model reads its features with that side and the decision's
+//!   (`R::reached_by`). The meta model reads its features with that side and the decision's
 //!   `C'` and `D'` (`features::LevelFeatures::meta_row`).
 //! - A model set of a strategy with a meta holds a meta model (`store::ModelStore::load`).
 //! - An expected R that is not finite clears no margin.
@@ -196,7 +196,7 @@ impl DecidingModels {
                 features,
             } => (pair, *margins, features),
             LoadedLevel::Filter { .. } => {
-                unreachable!("a primary with a `margin` is refused at load")
+                unreachable!("a primary with a single `margin` is refused at load")
             }
         };
         let sides = reads.side_rows(features, payoffs);
@@ -216,15 +216,15 @@ impl DecidingModels {
             }) => {
                 let estimate =
                     model.predict(&reads.meta_row(features, picked.side.order_side(), expected))?;
-                Some(match R::finite(estimate).filter(|&r| margin.takes(r)) {
-                    Some(r) => MetaVerdict::Accepted(r),
-                    None => MetaVerdict::Declined(estimate),
-                })
+                Some(
+                    match R::finite(estimate).filter(|r| margin.reached_by(r.as_f64())) {
+                        Some(r) => MetaVerdict::Accepted(r),
+                        None => MetaVerdict::Declined(estimate),
+                    },
+                )
             }
             Some(LoadedLevel::Pair { .. }) => {
-                unreachable!(
-                    "a meta with `margins` behind a primary with `margins` is refused at load"
-                )
+                unreachable!("a meta with a per-side `margin` behind a primary is refused at load")
             }
         };
         Ok(RowEvaluation {

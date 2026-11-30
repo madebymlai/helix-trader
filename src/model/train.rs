@@ -5,13 +5,13 @@
 //!
 //! A strategy's levels (`config::Levels`) are a primary and, if it has one, a meta
 //! (`model::meta`). Each level's models follow its label's rule, and the train branches on the pair
-//! of rules in one place (`Training::model_set`). The primary's `margins` give it a model for each
-//! side it trades. A side's model regresses that side's realized net R
+//! of rules in one place (`Training::model_set`). The primary's per-side `margin` gives it a model
+//! for each side it trades. A side's model regresses that side's realized net R
 //! (`earnings::Example::realized`) on a row's values of the primary's features
 //! (`features::LevelFeatures`), then the side's payoff features
 //! (`dataset::DatasetRow::side`). It uses the names its model store checks
 //! (`store::ModelLevel::feature_names`). The sides share rows, window and calibration. The meta's
-//! `margin` gives it one model.
+//! single `margin` gives it one model.
 //!
 //! A train publishes the models as one model set (`store::StoredModelSet`) valid from its time, or
 //! publishes nothing. A decision uses the primary and meta of one train together.
@@ -76,7 +76,7 @@ use nautilus_core::UnixNanos;
 use super::{
     blueprint::Stored,
     calibration::{self, Ksplit},
-    config::{Label, Levels, Margins, NetR},
+    config::{Label, Levels, Margin, Margins, NetR},
     dataset::{Dataset, DatasetRow, DaysRead, SchemaMismatch},
     deciding::DecidingModels,
     earnings::Example,
@@ -261,19 +261,27 @@ impl Training {
         let at = fits.at;
         let (rows, days) = self.dataset.settled(fits.replay_from(), at, replay)?;
         reached.days = Some(days);
-        let Label::NetR(NetR::Margins(margins)) = self.levels.primary.label else {
-            unreachable!("a primary with a `margin` is refused at load")
+        let Label::NetR(NetR {
+            margin: Margin::PerSide(margins),
+        }) = self.levels.primary.label
+        else {
+            unreachable!("a primary with a single `margin` is refused at load")
         };
         let meta = match (&self.levels.meta, fits.out_of_fold) {
             (Some(level), Some(out_of_fold))
-                if matches!(level.label, Label::NetR(NetR::Margin(_))) =>
+                if matches!(
+                    level.label,
+                    Label::NetR(NetR {
+                        margin: Margin::Single(_)
+                    })
+                ) =>
             {
                 let meta = self.meta(level, margins, out_of_fold, at, &rows, reached)?;
                 Some(StoredLevel::One(Box::new(meta)))
             }
             (Some(_), _) => unreachable!(
-                "a meta behind a primary with `margins` has a `margin`, or is refused at load, and \
-                 its train fits out of fold (`Schedule::plan`)"
+                "a meta behind a primary has a single `margin`, or is refused at load, and its \
+                 train fits out of fold (`Schedule::plan`)"
             ),
             _ => None,
         };
@@ -805,10 +813,12 @@ mod tests {
             .levels(Levels {
                 primary: level(
                     24,
-                    NetR::Margins(Margins {
-                        long: Some(R::new(1.0)),
-                        short: Some(R::new(0.5)),
-                    }),
+                    NetR {
+                        margin: Margin::PerSide(Margins {
+                            long: Some(R::new(1.0)),
+                            short: Some(R::new(0.5)),
+                        }),
+                    },
                 ),
                 meta: None,
             })
@@ -829,7 +839,9 @@ mod tests {
 
     fn with_margins(config: ModelConfig, margins: Margins) -> ModelConfig {
         let mut config = config;
-        config.levels.primary.label = Label::NetR(NetR::Margins(margins));
+        config.levels.primary.label = Label::NetR(NetR {
+            margin: Margin::PerSide(margins),
+        });
         config
     }
 
@@ -1382,7 +1394,12 @@ mod tests {
 
     fn with_meta(window: i64) -> ModelConfig {
         let mut config = config();
-        config.levels.meta = Some(level(window, NetR::Margin(R::new(0.5))));
+        config.levels.meta = Some(level(
+            window,
+            NetR {
+                margin: Margin::Single(R::new(0.5)),
+            },
+        ));
         config
     }
 
@@ -1419,7 +1436,10 @@ mod tests {
         let names = features()
             .level(Level::Primary)
             .side_names(&config.target.payoff_names());
-        let Label::NetR(NetR::Margins(margins)) = config.levels.primary.label else {
+        let Label::NetR(NetR {
+            margin: Margin::PerSide(margins),
+        }) = config.levels.primary.label
+        else {
             panic!("{config:?}");
         };
         let sides = margins
@@ -1887,7 +1907,9 @@ mod tests {
     #[rstest]
     fn a_meta_prediction_on_its_calibration_slice_that_is_no_finite_number_fails_its_fit() {
         let level = Fitting {
-            label: Label::NetR(NetR::Margin(R::new(0.5))),
+            label: Label::NetR(NetR {
+                margin: Margin::Single(R::new(0.5)),
+            }),
             features: features().level(Level::Meta),
             feature_names: features().level(Level::Meta).meta_names(),
             calibration: SignedDuration::from_hours(12),

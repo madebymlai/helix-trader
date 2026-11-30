@@ -2148,7 +2148,7 @@ mod model_handle {
     use helix_trader::{
         model::{
             blueprint::ModelBlueprint,
-            config::{Label, Level, LevelConfig, Levels, Margins, ModelConfig, NetR},
+            config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
             decide,
             features::FeatureSet,
             handle::{Decision, Mode, ModelHandle},
@@ -2246,10 +2246,12 @@ mod model_handle {
             })
             .levels(Levels {
                 primary: LevelConfig::builder()
-                    .label(Label::NetR(NetR::Margins(Margins {
-                        long: Some(R::new(0.0)),
-                        short: None,
-                    })))
+                    .label(Label::NetR(NetR {
+                        margin: Margin::PerSide(Margins {
+                            long: Some(R::new(0.0)),
+                            short: None,
+                        }),
+                    }))
                     .window(SignedDuration::from_hours(48))
                     .calibration(SignedDuration::from_hours(12))
                     .min_rows(1)

@@ -67,7 +67,7 @@ const CONFIG: &str = r#"
     [model.primary]
     window = "46h"
     calibration = "12h"
-    label = { net_r = { margins = { long = "-1e9R" } } }
+    label = { net_r = { margin = { long = "-1e9R" } } }
     min_rows = 1
     learner = { kind = "fake" }
 "#;
@@ -265,7 +265,7 @@ mod on_october_s_future {
         [model.primary]
         window = "46h"
         calibration = "12h"
-        label = { net_r = { margins = { long = "-1e9R" } } }
+        label = { net_r = { margin = { long = "-1e9R" } } }
         min_rows = 1
         learner = { kind = "fake" }
     "#;

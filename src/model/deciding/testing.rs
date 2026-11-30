@@ -18,7 +18,7 @@ use crate::{
     model::{
         blueprint::ModelBlueprint,
         calibration::{Ksplit, Line},
-        config::{Label, Level, LevelConfig, Levels, Margins, ModelConfig, NetR},
+        config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         decide::DecisionRule,
         features::{FeatureSet, testing::last_mid},
@@ -87,7 +87,10 @@ pub(crate) fn unchanged(config: &ModelConfig) -> Ksplit {
 
 /// The margins of `config`'s primary.
 pub(crate) fn margins_of(config: &ModelConfig) -> Margins {
-    let Label::NetR(NetR::Margins(margins)) = config.levels.primary.label else {
+    let Label::NetR(NetR {
+        margin: Margin::PerSide(margins),
+    }) = config.levels.primary.label
+    else {
         panic!("{:?}", config.levels.primary.label);
     };
     margins
@@ -134,10 +137,12 @@ pub(crate) fn config() -> ModelConfig {
         .retrain(SignedDuration::from_hours(24))
         .dataset(venue())
         .levels(Levels {
-            primary: net_r(NetR::Margins(Margins {
-                long: Some(R::new(0.0)),
-                short: None,
-            })),
+            primary: net_r(NetR {
+                margin: Margin::PerSide(Margins {
+                    long: Some(R::new(0.0)),
+                    short: None,
+                }),
+            }),
             meta: None,
         })
         .build()
@@ -145,16 +150,20 @@ pub(crate) fn config() -> ModelConfig {
 
 pub(crate) fn both_sides() -> ModelConfig {
     let mut config = config();
-    config.levels.primary.label = Label::NetR(NetR::Margins(Margins {
-        long: Some(R::new(0.0)),
-        short: Some(R::new(0.0)),
-    }));
+    config.levels.primary.label = Label::NetR(NetR {
+        margin: Margin::PerSide(Margins {
+            long: Some(R::new(0.0)),
+            short: Some(R::new(0.0)),
+        }),
+    });
     config
 }
 
 /// A filtering meta from 0.15R.
 pub(crate) fn meta() -> LevelConfig {
-    net_r(NetR::Margin(R::new(0.15)))
+    net_r(NetR {
+        margin: Margin::Single(R::new(0.15)),
+    })
 }
 
 pub(crate) fn with_meta(meta: LevelConfig) -> ModelConfig {

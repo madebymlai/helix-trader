@@ -31,7 +31,7 @@
 //! - A row where both sides clear counts one trade, for the side expected the most.
 //! - A tie counts none.
 //!
-//! A meta takes the trades of the side picked that its margin accepts (`earnings::MetaMargin`).
+//! A meta takes the trades of the side picked that its margin accepts (`R::reached_by`).
 //! This judges the decision the handle returns, on the target's trade, at the events the strategy's
 //! event filter marks. What the strategy actually traded differs from it only where it filters the
 //! model's answer on account or execution state, such as an open position or a loss limit.
@@ -371,7 +371,7 @@ mod tests {
         model::{
             blueprint::ModelBlueprint,
             calibration::Line,
-            config::{Label, Level, LevelConfig, Levels, Margins, ModelConfig, NetR},
+            config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
             deciding::testing::unchanged,
@@ -417,10 +417,12 @@ mod tests {
             .levels(Levels {
                 primary: level(
                     24,
-                    NetR::Margins(Margins {
-                        long: Some(R::new(0.0)),
-                        short: Some(R::new(0.0)),
-                    }),
+                    NetR {
+                        margin: Margin::PerSide(Margins {
+                            long: Some(R::new(0.0)),
+                            short: Some(R::new(0.0)),
+                        }),
+                    },
                 ),
                 meta: None,
             })
@@ -440,7 +442,10 @@ mod tests {
     }
 
     fn margins_of(config: &ModelConfig) -> Margins {
-        let Label::NetR(NetR::Margins(margins)) = config.levels.primary.label else {
+        let Label::NetR(NetR {
+            margin: Margin::PerSide(margins),
+        }) = config.levels.primary.label
+        else {
             panic!("{config:?}");
         };
         margins
@@ -708,10 +713,12 @@ mod tests {
     fn one_sided_scores(dir: &Path, side: Side) -> Scores {
         let margin = |traded| (traded == side).then_some(R::new(0.5));
         let mut config = config();
-        config.levels.primary.label = Label::NetR(NetR::Margins(Margins {
-            long: margin(Side::Long),
-            short: margin(Side::Short),
-        }));
+        config.levels.primary.label = Label::NetR(NetR {
+            margin: Margin::PerSide(Margins {
+                long: margin(Side::Long),
+                short: margin(Side::Short),
+            }),
+        });
         let walk = walk_of(dir, &config);
         let span = ("2026-01-07T00:00:00Z", "2026-01-09T00:00:00Z");
         trained(dir, &config);
@@ -822,7 +829,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config();
         if has_meta {
-            config.levels.meta = Some(level(48, NetR::Margin(R::new(0.15))));
+            config.levels.meta = Some(level(
+                48,
+                NetR {
+                    margin: Margin::Single(R::new(0.15)),
+                },
+            ));
         }
         let walk = walk_of(dir.path(), &config);
         let start = at("2026-01-07T08:00:00Z");
@@ -1370,7 +1382,12 @@ Meta model scores, out of sample, over the span
 
     fn with_meta() -> ModelConfig {
         let mut config = config();
-        config.levels.meta = Some(level(48, NetR::Margin(R::new(0.3))));
+        config.levels.meta = Some(level(
+            48,
+            NetR {
+                margin: Margin::Single(R::new(0.3)),
+            },
+        ));
         config
     }
 

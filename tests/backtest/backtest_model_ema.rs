@@ -80,7 +80,7 @@ const CONFIG: &str = r#"
     [model.primary]
     window = "46h"
     calibration = "12h"
-    label = { net_r = { margins = { long = "-1e9R" } } }
+    label = { net_r = { margin = { long = "-1e9R" } } }
     min_rows = 1
     learner = { kind = "fake" }
 "#;
@@ -775,7 +775,7 @@ fn refused(
     "[model.primary]"
 )]
 #[case::a_primary_with_a_margin(
-    replaced("margins = { long = \"-1e9R\" }", "margin = \"-1e9R\""),
+    replaced("margin = { long = \"-1e9R\" }", "margin = \"-1e9R\""),
     "model.primary.label.net_r.margin"
 )]
 #[case::a_metas_flat_margin(

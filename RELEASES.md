@@ -24,9 +24,10 @@ Released on TBD (UTC).
 
 - Changed `[model]` to share `decision`, `target`, `retrain` and `dataset`; move `window`, `calibration`, `min_rows` and `learner` to `[model.primary]`
 - Changed `[model.meta]` to take a `label`; write `margin = "0.2R"` as `label = { net_r = { margin = "0.2R" } }`
-- Changed `[model] margins` to the primary's label; write `label = { net_r = { margins = { long = "0.5R" } } }` in `[model.primary]`
+- Changed `[model] margins` to the primary's label's `margin`; write `label = { net_r = { margin = { long = "0.5R" } } }` in `[model.primary]`
 - Changed the store version to 13 and a model set to a directory per level, `primary/` and `meta/`; train again
 - Changed `ModelConfig`, `StoredModelSet` and `ModelSet` to hold their levels in `Levels`, and replaced `MetaConfig` with `LevelConfig`; read each level there
+- Removed `MetaMargin`; a meta's margin is the `R` of its `label`'s `Margin::Single`, taken at `R::reached_by`
 - Renamed `Fits::sides`, `Reached::sides` and train's `Rows of the sides` to `primary`; match `Rows of the primary`
 - Changed the dataset version to 11, so every dataset and model store is keyed anew; build the datasets and train again
 - Replaced `side_names`, `side_row`, `meta_names` and `meta_row` with `LevelFeatures`'s; take a level's from `FeatureSet::level`
