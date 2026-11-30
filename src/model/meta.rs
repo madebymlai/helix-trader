@@ -4,8 +4,8 @@
 //! `deciding` picks the side among the side models by each side's calibrated expected R
 //! (`store::Pair::expect`, `payoff::pick`). The meta decides only when a side is picked. Its
 //! input is the features it reads (`features::LevelFeatures`), then the picked side's payoff
-//! features, then the side picked and the decision's calibrated level and side call
-//! (`PICKED_FEATURES`).
+//! features, then the side picked, its calibrated expected R, the calibrated side call signed by
+//! the side and the decision's calibrated level (`PICKED_FEATURES`).
 //!
 //! The meta learns the realized net R of the trade on the side picked, as a regression. That R is
 //! the trade's net P&L over its unit. The meta reads both from its row, as the side models do
@@ -26,9 +26,8 @@ use super::{dataset::DatasetRow, deciding::Picked, earnings::Example, features::
 
 /// Returns the meta's examples from the dataset `rows`, in time order.
 ///
-/// Each row on which `pick` picks a side gives one example. It holds the row's values of the
-/// meta's `features` with that side's payoff, that side and the decision's level and side call,
-/// and the trade on that side with its unit.
+/// Each row on which `pick` picks a side gives one example. It holds the meta's row of the pick
+/// (`LevelFeatures::meta_row`), and the trade on that side with its unit.
 ///
 /// # Errors
 ///
@@ -44,12 +43,7 @@ pub(super) fn examples(
         let Some(picked) = pick(row)? else {
             continue;
         };
-        let meta_row = features.meta_row(
-            &row.features,
-            row.payoffs().of(picked.side),
-            picked.side.order_side(),
-            picked.expected,
-        );
+        let meta_row = features.meta_row(&row.features, row.payoffs(), picked);
         examples.push(Example::on(row, picked.side, meta_row));
     }
     Ok(examples)

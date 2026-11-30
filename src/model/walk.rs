@@ -208,12 +208,7 @@ impl WalkForward {
                 && let Some(verdict) = pick.meta
             {
                 let side = pick.picked.side;
-                let meta_row = features.meta_row(
-                    &row.features,
-                    row.payoffs().of(side),
-                    side.order_side(),
-                    pick.picked.expected,
-                );
+                let meta_row = features.meta_row(&row.features, row.payoffs(), pick.picked);
                 let (expected, taken) = match verdict {
                     MetaVerdict::Accepted(r) => (r.as_f64(), true),
                     MetaVerdict::Declined(r) => (r, false),

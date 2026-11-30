@@ -41,7 +41,7 @@ Released on TBD (UTC).
 - Changed `Backtest` and `DataRequirements` to take `options` and `Series` to have `Options`; set `options: vec![]` where no option series is read
 - Changed `Subscriptions::roll` to take what the option series read, kept on the pre contract; pass `Rotator::reads`, or `&[]` with no option series
 - Changed `Mode::Live` to take `limits`, the contracts the run's live data streams at once; pass `venues::stream_limits`, or `StreamLimits::default()`
-- Changed `LevelFeatures::meta_names` and `meta_row` to take the picked side's payoff; pass it
+- Changed `LevelFeatures::meta_names` to take the picked side's payoff names and `meta_row` each side's payoff and the `Picked`; pass them
 - Removed `FeatureSetBuilder::custom` and `FeatureSet::handled_custom`; declare a `LastValue` from its table and read `FeatureSet::custom`
 - Changed the `warmup` of `config/model_ema.toml`, `model_cross.toml` and `model_option_flow.toml` to `336h`; build their datasets and train again
 - Changed a dataset run to fail on a side whose reference size rounds to none, as on a denial; raise `[model] dataset`'s `balance` or `[trade] risk`
@@ -50,6 +50,7 @@ Released on TBD (UTC).
 - Changed the dataset balance of `model_ema`, `model_cross` and `model_option_flow` to 100,000 USD; build their datasets and train again
 - Changed `min_rows` to count a slice's independent horizons, its rows' sum of uniqueness; where trades overlap, lower it or lengthen the window
 - Changed `Slices` to hold a `Slice` of rows and `Horizons` for each slice, and `train` to report both; read `Slice::rows`
+- Changed `PICKED_FEATURES` to `picked_side`, `expected_r`, `signed_side_call` and `level`; train again
 - Replaced the payoff feature `entry_cost` with `spread_r` and `commission_r`, the round trip's spread and commission; build the datasets and train again
 
 ### Fixes
@@ -60,6 +61,7 @@ Released on TBD (UTC).
 - Fixed a staged file overlapping the catalog failing every later promotion and clean stop; it is set aside as `.feather.refused`
 - Fixed a catalog path not in UTF-8 opening the catalog at its lossy conversion; it is now refused, naming the path
 - Fixed a train weighing rows whose trades overlap as independent: each row of a fit slice is weighted by its uniqueness among the slice's
+- Fixed a filtering meta reading the primary's side call unsigned by the side picked, which its trees had to split on the side to read
 - Fixed `entry_cost` mixing the round trip's spread with one fill's commission, so one value held different drags on a time-only target
 
 ### Internal Improvements

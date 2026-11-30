@@ -1713,7 +1713,7 @@ mod tests {
             [
                 &["mid_0"][..],
                 &PAYOFF,
-                &["picked_side", "level", "side_call"]
+                &["picked_side", "expected_r", "signed_side_call", "level"]
             ]
             .concat()
         );
@@ -1736,15 +1736,17 @@ mod tests {
             (0.55, &short_payoff[..], -1.0, 0.0, 0.55)
         );
         close(first[6], 0.575);
+        close(first[8], 0.575);
         assert_eq!(
             (second[0], &second[1..5], second[5], second[7], at_second),
             (0.65, &short_payoff[..], -1.0, 0.0, 0.65)
         );
         close(second[6], 0.725);
+        close(second[8], 0.725);
         let model = LearnerConfig::Fake {}.load(&meta.model).unwrap();
         assert_eq!(
             model
-                .predict(&[f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.6, 0.0])
+                .predict(&[f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.6, 0.0, 0.6])
                 .unwrap(),
             0.25
         );
@@ -1825,7 +1827,7 @@ mod tests {
             [
                 &["mid_0", "mid_1"][..],
                 &PAYOFF,
-                &["picked_side", "level", "side_call"]
+                &["picked_side", "expected_r", "signed_side_call", "level"]
             ]
             .concat()
         );
@@ -1834,7 +1836,7 @@ mod tests {
             .map(|row| [row[0], row[1], row[6]])
             .collect();
         assert_eq!(probes, [[0.55, 9.0, -1.0], [0.65, 9.0, -1.0]]);
-        assert!(probe_rows(&meta).iter().all(|row| row.len() == 9));
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 10));
     }
 
     #[rstest]
@@ -1854,7 +1856,7 @@ mod tests {
             [
                 &["mid_0"][..],
                 &PAYOFF,
-                &["picked_side", "level", "side_call"]
+                &["picked_side", "expected_r", "signed_side_call", "level"]
             ]
             .concat()
         );
@@ -1863,7 +1865,7 @@ mod tests {
             .map(|row| [row[0], row[5]])
             .collect();
         assert_eq!(probes, [[0.55, -1.0], [0.65, -1.0]]);
-        assert!(probe_rows(&meta).iter().all(|row| row.len() == 8));
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 9));
     }
 
     #[rstest]
@@ -2071,11 +2073,13 @@ mod tests {
             (0.55, &long_payoff[..], 1.0, 0.0)
         );
         close(first[6], 0.575);
+        close(first[8], 0.575);
         assert_eq!(
             (second[0], &second[1..5], second[5], second[7]),
             (0.65, &long_payoff[..], 1.0, 0.0)
         );
         close(second[6], 0.725);
+        close(second[8], 0.725);
     }
 
     fn meta_fitting() -> Fitting {
@@ -2100,7 +2104,7 @@ mod tests {
             Example::on(
                 &DatasetRow::of(&row_of(time, vec![f64::NAN], (wins, wins), hour())),
                 Side::Short,
-                vec![f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0],
+                vec![f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0, 0.65],
             )
         };
         let examples = vec![
@@ -2122,7 +2126,7 @@ mod tests {
 
         let fake = LearnerConfig::Fake {}.load(&fitted.saved).unwrap();
         close(
-            fake.predict(&[f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0])
+            fake.predict(&[f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0, 0.65])
                 .unwrap(),
             41.0 / 84.0,
         );
@@ -2135,7 +2139,7 @@ mod tests {
             Example::on(
                 &DatasetRow::of(&row_of(time, vec![p], (true, true), hour())),
                 Side::Short,
-                vec![p, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0],
+                vec![p, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0, 0.65],
             )
         };
         let examples = vec![

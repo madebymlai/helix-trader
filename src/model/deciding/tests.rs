@@ -2,7 +2,7 @@
 
 use std::{path::Path, rc::Rc};
 
-use nautilus_model::{enums::OrderSide, identifiers::InstrumentId, types::Money};
+use nautilus_model::{identifiers::InstrumentId, types::Money};
 use rstest::rstest;
 
 use super::{
@@ -616,7 +616,10 @@ fn lightgbm_meta() -> LevelConfig {
     }
 }
 
-/// Fits a meta with at least 300 rows on each side of a split, where LightGBM's leaves need 200.
+/// Fits a meta with at least 300 rows on each side of a split, where LightGBM's leaves need 200. Its
+/// rows are the mid, the payoff, the side picked, an expected R and a level of nought, and a side
+/// call signed by the side from 0.2 to 0.8: it learns that a buy whose signed side call is 0.5 or
+/// more wins, and every other pick loses.
 fn learned_meta(config: &ModelConfig) -> StoredModel {
     let (mut rows, mut labels) = (vec![], vec![]);
 
@@ -629,7 +632,8 @@ fn learned_meta(config: &ModelConfig) -> StoredModel {
                     0.23,
                     side,
                     0.0,
-                    side * f64::from(hundredths) / 100.0,
+                    f64::from(hundredths) / 100.0,
+                    0.0,
                 ]);
                 labels.push(if side > 0.0 && hundredths >= 50 {
                     1.0
@@ -641,7 +645,7 @@ fn learned_meta(config: &ModelConfig) -> StoredModel {
     }
     let learner = &config.levels.meta.as_ref().unwrap().learner;
     let fitted = learner
-        .fit(&TrainingSet::new(6, rows, labels).unwrap())
+        .fit(&TrainingSet::new(7, rows, labels).unwrap())
         .unwrap();
     let mut meta = meta_baseline(&features(), config, 5);
     meta.manifest.learner = learner.clone();
@@ -659,7 +663,9 @@ fn learned_meta_decision(side: Side, tenths: usize) -> Option<Taken> {
     decided(&mut models, NOON)
 }
 
-/// The meta reads the side call from its place in the row, after the payoff, side and level.
+/// The meta reads the side picked and the side call signed by it from their places in the row:
+/// the long and the short at 8 against 2 have the same signed side call, 0.6, and the buy alone
+/// wins.
 #[rstest]
 #[case::a_buy_above(Side::Long, 8, Some(Side::Long))]
 #[case::a_buy_below(Side::Long, 6, None)]
@@ -695,11 +701,14 @@ fn predicting_nan(mut meta: StoredModel) -> StoredModel {
     meta.model = text.into();
     let row = features().level(Level::Meta).meta_row(
         &ROW,
-        payoffs_of_one().long,
-        OrderSide::Buy,
-        Expected {
-            level: 0.0,
-            side_call: 0.6,
+        payoffs_of_one(),
+        Picked {
+            side: Side::Long,
+            expected_r: R::new(0.3),
+            expected: Expected {
+                level: 0.0,
+                side_call: 0.6,
+            },
         },
     );
     let loaded = meta
