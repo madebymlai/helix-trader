@@ -12,6 +12,9 @@
 //! side trading from 0.05R. Each scenario scores 20 days, 1920 rows, on each of four seeds, and
 //! pools them. The oracle trades the side whose `ic x - 0.05` clears 0.05R, the ranking's whole
 //! worth, which no drift moves. A pick's bias is its realized R less its expected R.
+//!
+//! The scenarios take about 40 s, so a plain `cargo test` and CI skip them: run them with
+//! `cargo test calibrated -- --ignored` when the calibration or the train changes.
 
 use std::rc::Rc;
 
@@ -344,6 +347,7 @@ fn pooled(stream: Stream) -> Figures {
 #[case::trending_then_flat(stream(0.0, (0.5, 0.0), 1))]
 #[case::reversing(stream(0.0, (0.5, -0.5), 1))]
 #[case::trending_throughout(stream(0.0, (0.5, 0.5), 1))]
+#[ignore = "trains about 9,600 LightGBM models; run with `cargo test calibrated -- --ignored`"]
 fn on_no_edge_the_calibration_fires_on_hardly_any_row(#[case] stream: Stream) {
     let figures = pooled(stream);
 
@@ -358,6 +362,7 @@ fn on_no_edge_the_calibration_fires_on_hardly_any_row(#[case] stream: Stream) {
 #[case::strong(stream(0.2, (0.0, 0.0), 1))]
 #[case::moderate_reversing(stream(0.14, (0.5, -0.5), 1))]
 #[case::moderate_overlapping(stream(0.14, (0.0, 0.0), 10))]
+#[ignore = "trains about 9,600 LightGBM models; run with `cargo test calibrated -- --ignored`"]
 fn on_a_known_edge_the_picks_earn_what_they_expect(#[case] stream: Stream) {
     let figures = pooled(stream);
 
