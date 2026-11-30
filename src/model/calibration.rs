@@ -5,9 +5,11 @@
 //! - The level: a line on the mean of the sides' predictions.
 //! - The side call: a slope through nought on the long's prediction less the short's.
 //!
-//! Each slope is clipped to `[0, 1.5]`. A one-sided strategy and a meta model use the level line
-//! alone (`Line`). Nautilus has no calibration.
+//! Each slope is shrunk toward nought by its standard error, then clipped to `[0, 1.5]`, so that a
+//! slope a short calibration slice gets by chance is not traded on. A one-sided strategy and a meta
+//! model use the level line alone (`Line`). Nautilus has no calibration.
 
+use nautilus_core::UnixNanos;
 use serde::{Deserialize, Serialize};
 
 use super::targets::Side;
@@ -15,6 +17,22 @@ use super::targets::Side;
 /// The slope bounds. A slope below nought is not allowed: a part that ranks the rows the wrong way
 /// shows no signal.
 const SLOPES: (f64, f64) = (0.0, 1.5);
+
+/// The standard deviation `tau` of the prior on a slope, normal about nought: half the upper slope
+/// bound, so that the bound sits at two deviations. A slope is dimensionless, its prediction and
+/// its R sharing their unit, so one prior serves every level.
+const PRIOR_SLOPE_SD: f64 = 0.75;
+
+/// A row of the calibration slice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    /// When the row's decision was made.
+    pub ts_event: UnixNanos,
+    /// When the row's trades settled.
+    pub settled_at: UnixNanos,
+    /// One or two sides, the long first, as (prediction, realized R).
+    pub sides: Vec<(f64, f64)>,
+}
 
 /// A line, `alpha + beta x`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -63,25 +81,31 @@ impl Expected {
 impl Ksplit {
     /// Fits the calibration to `rows`.
     ///
-    /// Each row holds one or two sides, the long first, as (prediction, realized R).
-    /// `beta_C` is the least squares slope of the mean R on `C`. `beta_D` is the least squares
-    /// slope, through nought, of the long's R less the short's on `D`. A slope is nought where its
-    /// predictions never vary, to the bit. `alpha_C` is the mean R less `beta_C` times the mean
-    /// `C`, after the clip.
+    /// `beta_C` is fitted on the mean R and `C`, with an intercept, and `beta_D` through nought on
+    /// the long's R less the short's and `D`. Each is the least squares slope `beta`, shrunk to
+    /// `tau² / (tau² + SE²) beta`, then clipped: the most probable slope under a prior normal about
+    /// nought of deviation `tau` (`PRIOR_SLOPE_SD`). A slope is nought where its predictions never
+    /// vary, to the bit. `alpha_C` is the mean R less `beta_C` times the mean `C`, after the clip.
+    ///
+    /// `SE²` is the sandwich variance of `beta`. Its rows' score terms, regressor times residual,
+    /// are weighted pairwise by the overlap of their spans, from decision to settlement, over the
+    /// root of the product of their lengths: the correlation of a price's increments over the two
+    /// spans. Rows that never overlap give the heteroskedasticity-robust variance.
     ///
     /// # Errors
     ///
     /// Returns an error if there is no row, or a row has neither one side nor two.
-    pub fn fit(rows: &[Vec<(f64, f64)>]) -> anyhow::Result<Self> {
+    pub fn fit(rows: &[Row]) -> anyhow::Result<Self> {
         anyhow::ensure!(!rows.is_empty(), "no row to calibrate the models on");
-        let pair = match rows[0].len() {
+        let pair = match rows[0].sides.len() {
             1 => false,
             2 => true,
             sides => anyhow::bail!("a row of {sides} sides to calibrate"),
         };
+        let spans = Spans::of(rows);
         let levels: Vec<(f64, f64)> = rows
             .iter()
-            .map(|sides| {
+            .map(|Row { sides, .. }| {
                 (
                     mean(sides.iter().map(|side| side.0)),
                     mean(sides.iter().map(|side| side.1)),
@@ -92,28 +116,22 @@ impl Ksplit {
             mean(levels.iter().map(|level| level.0)),
             mean(levels.iter().map(|level| level.1)),
         );
-        let (covariance, variance) = levels.iter().fold((0.0, 0.0), |(cov, var), &(x, r)| {
-            ((x - c).mul_add(r - y, cov), (x - c).mul_add(x - c, var))
-        });
 
         // A rounded mean of constant levels would give a noise slope
         let beta = if varies(levels.iter().map(|level| level.0)) {
-            slope(covariance, variance)
+            let centered: Vec<(f64, f64)> = levels.iter().map(|&(x, r)| (x - c, r - y)).collect();
+            slope(&centered, &spans)
         } else {
             0.0
         };
         let side_call = pair.then(|| {
             let calls: Vec<(f64, f64)> = rows
                 .iter()
-                .map(|sides| (sides[0].0 - sides[1].0, sides[0].1 - sides[1].1))
+                .map(|Row { sides, .. }| (sides[0].0 - sides[1].0, sides[0].1 - sides[1].1))
                 .collect();
 
             if varies(calls.iter().map(|call| call.0)) {
-                let (product, square) =
-                    calls.iter().fold((0.0, 0.0), |(product, square), &(d, t)| {
-                        (d.mul_add(t, product), d.mul_add(d, square))
-                    });
-                slope(product, square)
+                slope(&calls, &spans)
             } else {
                 0.0
             }
@@ -150,9 +168,59 @@ fn varies(mut predictions: impl Iterator<Item = f64>) -> bool {
     predictions.any(|prediction| Some(prediction) != first)
 }
 
-/// The slope `numerator / denominator`, clipped to `SLOPES`.
-fn slope(numerator: f64, denominator: f64) -> f64 {
-    (numerator / denominator).clamp(SLOPES.0, SLOPES.1)
+/// The least squares slope through nought of `points`, (regressor, response) on the rows of
+/// `spans`, shrunk by its overlap-aware variance (`Spans::meat`) and clipped to `SLOPES`.
+fn slope(points: &[(f64, f64)], spans: &Spans) -> f64 {
+    let (product, square) = points
+        .iter()
+        .fold((0.0, 0.0), |(product, square), &(x, y)| {
+            (x.mul_add(y, product), x.mul_add(x, square))
+        });
+    let beta = product / square;
+    let scores: Vec<f64> = points
+        .iter()
+        .map(|&(x, y)| x * beta.mul_add(-x, y))
+        .collect();
+    let variance = spans.meat(&scores) / (square * square);
+    let prior = PRIOR_SLOPE_SD * PRIOR_SLOPE_SD;
+    (prior / (prior + variance) * beta).clamp(SLOPES.0, SLOPES.1)
+}
+
+/// The rows' spans, from decision to settlement, each with its row's index, by their start.
+struct Spans(Vec<(UnixNanos, UnixNanos, usize)>);
+
+impl Spans {
+    fn of(rows: &[Row]) -> Self {
+        let mut spans: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (row.ts_event, row.settled_at, i))
+            .collect();
+        spans.sort_unstable_by_key(|span| span.0);
+        Self(spans)
+    }
+
+    /// The middle of the sandwich of the rows' score terms `scores`, by row index.
+    ///
+    /// Each pair of rows' product counts by its spans' overlap over the root of the product of
+    /// their lengths, a positive semidefinite weight of one for a row with itself, so the sum is
+    /// never negative. Only the rows whose spans start before a span ends are visited after it.
+    fn meat(&self, scores: &[f64]) -> f64 {
+        let mut meat: f64 = scores.iter().map(|score| score * score).sum();
+
+        for (k, &(start, end, i)) in self.0.iter().enumerate() {
+            for &(later, settled, j) in self.0[k + 1..].iter().take_while(|span| span.0 < end) {
+                let overlap = end.min(settled).saturating_duration_since(later).as_u64();
+                if overlap > 0 {
+                    let lengths = end.saturating_duration_since(start).as_u64() as f64
+                        * settled.saturating_duration_since(later).as_u64() as f64;
+                    let weight = overlap as f64 / lengths.sqrt();
+                    meat = (2.0 * weight * scores[i]).mul_add(scores[j], meat);
+                }
+            }
+        }
+        meat
+    }
 }
 
 #[cfg(test)]
@@ -165,8 +233,34 @@ mod tests {
         assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
     }
 
-    fn pair_rows(cs: [f64; 3], ds: [f64; 3], ys: [f64; 3], ts: [f64; 3]) -> Vec<Vec<(f64, f64)>> {
-        (0..3)
+    /// Rows of `sides`, each spanning `spans`' entry at its index.
+    fn spanned(spans: &[(u64, u64)], sides: Vec<Vec<(f64, f64)>>) -> Vec<Row> {
+        spans
+            .iter()
+            .zip(sides)
+            .map(|(&(from, to), sides)| Row {
+                ts_event: UnixNanos::from(from),
+                settled_at: UnixNanos::from(to),
+                sides,
+            })
+            .collect()
+    }
+
+    /// Rows of `sides` whose spans never overlap.
+    fn apart(sides: Vec<Vec<(f64, f64)>>) -> Vec<Row> {
+        let spans: Vec<(u64, u64)> = (0..sides.len() as u64)
+            .map(|i| (20 * i, 20 * i + 4))
+            .collect();
+        spanned(&spans, sides)
+    }
+
+    fn pair_rows<const N: usize>(
+        cs: [f64; N],
+        ds: [f64; N],
+        ys: [f64; N],
+        ts: [f64; N],
+    ) -> Vec<Vec<(f64, f64)>> {
+        (0..N)
             .map(|i| {
                 vec![
                     (cs[i] + ds[i] / 2.0, ys[i] + ts[i] / 2.0),
@@ -178,12 +272,12 @@ mod tests {
 
     #[rstest]
     fn a_pairs_level_and_side_call_are_fitted_by_least_squares() {
-        let rows = pair_rows(
+        let rows = apart(pair_rows(
             [0.0, 1.0, 2.0],
             [1.0, -1.0, 2.0],
-            [0.3, 0.6, 1.5],
+            [0.2, 0.8, 1.4],
             [0.5, -0.5, 1.0],
-        );
+        ));
 
         let fit = Ksplit::fit(&rows).unwrap();
 
@@ -219,7 +313,7 @@ mod tests {
         #[case] side_call: f64,
         #[case] long_and_short: (f64, f64),
     ) {
-        let rows = pair_rows([0.0, 1.0, 2.0], [1.0, -1.0, 2.0], ys, ts);
+        let rows = apart(pair_rows([0.0, 1.0, 2.0], [1.0, -1.0, 2.0], ys, ts));
 
         let fit = Ksplit::fit(&rows).unwrap();
 
@@ -232,18 +326,20 @@ mod tests {
     }
 
     #[rstest]
-    #[case::fitted([0.3, 0.6, 1.5], (0.2, 0.6), 0.5)]
+    #[case::fitted([0.2, 0.8, 1.4], (0.2, 0.6), 0.5)]
     #[case::clipped_and_its_alpha_refitted([0.0, 2.0, 4.0], (0.5, 1.5), 1.25)]
     fn one_side_fits_the_level_line_alone_on_its_own_r(
         #[case] rs: [f64; 3],
         #[case] level: (f64, f64),
         #[case] expected_r: f64,
     ) {
-        let rows: Vec<Vec<(f64, f64)>> = [0.0, 1.0, 2.0]
-            .into_iter()
-            .zip(rs)
-            .map(|row| vec![row])
-            .collect();
+        let rows = apart(
+            [0.0, 1.0, 2.0]
+                .into_iter()
+                .zip(rs)
+                .map(|row| vec![row])
+                .collect(),
+        );
 
         let fit = Ksplit::fit(&rows).unwrap();
 
@@ -256,12 +352,106 @@ mod tests {
         near(expected.of(Side::Short), expected_r);
     }
 
+    /// Rows of `sides` sides whose level has the least squares line `0.2 + beta C` and a slope
+    /// standard error `se`, on `C` of 0, 1 and 2. Their side call, if any, is `0.5 D` exactly.
+    ///
+    /// The residuals `e (1, -2, 1)` are orthogonal to the constant and to `C`, so the robust
+    /// variance is `(e² + e²) / 2² = e² / 2`.
+    fn level_rows(sides: usize, beta: f64, se: f64) -> Vec<Row> {
+        let e = se * 2.0_f64.sqrt();
+        let ys = [0.2 + e, 0.2 + beta - 2.0 * e, 2.0f64.mul_add(beta, 0.2) + e];
+        apart(match sides {
+            1 => [0.0, 1.0, 2.0]
+                .into_iter()
+                .zip(ys)
+                .map(|row| vec![row])
+                .collect(),
+            _ => pair_rows([0.0, 1.0, 2.0], [-1.0, 0.0, 1.0], ys, [-0.5, 0.0, 0.5]),
+        })
+    }
+
+    #[rstest]
+    #[case::barely_when_its_standard_error_is_small_against_the_prior(0.6, 0.075, 0.6 / 1.01)]
+    #[case::by_half_when_its_standard_error_is_the_priors(0.6, 0.75, 0.3)]
+    #[case::strongly_when_its_standard_error_is_large(0.6, 2.25, 0.06)]
+    #[case::before_the_clip(2.4, 0.75, 1.2)]
+    #[case::to_nought_when_below_nought(-0.6, 0.075, 0.0)]
+    #[case::to_the_bound_when_shrunk_above_it(4.0, 0.75, 1.5)]
+    fn a_level_slope_is_shrunk_by_the_prior_over_the_prior_and_its_variance_and_alpha_follows(
+        #[values(1, 2)] sides: usize,
+        #[case] beta: f64,
+        #[case] se: f64,
+        #[case] shrunk: f64,
+    ) {
+        let rows = level_rows(sides, beta, se);
+
+        let fit = Ksplit::fit(&rows).unwrap();
+
+        near(fit.level.beta, shrunk);
+        near(fit.level.alpha, 0.2 + beta - shrunk);
+    }
+
+    #[rstest]
+    fn a_pairs_side_call_and_level_are_each_shrunk() {
+        // The level's residuals (1, -2, 1) and the side call's (1, 1, 1) are orthogonal to their
+        // regressors, so each robust variance is `e² / 2`: the level's 0.75², the side call's 2.25²
+        let level = 0.75 * 2.0_f64.sqrt();
+        let call = 2.25 * 2.0_f64.sqrt();
+        let rows = apart(pair_rows(
+            [0.0, 1.0, 2.0],
+            [-1.0, 0.0, 1.0],
+            [0.2 + level, 0.8 - 2.0 * level, 1.4 + level],
+            [-0.8 + call, call, 0.8 + call],
+        ));
+
+        let fit = Ksplit::fit(&rows).unwrap();
+
+        near(fit.level.beta, 0.3);
+        near(fit.level.alpha, 0.5);
+        near(fit.side_call.unwrap(), 0.08);
+    }
+
+    #[rstest]
+    #[case::apart_with_the_robust_variance([(0, 4), (20, 24), (40, 44), (60, 64)], 0.5)]
+    #[case::touching_with_the_robust_variance([(0, 4), (10, 14), (14, 18), (4, 8)], 0.5)]
+    #[case::overlapping_by_half([(0, 4), (10, 14), (10, 11), (2, 6)], 0.4)]
+    #[case::overlapping_whole([(0, 4), (10, 14), (10, 14), (0, 4)], 1.0 / 3.0)]
+    fn overlapping_rows_give_a_larger_standard_error_than_the_same_rows_apart(
+        #[case] spans: [(u64, u64); 4],
+        #[case] kept: f64,
+    ) {
+        // Residuals 1.5 (1, -1, 1, -1) are orthogonal to the constant and to both regressors, so
+        // the first and last rows' score terms are -1.5 and the middle two's 1.5. Apart, the
+        // variance is 4 × 1.5² / 4² = 0.75², the prior's, which keeps half of each slope. A
+        // weight w on both overlapping pairs adds 2 w × 2 × 1.5² / 4², so w of 0.5 keeps 1 / 2.5
+        // and w of 1 keeps 1 / 3.
+        let regressors = [-1.0, -1.0, 1.0, 1.0];
+        let residuals = [1.5, -1.5, 1.5, -1.5];
+        let rows = spanned(
+            &spans,
+            pair_rows(
+                regressors,
+                regressors,
+                std::array::from_fn(|i| 0.6f64.mul_add(regressors[i], 0.2) + residuals[i]),
+                std::array::from_fn(|i| 0.8f64.mul_add(regressors[i], residuals[i])),
+            ),
+        );
+
+        let fit = Ksplit::fit(&rows).unwrap();
+
+        near(fit.level.beta, 0.6 * kept);
+        near(fit.level.alpha, 0.2);
+        near(fit.side_call.unwrap(), 0.8 * kept);
+    }
+
     #[rstest]
     fn predictions_that_never_vary_fit_no_slope() {
-        let rows: Vec<Vec<(f64, f64)>> = [(0.5, -0.5), (1.5, 0.5)]
-            .into_iter()
-            .map(|(long, short)| vec![(0.2, long), (0.1, short)])
-            .collect();
+        let rows = apart(
+            [(0.5, -0.5), (1.5, 0.5)]
+                .into_iter()
+                .map(|(long, short)| vec![(0.2, long), (0.1, short)])
+                .collect(),
+        );
 
         let fit = Ksplit::fit(&rows).unwrap();
 
@@ -281,9 +471,11 @@ mod tests {
         #[case] count: u8,
         #[case] mean_r: f64,
     ) {
-        let rows: Vec<Vec<(f64, f64)>> = (0..count)
-            .map(|i| vec![(0.1, f64::from(i % 3) + 0.1), (0.1, 0.3)])
-            .collect();
+        let rows = apart(
+            (0..count)
+                .map(|i| vec![(0.1, f64::from(i % 3) + 0.1), (0.1, 0.3)])
+                .collect(),
+        );
 
         let fit = Ksplit::fit(&rows).unwrap();
 

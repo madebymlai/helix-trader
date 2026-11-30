@@ -376,7 +376,8 @@ impl Training {
         let predicted = calibrating
             .iter()
             .map(|row| {
-                fits.iter()
+                let sides = fits
+                    .iter()
                     .map(|fit| {
                         let example = Example::of_side(row, fit.side, &level.features);
                         let prediction = finite_prediction(
@@ -386,9 +387,14 @@ impl Training {
                         )?;
                         Ok((prediction, example.realized()))
                     })
-                    .collect()
+                    .collect::<anyhow::Result<_>>()?;
+                Ok(calibration::Row {
+                    ts_event: row.ts_event,
+                    settled_at: row.settled_at,
+                    sides,
+                })
             })
-            .collect::<anyhow::Result<Vec<Vec<(f64, f64)>>>>()?;
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let calibration =
             Ksplit::fit(&predicted).context("calibrating the pair on the calibration slice")?;
         anyhow::ensure!(
@@ -408,7 +414,7 @@ impl Training {
             let probes = spread(calibrating.len())
                 .map(|row| Probe {
                     row: calibrating[row].side(fit.side, &level.features).features,
-                    prediction: predicted[row][i].0,
+                    prediction: predicted[row].sides[i].0,
                 })
                 .collect();
             let fitted = Fitted {
@@ -541,7 +547,11 @@ impl Fitting {
             &predictions
                 .iter()
                 .zip(&calibrating)
-                .map(|(&prediction, row)| vec![(prediction, row.realized())])
+                .map(|(&prediction, row)| calibration::Row {
+                    ts_event: row.ts_event,
+                    settled_at: row.settled_at,
+                    sides: vec![(prediction, row.realized())],
+                })
                 .collect::<Vec<_>>(),
         )
         .context("calibrating on the calibration slice")?
