@@ -73,6 +73,7 @@ Released on TBD (UTC).
 - Added to the model guide the measured cost of a one-second decision grid against one minute, in a train and in a backtest
 - Changed the README's quick-start commands to wrap over several lines, so they read without scrolling
 - Added to the LSE READMEs how Nautilus' `GreeksCalculator` takes a dividend yield for an option's cost of carry
+- Changed the model guide's warmup to state the closure rule alone, each example config working out its own warmup in a comment
 
 ---
 
