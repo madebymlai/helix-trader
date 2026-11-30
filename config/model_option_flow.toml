@@ -1,4 +1,4 @@
-# Model option flow (`src/strategy/model_option_flow/`), read into
+# Model option flow (`src/strategy/examples/model_option_flow/`), read into
 # `ModelOptionFlowConfig`: the example strategy of an option series. It
 # trades IC's gold on a model of the flow of gold's options on CME, the
 # premium their trades paid, signed by side and weighted by delta:

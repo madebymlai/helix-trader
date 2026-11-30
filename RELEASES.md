@@ -58,15 +58,18 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Changed the folders of the example strategies to `src/strategy/examples/<name>/`; their modules and command-line names stay as they were
 - Changed `replayed_quotes` to document its batch read as Nautilus' own API rather than a `Temporary` workaround
 - Changed the Nautilus pin to `067cfa2`
 - Added gated live tests filling a day of a CME option's trades and of an option series from LSE, their definitions from Databento
 - Added drift tests of IB's and Databento's definitions of a GLBX and an OPRA option and of IB's weekly expiry against LSE's listing, and a gated IB chain test
 - Changed the files vendored from `nautilus_engineering` to `6d56c40`: markdownlint-cli2 0.24.2 and two rustfmt options
 - Changed the Rust formatting check to `nautilus_engineering`'s `check-rust-formatting`, over whole files and module declaration order
+- Changed the gated option series fill test to count each contract once, beside the definition recording its window's day as asked
 
 ### Documentation Updates
 
+- Added `src/strategy/examples/README.md`: the example strategies are reference implementations, not for production, and their results are no evidence
 - Added to the model guide the measured cost of a one-second decision grid against one minute, in a train and in a backtest
 - Changed the README's quick-start commands to wrap over several lines, so they read without scrolling
 - Added to the LSE READMEs how Nautilus' `GreeksCalculator` takes a dividend yield for an option's cost of carry

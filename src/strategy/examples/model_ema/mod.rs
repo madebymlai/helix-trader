@@ -199,8 +199,8 @@ impl DataActor for ModelEma {
 
 #[cfg(all(test, feature = "strategy-tests"))]
 mod tests {
-    use std::{cell::RefCell, path::Path};
     use rstest::rstest;
+    use std::{cell::RefCell, path::Path};
 
     use jiff::SignedDuration;
     use nautilus_common::{
@@ -265,7 +265,7 @@ mod tests {
 
     #[rstest]
     fn the_example_config_loads() {
-        ModelEmaConfig::load(include_str!("../../../config/model_ema.toml")).unwrap();
+        ModelEmaConfig::load(include_str!("../../../../config/model_ema.toml")).unwrap();
     }
 
     /// Window less calibration is 480 hours, which is 20 days and at least 14 weekdays of 23
@@ -273,7 +273,7 @@ mod tests {
     /// each side.
     #[rstest]
     fn the_example_configs_leaves_split_on_the_rows_its_window_fits_on() {
-        let model = ModelEmaConfig::load(include_str!("../../../config/model_ema.toml"))
+        let model = ModelEmaConfig::load(include_str!("../../../../config/model_ema.toml"))
             .unwrap()
             .model();
         let primary = &model.levels.primary;
