@@ -180,9 +180,9 @@ impl Ksplit {
 /// span `i`.
 ///
 /// The slope is nought where it is not positive or cannot be judged:
-/// - Two rows or fewer, or an `x` that never varies, to the bit.
+/// - An `x` that never varies, to the bit.
 /// - A covariance not above nought, or a sum that is not finite.
-/// - A row of full leverage, which fits its own residual.
+/// - A row of full leverage, which fits its own residual, as each of two rows does.
 /// - Spans overlapping so much that they count two rows or fewer (`EffectiveCount`).
 /// - Residuals that are not nought but whose variance comes to nought.
 ///
@@ -193,7 +193,7 @@ impl Ksplit {
 fn fit_shrunk_slope(x: &[f64], y: &[f64], spans: &Spans) -> (f64, f64, f64) {
     let (x_mean, y_mean) = (mean(x.iter().copied()), mean(y.iter().copied()));
     let none = (x_mean, 0.0, y_mean);
-    if x.len() <= 2 || !varies(x.iter().copied()) {
+    if !varies(x.iter().copied()) {
         return none;
     }
     let x: Vec<f64> = x.iter().map(|x| x - x_mean).collect();
