@@ -98,7 +98,6 @@ mod tests {
 
         [model.primary]
         window = "48h"
-        calibration = "12h"
         label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
         min_rows = 30
         learner = { kind = "baseline" }

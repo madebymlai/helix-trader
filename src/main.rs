@@ -1025,7 +1025,7 @@ mod tests {
     fn a_failed_train_fails_with_the_reason() {
         let t: Timestamp = "2026-10-23T00:00:00Z".parse().unwrap();
         let kept = Outcome::Failed(Failure::Error(
-            "34 rows in the fit slice, fewer than min_rows 35".to_string(),
+            "36 rows to fit fold 5 of 5 on, fewer than min_rows 37".to_string(),
         ));
         let published = Outcome::Published {
             model_set: PathBuf::from("models/2026-10-23T00:00:00Z"),
@@ -1036,7 +1036,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(err.contains("34") && err.contains("35"), "{err}");
+        assert!(err.contains("36") && err.contains("37"), "{err}");
         assert!(reported(Meter::start(), t, &published.into()).is_ok());
         assert!(reported(Meter::start(), t, &already.into()).is_ok());
     }

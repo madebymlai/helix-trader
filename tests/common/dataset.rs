@@ -16,7 +16,7 @@ use helix_trader::{
     backtest::{Backtest, Commission},
     model::{
         blueprint::ModelBlueprint,
-        calibration::{Ksplit, Line},
+        calibration::{CenteredSlope, Ksplit, Line},
         config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         decide::{self, DecisionRule, FeatureRow},
@@ -205,7 +205,6 @@ pub(crate) fn config() -> ModelConfig {
         .levels(Levels {
             primary: level(
                 SignedDuration::from_hours(46),
-                SignedDuration::from_hours(12),
                 NetR {
                     margin: Margin::PerSide(Margins {
                         long: Some(R::new(0.0)),
@@ -218,17 +217,12 @@ pub(crate) fn config() -> ModelConfig {
         .build()
 }
 
-/// Builds a fake learner's level labeled with the net R `rule`: a window of `window`, the last
-/// `calibration` of it calibrated on, and a row in each slice at the fewest.
-pub(crate) fn level(
-    window: SignedDuration,
-    calibration: SignedDuration,
-    rule: NetR,
-) -> LevelConfig {
+/// Builds a fake learner's level labeled with the net R `rule`: a window of `window`, and a row
+/// fitting each fold at the fewest.
+pub(crate) fn level(window: SignedDuration, rule: NetR) -> LevelConfig {
     LevelConfig::builder()
         .label(Label::NetR(rule))
         .window(window)
-        .calibration(calibration)
         .min_rows(1)
         .learner(LearnerConfig::Fake {})
         .build()
@@ -544,7 +538,10 @@ pub(crate) fn unchanged(config: &ModelConfig) -> Ksplit {
             alpha: 0.0,
             beta: 1.0,
         },
-        side_call: (margins_of(config).sides().count() == 2).then_some(1.0),
+        side_call: (margins_of(config).sides().count() == 2).then_some(CenteredSlope {
+            center: 0.0,
+            beta: 1.0,
+        }),
     }
 }
 

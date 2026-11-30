@@ -7,8 +7,8 @@
 //! the train failed or not (`train::Reached`):
 //! - The wall time, CPU time (user and system) and peak memory of the train process.
 //! - The dataset days read, built or cached.
-//! - The rows in the fit and calibration slices of the primary, the out-of-fold pair and the meta,
-//!   and the independent horizons each holds (`spans::Horizons`), beside each level's `min_rows`.
+//! - The rows of the windows of the primary, the out-of-fold pair and the meta, and the fewest any
+//!   fold's models of each were fitted on, beside each level's `min_rows`.
 //!
 //! The process figures are read once at the end of a train (`Meter::lap`). Wall time comes from
 //! Nautilus' real-time clock. CPU time and peak memory come from `getrusage` (`RUSAGE_SELF`),
@@ -22,7 +22,7 @@ use std::{fmt::Display, time::Duration};
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 
-use super::train::{Reached, Slice, Slices, Trained};
+use super::train::{Reached, Rows, Trained};
 
 /// Bytes in a mebibyte, the unit the peak memory is reported in.
 const MIB: f64 = 1024.0 * 1024.0;
@@ -165,26 +165,21 @@ impl Display for Report<'_> {
             )?;
         }
 
-        for (name, slices) in [
+        for (name, rows) in [
             ("primary", primary),
             ("out-of-fold pair", out_of_fold),
             ("meta", meta),
         ] {
-            if let Some(Slices {
-                fit,
-                calibration,
+            if let Some(Rows {
+                window,
+                fold_training,
                 min_rows,
-            }) = slices
+            }) = rows
             {
-                let Slice { rows, horizons } = fit;
-                write!(
-                    f,
-                    "  Rows of the {name}: {rows} fit ({horizons} horizons), "
-                )?;
-                let Slice { rows, horizons } = calibration;
                 writeln!(
                     f,
-                    "{rows} calibration ({horizons} horizons), min_rows {min_rows}"
+                    "  Rows of the {name}: {window} in the window, at least {fold_training} fitting \
+                     each fold, min_rows {min_rows}"
                 )?;
             }
         }
@@ -205,7 +200,6 @@ mod tests {
     use super::*;
     use crate::model::{
         dataset::DaysRead,
-        spans::Horizons,
         train::{Failure, Outcome},
     };
 
@@ -226,15 +220,10 @@ mod tests {
         }
     }
 
-    /// The slices of `fit` and `calibration` rows of uniqueness `weight` each.
-    fn slices(fit: usize, calibration: usize, weight: f64, min_rows: usize) -> Slices {
-        let slice = |rows| Slice {
-            rows,
-            horizons: Horizons::of(&vec![weight; rows]),
-        };
-        Slices {
-            fit: slice(fit),
-            calibration: slice(calibration),
+    fn rows(window: usize, fold_training: usize, min_rows: usize) -> Rows {
+        Rows {
+            window,
+            fold_training,
             min_rows,
         }
     }
@@ -259,9 +248,9 @@ mod tests {
                     built: 1,
                     cached: 2,
                 }),
-                primary: Some(slices(36, 12, 0.25, 1)),
-                out_of_fold: Some(slices(33, 11, 1.0, 1)),
-                meta: Some(slices(18, 6, 0.5, 2)),
+                primary: Some(rows(46, 34, 1)),
+                out_of_fold: Some(rows(44, 33, 1)),
+                meta: Some(rows(24, 18, 2)),
             },
         };
 
@@ -273,38 +262,36 @@ mod tests {
              \x20 CPU time: 1.250 s user, 0.125 s system\n\
              \x20 Peak memory: 150.0 MiB\n\
              \x20 Dataset days: 1 built, 2 cached\n\
-             \x20 Rows of the primary: 36 fit (9.00 horizons), 12 calibration (3.00 horizons), \
+             \x20 Rows of the primary: 46 in the window, at least 34 fitting each fold, min_rows 1\n\
+             \x20 Rows of the out-of-fold pair: 44 in the window, at least 33 fitting each fold, \
              min_rows 1\n\
-             \x20 Rows of the out-of-fold pair: 33 fit (33.00 horizons), 11 calibration (11.00 \
-             horizons), min_rows 1\n\
-             \x20 Rows of the meta: 18 fit (9.00 horizons), 6 calibration (3.00 horizons), \
-             min_rows 2\n"
+             \x20 Rows of the meta: 24 in the window, at least 18 fitting each fold, min_rows 2\n"
         );
     }
 
     #[rstest]
     fn a_failed_train_reports_its_reason_and_the_figures_it_reached() {
         let trained = Trained {
-            outcome: Outcome::Failed(Failure::Error("0 rows in the fit slice".to_string())),
+            outcome: Outcome::Failed(Failure::Error("0 rows to fit fold 1 of 5 on".to_string())),
             reached: Reached {
                 days: Some(DaysRead {
                     built: 3,
                     cached: 0,
                 }),
-                out_of_fold: Some(slices(0, 12, 1.0, 1)),
+                out_of_fold: Some(rows(12, 0, 1)),
                 ..Reached::default()
             },
         };
 
         assert_eq!(
             report(&trained, usage()),
-            "the train at 2026-10-23T00:00:00Z: failed: 0 rows in the fit slice\n\
+            "the train at 2026-10-23T00:00:00Z: failed: 0 rows to fit fold 1 of 5 on\n\
              \x20 Wall time: 2.500 s\n\
              \x20 CPU time: 1.250 s user, 0.125 s system\n\
              \x20 Peak memory: 150.0 MiB\n\
              \x20 Dataset days: 3 built, 0 cached\n\
-             \x20 Rows of the out-of-fold pair: 0 fit (0.00 horizons), 12 calibration (12.00 \
-             horizons), min_rows 1\n"
+             \x20 Rows of the out-of-fold pair: 12 in the window, at least 0 fitting each fold, \
+             min_rows 1\n"
         );
     }
 

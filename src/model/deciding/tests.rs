@@ -15,7 +15,7 @@ use super::{
 use crate::{
     backtest::Commission,
     model::{
-        calibration::{Ksplit, Line},
+        calibration::{CenteredSlope, Ksplit, Line},
         config::{Label, Level, LevelConfig, Margin, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         features::{FeatureSet, testing::MID},
@@ -448,7 +448,10 @@ fn pair_in_hand() -> Pair {
                 alpha: 0.1,
                 beta: 0.5,
             },
-            side_call: Some(1.5),
+            side_call: Some(CenteredSlope {
+                center: 0.0,
+                beta: 1.5,
+            }),
         },
     )
     .unwrap()
@@ -504,7 +507,10 @@ fn a_calibration_of_other_sides_than_its_models_is_no_pair() {
         vec![(Side::Long, in_hand(7))],
         Ksplit {
             level: line,
-            side_call: Some(1.0),
+            side_call: Some(CenteredSlope {
+                center: 0.0,
+                beta: 1.0,
+            }),
         },
     );
     let one_for_two = Pair::new(

@@ -98,8 +98,7 @@ fn features() -> Rc<FeatureSet> {
         .unwrap()
 }
 
-/// Builds the LightGBM config: leaves of 20 rows and a window of 70 hours, the last 12 of them for
-/// calibration.
+/// Builds the LightGBM config: leaves of 20 rows and a window of 70 hours.
 fn config() -> ModelConfig {
     ModelConfig::builder()
         .decision(rule())
@@ -115,7 +114,6 @@ fn config() -> ModelConfig {
                     }),
                 }))
                 .window(SignedDuration::from_hours(70))
-                .calibration(SignedDuration::from_hours(12))
                 .min_rows(5)
                 .learner(LearnerConfig::LightGbm(
                     LightGbmConfig::builder().min_data_in_leaf(20).build(),
@@ -152,7 +150,7 @@ fn t() -> Timestamp {
     ic::at("00:00:00") + SignedDuration::from_hours(48)
 }
 
-/// The probes are rows of the calibration slice.
+/// The probes are rows spread across the window.
 #[rstest]
 fn train_at_t_publishes_each_side_whose_probes_reload_to_identical_predictions() {
     let catalog = catalog();

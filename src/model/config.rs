@@ -2,8 +2,8 @@
 //!
 //! `[model]` holds what a strategy's two levels of models share: the decision rule, the target, the
 //! retrain and the dataset venue. Each level has a table of its own, `[model.primary]` (required)
-//! and `[model.meta]` (optional), with its label, learner, window, calibration and fewest rows
-//! (`LevelConfig`). The two are one value, `Levels`.
+//! and `[model.meta]` (optional), with its label, learner, window and fewest rows (`LevelConfig`).
+//! The two are one value, `Levels`.
 //!
 //! A level's label is what it learns, and carries the level's decision rule (`Label`). A `net_r`
 //! label has one key, `margin`, whose form is the rule and decides the level's models (`Margin`):
@@ -15,7 +15,8 @@
 //! Only these pairs of levels load: a primary with a per-side `margin` and no meta, or with a meta
 //! with a single `margin`. Any other pair is refused at parsing, naming the field. The keys of the
 //! earlier flat layout are refused by name, each with the place it now goes (`ModelFields`,
-//! `LevelFields`). A meta section has no meta section of its own. Writing one is refused at load
+//! `LevelFields`), and so is `calibration`, which no level has: a level is calibrated out of fold
+//! over its whole window (`train`). A meta section has no meta section of its own. Writing one is refused at load
 //! as an unknown field.
 
 use jiff::SignedDuration;
@@ -54,7 +55,6 @@ use crate::strategy::{
 /// label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
 /// learner = { kind = "lightgbm" }
 /// window = "720h"
-/// calibration = "120h"
 /// min_rows = 300
 /// ```
 ///
@@ -119,9 +119,12 @@ impl<T> TryFrom<ModelFields<T>> for ModelConfig<T> {
             margins,
         } = fields;
 
+        if calibration.is_some() {
+            return Err(NO_CALIBRATION.to_string());
+        }
+
         for (key, set) in [
             ("window", window.is_some()),
-            ("calibration", calibration.is_some()),
             ("min_rows", min_rows.is_some()),
             ("learner", learner.is_some()),
         ] {
@@ -171,9 +174,15 @@ pub enum Level {
     Meta,
 }
 
+/// The refusal of a `calibration` key, in `[model]` or a level's table.
+const NO_CALIBRATION: &str = "`calibration` is no key: a level is calibrated out of fold over its \
+     whole window, each of 5 folds of its rows predicted by models fitted on the rest, purged of \
+     the rows whose trades overlap the fold's; remove the key";
+
 /// A level's settings, the table `[model.primary]` or `[model.meta]`.
 ///
-/// A probability `threshold`, a `size` or a bare `margin` is refused at parsing (`LevelFields`).
+/// A probability `threshold`, a `size`, a bare `margin` or a `calibration` is refused at parsing
+/// (`LevelFields`).
 #[derive(Debug, Clone, PartialEq, Deserialize, bon::Builder)]
 #[serde(try_from = "LevelFields")]
 pub struct LevelConfig {
@@ -184,27 +193,25 @@ pub struct LevelConfig {
     /// How far back from a retrain its rows go. A meta's train fits an out-of-fold primary as of
     /// this much before. The out-of-sample picks of that primary over the window are its rows.
     pub window: SignedDuration,
-    /// The last part of the window. The level's models are calibrated on it and not fitted on it
-    /// (`train`).
-    pub calibration: SignedDuration,
-    /// The fewest rows of each slice, at least one. A train with fewer fails.
+    /// The fewest rows each fold's models are fitted on, at least one (`train`). A train with
+    /// fewer fails.
     pub min_rows: usize,
 }
 
-/// The keys of a `LevelConfig`, plus `margin`, `threshold` and `size`.
+/// The keys of a `LevelConfig`, plus `margin`, `threshold`, `size` and `calibration`.
 ///
-/// Parsing refuses each of the three, naming what takes its place, before it looks for a label.
+/// Parsing refuses each of the four, naming what takes its place, before it looks for a label.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LevelFields {
     label: Option<Label>,
     learner: LearnerConfig,
     window: SignedDuration,
-    calibration: SignedDuration,
     min_rows: usize,
     margin: Option<IgnoredAny>,
     threshold: Option<IgnoredAny>,
     size: Option<IgnoredAny>,
+    calibration: Option<IgnoredAny>,
 }
 
 impl TryFrom<LevelFields> for LevelConfig {
@@ -215,12 +222,16 @@ impl TryFrom<LevelFields> for LevelConfig {
             label,
             learner,
             window,
-            calibration,
             min_rows,
             margin,
             threshold,
             size,
+            calibration,
         } = fields;
+
+        if calibration.is_some() {
+            return Err(NO_CALIBRATION.to_string());
+        }
 
         if threshold.is_some() {
             return Err(
@@ -250,7 +261,6 @@ impl TryFrom<LevelFields> for LevelConfig {
             label: label.ok_or("missing field `label`")?,
             learner,
             window,
-            calibration,
             min_rows,
         })
     }
@@ -529,7 +539,6 @@ impl LevelConfig {
     /// The violations are:
     /// - An invalid learner (`LearnerConfig::validate`).
     /// - A target's limit not shorter than the window.
-    /// - A calibration that is not positive or leaves no fit slice.
     /// - A minimum number of rows below one.
     /// - A per-side margin naming no side.
     pub fn validate(&self, level: Level, target: &TargetConfig, errors: &mut ConfigErrorCollector) {
@@ -537,7 +546,7 @@ impl LevelConfig {
         errors.collect(self.learner.validate().map_err(|e| {
             ConfigError::invalid_value(format!("{section}.learner"), format!("{e:#}"))
         }));
-        validate_window(self.window, self.calibration, target, &section, errors);
+        validate_window(self.window, target, &section, errors);
         validate_min_rows(self.min_rows, &section, errors);
 
         if let Label::NetR(NetR {
@@ -590,12 +599,8 @@ fn validate_decisions(
 }
 
 /// Refuses a `target` limit not shorter than `window`, under the window of `section`.
-///
-/// Also refuses a `calibration` that is not positive or leaves no fit slice (`train`), because a
-/// fitted row settles by the start of the calibration.
 fn validate_window(
     window: SignedDuration,
-    calibration: SignedDuration,
     target: &TargetConfig,
     section: &str,
     errors: &mut ConfigErrorCollector,
@@ -606,16 +611,6 @@ fn validate_window(
         ConfigError::invalid_value(
             format!("{section}.window"),
             format!("the target's limit {limit:#} is not shorter than the window {window:#}"),
-        ),
-    );
-    errors.check(
-        calibration.is_positive() && calibration + limit < window,
-        ConfigError::invalid_value(
-            format!("{section}.calibration"),
-            format!(
-                "the calibration {calibration:#} leaves no fit slice in the window {window:#} \
-                 after the target's limit {limit:#}"
-            ),
         ),
     );
 }
@@ -663,7 +658,6 @@ mod tests {
         [primary]
         label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
         window = "48h"
-        calibration = "12h"
         min_rows = 30
         learner = { kind = "fake" }
     "#;
@@ -788,7 +782,6 @@ mod tests {
                     }),
                     learner: LearnerConfig::Fake {},
                     window: SignedDuration::from_hours(48),
-                    calibration: SignedDuration::from_hours(12),
                     min_rows: 30,
                 },
                 meta: None,
@@ -829,7 +822,7 @@ mod tests {
 
         assert_eq!(
             refused_fields_warming(&toml, warmup),
-            ["model.primary.window", "model.primary.calibration"]
+            ["model.primary.window"]
         );
     }
 
@@ -902,13 +895,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case::to_the_limit("47h15m")]
-    #[case::of_nought("0h")]
-    fn a_calibration_leaving_no_fitted_row_before_it_is_refused(#[case] calibration: &str) {
-        let toml = primary(&format!(r#"calibration = "{calibration}""#));
+    #[case::of_the_primary(primary(r#"calibration = "12h""#))]
+    #[case::of_the_meta(with_meta(&format!("{META}\ncalibration = \"12h\"")))]
+    #[case::of_the_model_section(section(r#"calibration = "12h""#))]
+    fn a_calibration_is_refused_at_parsing_naming_the_out_of_fold_calibration(
+        #[case] toml: String,
+    ) {
+        let err = refused_parsing(&toml);
 
-        assert_eq!(refused_fields(&toml), ["model.primary.calibration"]);
-        assert!(load(&primary(r#"calibration = "47h""#)).is_ok());
+        assert!(
+            err.contains("`calibration`") && err.contains("out of fold") && err.contains("remove"),
+            "{err}"
+        );
+        assert!(!err.contains("unknown field"), "{err}");
     }
 
     #[rstest]
@@ -1465,7 +1464,6 @@ mod tests {
         [meta]
         label = { net_r = { margin = "0.25R" } }
         window = "36h"
-        calibration = "12h"
         min_rows = 20
         learner = { kind = "baseline" }
     "#;
@@ -1486,7 +1484,6 @@ mod tests {
                 }),
                 learner: LearnerConfig::Baseline {},
                 window: SignedDuration::from_hours(36),
-                calibration: SignedDuration::from_hours(12),
                 min_rows: 20,
             })
         );
@@ -1552,8 +1549,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::window(r#"window = "45m""#, &["model.meta.window", "model.meta.calibration"])]
-    #[case::calibration(r#"calibration = "0h""#, &["model.meta.calibration"])]
+    #[case::window(r#"window = "45m""#, &["model.meta.window"])]
     #[case::min_rows("min_rows = 0", &["model.meta.min_rows"])]
     #[case::learner(
         r#"learner = { kind = "lightgbm", min_data_in_leaf = 1 }"#,
@@ -1575,7 +1571,6 @@ mod tests {
     /// The flat layout's level settings sit at the top of `[model]`, beside a primary.
     #[rstest]
     #[case::window(r#"window = "48h""#, "window")]
-    #[case::calibration(r#"calibration = "12h""#, "calibration")]
     #[case::min_rows("min_rows = 30", "min_rows")]
     #[case::learner(r#"learner = { kind = "fake" }"#, "learner")]
     #[case::margins(r#"margins = { long = "0.5R", short = "0.5R" }"#, "margins")]

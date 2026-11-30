@@ -18,7 +18,7 @@
 //!
 //! The key covers the store `VERSION`, the retrain interval, and each level's training settings, or
 //! none for a strategy without a meta: its label with its rule and settings (the primary's margins
-//! decide the meta's rows), learner, window, calibration and fewest rows.
+//! decide the meta's rows), learner, window and fewest rows.
 //!
 //! Backtest and live read the same list.
 //!
@@ -203,9 +203,9 @@ pub struct ModelManifest {
     /// a side model.
     pub out_of_fold: Option<Timestamp>,
     /// The constant model that its scores are read beside. It is the training mean of R on the rows
-    /// the model was fitted and calibrated on.
+    /// of the model's window, which it was fitted on.
     pub baseline: f64,
-    /// Rows of the model's calibration slice, with the predictions made on them before any
+    /// Rows spread across the model's window, with the predictions it made on them before any
     /// calibration.
     pub probes: Vec<Probe>,
 }
@@ -981,12 +981,11 @@ fn level_settings(level: Level, config: Option<&LevelConfig>) -> anyhow::Result<
         return Ok(format!("no {}", level.name()));
     };
     Ok(format!(
-        "{} label {} learner {} window {} calibration {} min_rows {}",
+        "{} label {} learner {} window {} min_rows {}",
         level.name(),
         label_text(config.label),
         serde_json::to_string(&config.learner)?,
         config.window.as_nanos(),
-        config.calibration.as_nanos(),
         config.min_rows
     ))
 }
@@ -1143,6 +1142,7 @@ mod tests {
     use crate::{
         backtest::Commission,
         model::{
+            calibration::CenteredSlope,
             dataset::DatasetVenue,
             decide::DecisionRule,
             features::{FeatureSet, testing::last_mid},
@@ -1186,7 +1186,6 @@ mod tests {
                         }),
                     }))
                     .window(SignedDuration::from_hours(48))
-                    .calibration(SignedDuration::from_hours(12))
                     .min_rows(30)
                     .learner(LearnerConfig::Fake {})
                     .build(),
@@ -1201,7 +1200,6 @@ mod tests {
                 margin: Margin::Single(R::new(0.55)),
             }))
             .window(SignedDuration::from_hours(48))
-            .calibration(SignedDuration::from_hours(12))
             .min_rows(20)
             .learner(LearnerConfig::Fake {})
             .build()
@@ -1257,7 +1255,10 @@ mod tests {
             alpha: 0.1,
             beta: 0.5,
         },
-        side_call: Some(1.5),
+        side_call: Some(CenteredSlope {
+            center: 0.1,
+            beta: 1.5,
+        }),
     };
 
     /// A fake model of `side`, or a meta model if `side` is none, probed on `rows`.
@@ -1586,9 +1587,6 @@ mod tests {
     }))]
     #[case::never_retrained(changed(with_meta(), |config| config.retrain = Retrain::Never))]
     #[case::another_window(primary_changed(|primary| primary.window = SignedDuration::from_hours(72)))]
-    #[case::another_calibration(primary_changed(|primary| {
-        primary.calibration = SignedDuration::from_hours(6);
-    }))]
     #[case::another_target(changed(with_meta(), |config| {
         config.target.spec.limit = SignedDuration::from_mins(30);
     }))]
@@ -1603,9 +1601,6 @@ mod tests {
     #[case::no_meta(config())]
     #[case::another_meta_learner(meta_changed(|meta| meta.learner = LearnerConfig::Baseline {}))]
     #[case::another_meta_window(meta_changed(|meta| meta.window = SignedDuration::from_hours(72)))]
-    #[case::another_meta_calibration(meta_changed(|meta| {
-        meta.calibration = SignedDuration::from_hours(6);
-    }))]
     #[case::another_meta_margin(meta_changed(|meta| meta.label = Label::NetR(NetR { margin: Margin::Single(R::new(0.6)) })))]
     #[case::more_meta_rows(meta_changed(|meta| meta.min_rows = 30))]
     fn any_other_setting_of_a_level_lists_none_of_the_model_sets(#[case] other: ModelConfig) {
@@ -1646,11 +1641,11 @@ mod tests {
     #[rstest]
     #[case::without_a_meta(
         config(),
-        "b0e3c5bd070e67c52db71675b3117abb6e98630b082a15885f3a2290351c3590"
+        "004b0a632c51e35f15d6085d46059d56dee175a3bbc800e000ee755bf9da4d7a"
     )]
     #[case::with_a_meta(
         with_meta(),
-        "9e5d922093eaef4ebcb7282bb5b21804e59b34571f6462386c1dc93f6e774a01"
+        "a29a7f32d3a35165abfb13e40cfdb737a026937f9753528f18b68aaeb4f41344"
     )]
     fn a_fixed_strategys_model_sets_keep_their_directory(
         #[case] config: ModelConfig,
@@ -1660,7 +1655,7 @@ mod tests {
             models(Path::new("models"), &config).directory(),
             Path::new(
                 "models/STORE-001/\
-                 2ad911630951b06e2d09fceec24280f2907e0f247661e0ce12582e39d7b2f460"
+                 806e129d8588d2b4f37dfeb3d11d833efdaa28f206feaef5881d07a7ceb47465"
             )
             .join(key)
         );
@@ -1726,7 +1721,7 @@ mod tests {
         for stored in sides_of(&mut published) {
             stored.manifest.fingerprint.clone_from(&fingerprint);
             stored.manifest.feature_names.clone_from(&names);
-            let set = TrainingSet::new(3, vec![0.2, 0.0, 0.0], vec![0.0]).unwrap();
+            let set = TrainingSet::new(2, vec![0.2, 0.0], vec![0.0]).unwrap();
             stored.model = LearnerConfig::Fake {}.fit(&set).unwrap().save().unwrap();
         }
         models.publish(&published).unwrap();
@@ -1740,19 +1735,19 @@ mod tests {
         let expected = pair
             .expect(&PerSide {
                 long: SideRow {
-                    features: vec![0.4, 0.01, 0.02],
+                    features: vec![0.4, 0.02],
                 },
                 short: SideRow {
-                    features: vec![0.1, 0.01, 0.02],
+                    features: vec![0.1, 0.02],
                 },
             })
             .unwrap();
 
         for (actual, by_hand) in [
             (expected.level, 0.225),
-            (expected.side_call, 0.45),
-            (expected.of(Side::Long), 0.45),
-            (expected.of(Side::Short), 0.0),
+            (expected.side_call, 0.3),
+            (expected.of(Side::Long), 0.375),
+            (expected.of(Side::Short), 0.075),
         ] {
             assert!((actual - by_hand).abs() < 1e-12, "{expected:?}");
         }

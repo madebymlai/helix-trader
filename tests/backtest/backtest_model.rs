@@ -42,6 +42,10 @@ use crate::{
     },
 };
 
+/// The last hours before a train time that a hand-fitted model is not fitted on, but probed and
+/// traded on from their start.
+const HELD_OUT: SignedDuration = SignedDuration::from_hours(12);
+
 fn publish(models: &Path, config: &ModelConfig, valid_from: Timestamp, model: StoredModel) {
     blueprint(features(), config.clone())
         .model_store(models)
@@ -140,7 +144,7 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
     config.levels.primary.learner = learner.clone();
     config.levels.primary.window = SignedDuration::from_hours(72);
     let primary = &config.levels.primary;
-    let holdout = t - primary.calibration;
+    let holdout = t - HELD_OUT;
     let rows = std::thread::scope(|scope| {
         scope
             .spawn(|| replay_of(&catalog, features(), &config, t - primary.window, t).unwrap())
@@ -232,7 +236,7 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     config.levels.primary.learner = learner.clone();
     config.levels.primary.window = SignedDuration::from_hours(72);
     let primary = &config.levels.primary;
-    let holdout = t - primary.calibration;
+    let holdout = t - HELD_OUT;
     let rows: Vec<DatasetRow> = std::thread::scope(|scope| {
         scope
             .spawn(|| replay_of(&catalog, features(), &config, t - primary.window, t).unwrap())

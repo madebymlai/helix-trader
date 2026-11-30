@@ -395,7 +395,7 @@ mod tests {
     }
 
     /// A fake learner on hourly decisions with a time-only target of 1 hour. It is retrained
-    /// daily, and its last 6 hours are held out.
+    /// daily.
     fn config() -> ModelConfig {
         ModelConfig::builder()
             .decision(DecisionRule::Every(SignedDuration::from_hours(1)))
@@ -428,13 +428,11 @@ mod tests {
             .build()
     }
 
-    /// A fake learner labeled with the net R `rule`, its window `window` hours, the last 6 its
-    /// calibration.
+    /// A fake learner labeled with the net R `rule`, its window `window` hours.
     fn level(window: i64, rule: NetR) -> LevelConfig {
         LevelConfig::builder()
             .label(Label::NetR(rule))
             .window(SignedDuration::from_hours(window))
-            .calibration(SignedDuration::from_hours(6))
             .min_rows(1)
             .learner(LearnerConfig::Fake {})
             .build()

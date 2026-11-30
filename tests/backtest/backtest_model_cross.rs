@@ -70,7 +70,6 @@ const CONFIG: &str = r#"
 
     [model.primary]
     window = "46h"
-    calibration = "12h"
     label = { net_r = { margin = { long = "-1e9R" } } }
     min_rows = 1
     learner = { kind = "fake" }
@@ -144,8 +143,8 @@ fn opened(path: &Path) -> Vec<Timestamp> {
 
 /// The trains at the 22nd and 23rd write the 20th and 21st, each leaving the day before its time
 /// unwritten, as it settles past it, and the backtest the 22nd and 23rd for its scores. Each train
-/// fits on the odd hours of its window, from 03:00 two days before to 23:00 the day before: 17,
-/// then 6 in its last 12 hours, the calibration. The backtest starts at 21:00 of the 22nd, the
+/// fits on the odd hours of its window, from 03:00 two days before to 23:00 the day before: 23
+/// rows in folds of 4, 5, 4, 5 and 5, so 18 rows fit each of the larger. The backtest starts at 21:00 of the 22nd, the
 /// warmup a backtest does not request, so its averages warm at 00:00 of the 23rd, as a day's
 /// replay's do, and its trades are the longs of the 23rd's rows, one at each.
 #[rstest]
@@ -192,7 +191,10 @@ fn the_dataset_has_rows_only_at_the_grid_ticks_after_a_cross_and_each_trade_ente
 
     assert_eq!(
         trained
-            .matches("  Rows of the primary: 17 fit (17.00 horizons), 6 calibration (6.00 horizons), min_rows 1\n")
+            .matches(
+                "  Rows of the primary: 23 in the window, at least 18 fitting each fold, \
+                 min_rows 1\n"
+            )
             .count(),
         2,
         "{trained}"

@@ -17,7 +17,7 @@ use crate::{
     backtest::Commission,
     model::{
         blueprint::ModelBlueprint,
-        calibration::{Ksplit, Line},
+        calibration::{CenteredSlope, Ksplit, Line},
         config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         decide::DecisionRule,
@@ -81,7 +81,10 @@ pub(crate) fn unchanged(config: &ModelConfig) -> Ksplit {
             alpha: 0.0,
             beta: 1.0,
         },
-        side_call: (margins_of(config).sides().count() == 2).then_some(1.0),
+        side_call: (margins_of(config).sides().count() == 2).then_some(CenteredSlope {
+            center: 0.0,
+            beta: 1.0,
+        }),
     }
 }
 
@@ -96,12 +99,11 @@ pub(crate) fn margins_of(config: &ModelConfig) -> Margins {
     margins
 }
 
-/// A level labeled with the net R `rule`, its window 48 hours, the last 12 its calibration.
+/// A level labeled with the net R `rule`, its window 48 hours.
 pub(crate) fn net_r(rule: NetR) -> LevelConfig {
     LevelConfig::builder()
         .label(Label::NetR(rule))
         .window(SignedDuration::from_hours(48))
-        .calibration(SignedDuration::from_hours(12))
         .min_rows(1)
         .learner(LearnerConfig::Baseline {})
         .build()

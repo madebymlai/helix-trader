@@ -1,12 +1,12 @@
 //! The `model_ema` strategy (`strategy::model_ema`) runs end to end on a fixture catalog of IC's
 //! gold: `train` publishes a model at a time, and a backtest trades on the store. The fake learner
-//! takes every trade, so `train` publishes, and fails only on a slice of fewer rows than
+//! takes every trade, so `train` publishes, and fails only on a fold fitted on fewer rows than
 //! `min_rows`, as a live node's launcher (`model::launcher`) does when it starts `train`. A
 //! baseline published straight to the store (`common::dataset`) trades from its valid-from: a long
 //! at every decision on a time-only target closed 30 minutes later.
 //!
-//! The strategy decides hourly on 1-minute bars, with a window of 46 hours whose last 12 are
-//! calibrated on. Each decision settles before the next. The train time t is midnight of the 23rd,
+//! The strategy decides hourly on 1-minute bars, with a window of 46 hours calibrated out of fold.
+//! Each decision settles before the next, so no fold is purged of more than its own rows. The train time t is midnight of the 23rd,
 //! so its window starts at 02:00 of the 21st and its replay, warmed up, at 23:00 of the 20th. The
 //! catalog runs from 21:00 of the 20th to 04:00 of the 23rd.
 
@@ -79,7 +79,6 @@ const CONFIG: &str = r#"
 
     [model.primary]
     window = "46h"
-    calibration = "12h"
     label = { net_r = { margin = { long = "-1e9R" } } }
     min_rows = 1
     learner = { kind = "fake" }
@@ -100,7 +99,6 @@ fn with_meta_section(lines: &str) -> String {
 
 const META: &str = r#"
     window = "24h"
-    calibration = "6h"
     label = { net_r = { margin = "-1e9R" } }
     min_rows = 1
     learner = { kind = "fake" }
@@ -159,9 +157,9 @@ fn model_sets(config: &str, models: &Path) -> Vec<Timestamp> {
     model_store(config, models).model_sets().unwrap()
 }
 
-fn assert_too_few_rows(text: &str, slice: &str, rows: usize, min_rows: usize) {
+fn assert_too_few_rows(text: &str, fold: &str, rows: usize, min_rows: usize) {
     for fact in [
-        slice.to_string(),
+        fold.to_string(),
         format!("{rows} rows"),
         format!("min_rows {min_rows}"),
     ] {
@@ -220,17 +218,17 @@ fn the_train_subcommand_publishes_a_model_without_an_edge_which_trades_from_its_
     assert_eq!(traded(&catalog, models), (6, 3));
 }
 
-/// At t the slices are 34 and 12. At 00:15 the 12:00 decision settles after the calibration's
-/// start, so they are 33 and 11.
+/// At t the window holds the 46 decisions from 02:00 of the 21st, in folds of 9, 9, 9, 9 and 10, so
+/// 37 rows fit each of the first four and 36 the last. At 00:15 it holds the 45 from 03:00, the
+/// 02:00 decision before it, in folds of 9 rows, 36 fitting each.
 #[rstest]
-#[case::fit_at_t(SignedDuration::ZERO, 35, "fit slice", 34)]
-#[case::calibration_at_t(SignedDuration::ZERO, 13, "calibration slice", 12)]
-#[case::fit_off_the_hour(SignedDuration::from_mins(15), 34, "fit slice", 33)]
-#[case::calibration_off_the_hour(SignedDuration::from_mins(15), 12, "calibration slice", 11)]
-fn a_train_with_a_slice_of_fewer_rows_than_the_minimum_fails_naming_it_and_publishes_nothing(
+#[case::at_t(SignedDuration::ZERO, 37, "fold 5 of 5", 36)]
+#[case::at_t_the_first_fold_alone(SignedDuration::ZERO, 38, "fold 1 of 5", 37)]
+#[case::off_the_hour(SignedDuration::from_mins(15), 37, "fold 1 of 5", 36)]
+fn a_train_with_a_fold_fitted_on_fewer_rows_than_the_minimum_fails_naming_it_and_publishes_nothing(
     #[case] after: SignedDuration,
     #[case] min_rows: usize,
-    #[case] slice: &str,
+    #[case] fold: &str,
     #[case] rows: usize,
 ) {
     let catalog = catalog();
@@ -241,16 +239,18 @@ fn a_train_with_a_slice_of_fewer_rows_than_the_minimum_fails_naming_it_and_publi
 
     let stderr = train_failed(&config_path, catalog.path(), &models, t() + after);
 
-    assert_too_few_rows(&stderr, slice, rows, min_rows);
+    assert_too_few_rows(&stderr, fold, rows, min_rows);
     assert_eq!(model_sets(&config, &models), []);
 }
 
+/// The meta's rows are the 24 decisions of the 22nd, in folds of 4, 5, 5, 5 and 5, so 20 rows fit
+/// the first and 19 each other.
 #[rstest]
-#[case::fit(19, "fit slice", 18)]
-#[case::calibration(7, "calibration slice", 6)]
-fn a_meta_with_a_slice_of_fewer_rows_than_its_minimum_fails_naming_it_and_publishes_no_model_set(
+#[case::the_first_fold(21, "fold 1 of 5", 20)]
+#[case::the_second_fold(20, "fold 2 of 5", 19)]
+fn a_meta_with_a_fold_fitted_on_fewer_rows_than_its_minimum_fails_naming_it_and_publishes_no_model_set(
     #[case] min_rows: usize,
-    #[case] slice: &str,
+    #[case] fold: &str,
     #[case] rows: usize,
 ) {
     let catalog = walk(
@@ -269,7 +269,7 @@ fn a_meta_with_a_slice_of_fewer_rows_than_its_minimum_fails_naming_it_and_publis
         .split_once("the meta model: ")
         .unwrap_or_else(|| panic!("{stderr}"))
         .1;
-    assert_too_few_rows(meta, slice, rows, min_rows);
+    assert_too_few_rows(meta, fold, rows, min_rows);
     assert_eq!(model_sets(&config, &models), []);
 }
 
@@ -334,7 +334,7 @@ fn assert_no_performance(report: &[&str]) {
 
 /// The train at t writes the 21st alone, as the 22nd's last decision does not settle by t.
 #[rstest]
-fn a_train_reports_its_model_set_run_figures_dataset_days_and_rows_of_each_slice() {
+fn a_train_reports_its_model_set_run_figures_dataset_days_and_rows_of_its_window_and_folds() {
     let catalog = catalog();
     let dir = tempfile::tempdir().unwrap();
     let (config_path, models) = (dir.path().join("model_ema.toml"), dir.path().join("models"));
@@ -351,13 +351,13 @@ fn a_train_reports_its_model_set_run_figures_dataset_days_and_rows_of_each_slice
             &first,
             t(),
             "2 built, 0 cached",
-            "34 fit (34.00 horizons), 12 calibration (12.00 horizons)",
+            "46 in the window, at least 36 fitting each fold",
         ),
         (
             &second,
             later,
             "2 built, 1 cached",
-            "33 fit (33.00 horizons), 11 calibration (11.00 horizons)",
+            "45 in the window, at least 36 fitting each fold",
         ),
     ] {
         let report = report(stdout, at);
@@ -401,9 +401,10 @@ fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta
         &report,
         &[
             "  Dataset days: 3 built, 0 cached",
-            "  Rows of the primary: 34 fit (34.00 horizons), 12 calibration (12.00 horizons), min_rows 1",
-            "  Rows of the out-of-fold pair: 34 fit (34.00 horizons), 12 calibration (12.00 horizons), min_rows 1",
-            "  Rows of the meta: 18 fit (18.00 horizons), 6 calibration (6.00 horizons), min_rows 1",
+            "  Rows of the primary: 46 in the window, at least 36 fitting each fold, min_rows 1",
+            "  Rows of the out-of-fold pair: 46 in the window, at least 36 fitting each fold, \
+             min_rows 1",
+            "  Rows of the meta: 24 in the window, at least 19 fitting each fold, min_rows 1",
         ],
     );
     assert_no_performance(&report);
@@ -412,17 +413,21 @@ fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta
 /// When the meta fails, no sides are fitted, as the meta trains first.
 #[rstest]
 #[case::primary(
-    of_min_rows(35),
-    "34 rows in the fit slice",
-    &["  Dataset days: 2 built, 0 cached", "  Rows of the primary: 34 fit (34.00 horizons), 12 calibration (12.00 horizons), min_rows 35"],
+    of_min_rows(37),
+    "36 rows to fit fold 5 of 5 on",
+    &[
+        "  Dataset days: 2 built, 0 cached",
+        "  Rows of the primary: 46 in the window, at least 36 fitting each fold, min_rows 37",
+    ],
 )]
 #[case::meta(
-    with_meta_section(&META.replace("min_rows = 1", "min_rows = 19")),
-    "18 rows in the fit slice",
+    with_meta_section(&META.replace("min_rows = 1", "min_rows = 20")),
+    "19 rows to fit fold 2 of 5 on",
     &[
         "  Dataset days: 3 built, 0 cached",
-        "  Rows of the out-of-fold pair: 34 fit (34.00 horizons), 12 calibration (12.00 horizons), min_rows 1",
-        "  Rows of the meta: 18 fit (18.00 horizons), 6 calibration (6.00 horizons), min_rows 19",
+        "  Rows of the out-of-fold pair: 46 in the window, at least 36 fitting each fold, \
+         min_rows 1",
+        "  Rows of the meta: 24 in the window, at least 19 fitting each fold, min_rows 20",
     ],
 )]
 fn a_failed_train_reports_the_figures_it_reached_and_its_reason(
@@ -511,7 +516,7 @@ fn a_live_retrain_through_the_train_subcommand_failing_fails_with_its_reason() {
     let catalog = catalog();
     let dir = tempfile::tempdir().unwrap();
     let (config_path, models) = (dir.path().join("model_ema.toml"), dir.path().join("models"));
-    std::fs::write(&config_path, of_min_rows(35)).unwrap();
+    std::fs::write(&config_path, of_min_rows(37)).unwrap();
     let launcher = Launcher::process(
         env!("CARGO_BIN_EXE_helix-trader").into(),
         live_train_args(&config_path, catalog.path(), &models),
@@ -522,7 +527,7 @@ fn a_live_retrain_through_the_train_subcommand_failing_fails_with_its_reason() {
     let Retrained::Failed(why) = retrained else {
         panic!("{retrained:?}");
     };
-    assert_too_few_rows(&why, "fit slice", 34, 35);
+    assert_too_few_rows(&why, "fold 5 of 5", 36, 37);
     assert_eq!(traded(&catalog, models), (0, 0));
 }
 
@@ -543,10 +548,12 @@ fn added(mut actor: RetrainActor, now: Timestamp) -> Ustr {
 }
 
 /// Starts a live node at 00:30 on the 23rd with an empty store. Its model set equals the one
-/// `train --at t` publishes into another store on the same catalog.
+/// `train --at t` publishes into another store on a catalog of the same quotes. On the same
+/// catalog, `train --at` would replay the 22nd from its own warmup, the 21st cached, and its
+/// averages, remembering their start, would differ in the 22nd's early rows, which its probes read.
 #[rstest]
 fn a_live_node_started_after_a_retrain_time_trains_it_at_start_as_train_at_it_does() {
-    let catalog = catalog();
+    let (catalog, again) = (catalog(), catalog());
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("model_ema.toml");
     let (live, trained_at) = (dir.path().join("live"), dir.path().join("trained"));
@@ -579,7 +586,7 @@ fn a_live_node_started_after_a_retrain_time_trains_it_at_start_as_train_at_it_do
         ));
     deregister_component(&id);
     deregister_actor(&id);
-    trained(&config_path, catalog.path(), &trained_at, t());
+    trained(&config_path, again.path(), &trained_at, t());
 
     assert_eq!(
         model_store(CONFIG, &live).read(t()).unwrap(),
@@ -752,10 +759,10 @@ fn refused(
     (stdout, stderr)
 }
 
-/// A config is refused at load, naming the key, if it declares the holdout or its minimums, lacks
-/// `min_rows`, sets it below one, leaves no fit slice in the window once the calibration and the
-/// target's limit are taken out, sets a level's key of the flat layout, naming where it now goes, or
-/// pairs a primary with a meta's rule. `train` refuses it before any replay, so no store is made.
+/// A config is refused at load, naming the key, if it declares the holdout, its minimums or a
+/// calibration, lacks `min_rows`, sets it below one, sets a level's key of the flat layout, naming
+/// where it now goes, or pairs a primary with a meta's rule. `train` refuses it before any replay,
+/// so no store is made.
 #[rstest]
 #[case::a_holdout(
     replaced("min_rows = 1", "min_rows = 1\n    holdout = \"12h\""),
@@ -771,9 +778,9 @@ fn refused(
 )]
 #[case::no_minimum_of_rows(replaced("min_rows = 1\n", ""), "missing field `min_rows`")]
 #[case::a_minimum_of_no_row(of_min_rows(0), "model.primary.min_rows")]
-#[case::a_calibration_leaving_no_fit_slice(
-    replaced("calibration = \"12h\"", "calibration = \"45h30m\""),
-    "model.primary.calibration"
+#[case::a_calibration(
+    replaced("min_rows = 1", "min_rows = 1\n    calibration = \"12h\""),
+    "`calibration` is no key"
 )]
 #[case::a_flat_window(
     replaced("retrain = \"24h\"", "retrain = \"24h\"\n    window = \"46h\""),
@@ -801,9 +808,9 @@ fn refused(
     with_meta_section(&META.replace("min_rows = 1", "min_rows = 0")),
     "model.meta.min_rows"
 )]
-#[case::a_meta_calibration_leaving_no_fit_slice(
-    with_meta_section(&META.replace("calibration = \"6h\"", "calibration = \"23h30m\"")),
-    "model.meta.calibration"
+#[case::a_meta_calibration(
+    with_meta_section(&format!("{META}    calibration = \"6h\"\n")),
+    "`calibration` is no key"
 )]
 fn a_config_of_the_old_acceptance_or_without_room_to_fit_is_refused_at_load_naming_the_key(
     #[case] config: String,
