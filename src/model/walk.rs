@@ -352,6 +352,9 @@ fn earned(f: &mut std::fmt::Formatter<'_>, earnings: &Earnings) -> std::fmt::Res
 }
 
 #[cfg(test)]
+mod calibrated;
+
+#[cfg(test)]
 mod tests {
     use std::{path::Path, rc::Rc};
 
