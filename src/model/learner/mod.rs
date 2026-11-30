@@ -13,7 +13,9 @@
 //! - `fake`: the row's first feature, to steer predictions in tests. It is behind the
 //!   `test-support` feature.
 //!
-//! Labels are real values fitted on squared error. The model predicts a row's expected label from
+//! Labels are real values fitted on squared error, each row weighted by its weight in the set
+//! (`TrainingSet::weighted`), which each adapter hands its library. The model predicts a row's
+//! expected label from
 //! features in the order it was fitted on. NaN means missing in every adapter. The port, not the
 //! adapter, checks a row's width before predicting. A wrong width is therefore an error, never a
 //! library panic nor a prediction from shifted columns.
@@ -116,16 +118,17 @@ impl LearnerConfig {
 
 /// The rows a model is fitted on.
 ///
-/// It holds features row by row, all of one width, and each row's label.
+/// It holds features row by row, all of one width, and each row's label and weight.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainingSet {
     width: usize,
     features: Vec<f64>,
     labels: Vec<f64>,
+    weights: Vec<f64>,
 }
 
 impl TrainingSet {
-    /// Returns a set of `labels.len()` rows of `width` features each.
+    /// Returns a set of `labels.len()` rows of `width` features each, every row of weight 1.
     ///
     /// `features` holds the rows one after another. NaN marks a missing feature. The labels are
     /// fitted on their squared error.
@@ -138,6 +141,27 @@ impl TrainingSet {
     /// - `features` does not hold `width` features for each label.
     /// - A label is not a finite number.
     pub fn new(width: usize, features: Vec<f64>, labels: Vec<f64>) -> anyhow::Result<Self> {
+        let weights = vec![1.0; labels.len()];
+        Self::weighted(width, features, labels, weights)
+    }
+
+    /// Returns the set of `new`, each row's squared error weighted by its one of `weights`.
+    ///
+    /// A weight is not rescaled: a row of weight `w` counts as `w` rows wherever a learner counts
+    /// them, such as LightGBM's `min_data_in_leaf`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The set is one `new` refuses.
+    /// - `weights` does not hold a weight for each label.
+    /// - A weight is not a finite number above nought.
+    pub fn weighted(
+        width: usize,
+        features: Vec<f64>,
+        labels: Vec<f64>,
+        weights: Vec<f64>,
+    ) -> anyhow::Result<Self> {
         if let Some(label) = labels.iter().find(|label| !label.is_finite()) {
             anyhow::bail!("a label of {label} is not a finite number");
         }
@@ -149,10 +173,24 @@ impl TrainingSet {
             features.len(),
             labels.len()
         );
+        anyhow::ensure!(
+            weights.len() == labels.len(),
+            "{} weights are not one for each of {} rows",
+            weights.len(),
+            labels.len()
+        );
+
+        if let Some(weight) = weights
+            .iter()
+            .find(|weight| !(weight.is_finite() && **weight > 0.0))
+        {
+            anyhow::bail!("a weight of {weight} is not a finite number above nought");
+        }
         Ok(Self {
             width,
             features,
             labels,
+            weights,
         })
     }
 
@@ -172,8 +210,20 @@ impl TrainingSet {
     }
 
     #[must_use]
+    fn weights(&self) -> &[f64] {
+        &self.weights
+    }
+
+    /// The weighted mean of the labels, `sum(w y) / sum(w)`.
+    #[must_use]
     fn mean(&self) -> f64 {
-        self.labels.iter().sum::<f64>() / self.labels.len() as f64
+        let weighted: f64 = self
+            .labels
+            .iter()
+            .zip(&self.weights)
+            .map(|(label, weight)| label * weight)
+            .sum();
+        weighted / self.weights.iter().sum::<f64>()
     }
 }
 
@@ -435,6 +485,26 @@ mod tests {
         #[case] facts: &[&str],
     ) {
         let err = TrainingSet::new(width, features, labels)
+            .unwrap_err()
+            .to_string();
+
+        for fact in facts {
+            assert!(err.contains(fact), "{fact}: {err}");
+        }
+    }
+
+    #[rstest]
+    #[case::short_of_a_weight(vec![1.0], &["1 weights", "2 rows"])]
+    #[case::of_a_weight_too_many(vec![1.0, 1.0, 1.0], &["3 weights", "2 rows"])]
+    #[case::with_a_weight_of_nought(vec![1.0, 0.0], &["weight of 0"])]
+    #[case::with_a_weight_below_nought(vec![-0.5, 1.0], &["weight of -0.5"])]
+    #[case::with_a_weight_not_a_number(vec![f64::NAN, 1.0], &["weight of NaN"])]
+    #[case::with_an_infinite_weight(vec![1.0, f64::INFINITY], &["weight of inf"])]
+    fn a_weighted_set_is_refused_naming_its_faulty_weights(
+        #[case] weights: Vec<f64>,
+        #[case] facts: &[&str],
+    ) {
+        let err = TrainingSet::weighted(1, vec![1.0, 2.0], vec![0.5, -0.5], weights)
             .unwrap_err()
             .to_string();
 

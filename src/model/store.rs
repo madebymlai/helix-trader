@@ -99,7 +99,7 @@ static PUBLISHES: AtomicU64 = AtomicU64::new(0);
 ///
 /// It is keyed with the model set key (`model_set_directory`). Bump it by hand when they change,
 /// which keys every store anew and trains every model again.
-const VERSION: u32 = 14;
+const VERSION: u32 = 15;
 
 /// A strategy's published model sets, keyed by its dataset's fingerprint and its model set key.
 #[derive(Debug, Clone)]
@@ -1646,11 +1646,11 @@ mod tests {
     #[rstest]
     #[case::without_a_meta(
         config(),
-        "6e1bd1795e583f40e8cd037f33c6e869c6c8aeba53533f298fe93386183d6e9d"
+        "b0e3c5bd070e67c52db71675b3117abb6e98630b082a15885f3a2290351c3590"
     )]
     #[case::with_a_meta(
         with_meta(),
-        "b505fa16e8409338ba773eb56bffc07adaa740d0d09398776a1eb0c355dd9b87"
+        "9e5d922093eaef4ebcb7282bb5b21804e59b34571f6462386c1dc93f6e774a01"
     )]
     fn a_fixed_strategys_model_sets_keep_their_directory(
         #[case] config: ModelConfig,

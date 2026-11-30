@@ -192,7 +192,7 @@ fn the_dataset_has_rows_only_at_the_grid_ticks_after_a_cross_and_each_trade_ente
 
     assert_eq!(
         trained
-            .matches("  Rows of the primary: 17 fit, 6 calibration, min_rows 1\n")
+            .matches("  Rows of the primary: 17 fit (17.00 horizons), 6 calibration (6.00 horizons), min_rows 1\n")
             .count(),
         2,
         "{trained}"

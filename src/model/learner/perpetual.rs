@@ -75,7 +75,7 @@ impl Learner for PerpetualConfig {
         booster.fit(
             &Matrix::new(&columns, rows.len(), width),
             set.labels(),
-            None,
+            Some(set.weights()),
             None,
         )?;
         booster.insert_metadata(WIDTH.to_string(), width.to_string());
@@ -137,6 +137,18 @@ mod tests {
         PerpetualConfig::builder().memory_limit(1.0).build()
     }
 
+    /// splitmix64 from a fixed seed.
+    fn uniform() -> impl FnMut() -> f64 {
+        let mut state = 0x5eed_u64;
+        move || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) as f64 / u64::MAX as f64
+        }
+    }
+
     fn missing_is_one() -> TrainingSet {
         let mut features = Vec::new();
         let mut labels = Vec::new();
@@ -183,6 +195,64 @@ mod tests {
             let predicted = model.predict(&[value]).unwrap();
             assert!((predicted - expected).abs() < 0.01, "{value}: {predicted}");
         }
+    }
+
+    /// One feature of one value leaves nothing to split on: the model predicts the weighted mean of
+    /// the labels, `(300 * 2 - 300 * 0.5) / (300 * 1.5) = 1` with the -1s weighing half, where the
+    /// unweighted mean is 0.5.
+    #[rstest]
+    #[case::unweighted(1.0, 0.5)]
+    #[case::the_losses_weighing_half(0.5, 1.0)]
+    fn a_set_of_one_value_predicts_the_weighted_mean_of_its_labels(
+        #[case] loss_weight: f64,
+        #[case] mean: f64,
+    ) {
+        let labels: Vec<f64> = (0..600)
+            .map(|i| if i % 2 == 0 { 2.0 } else { -1.0 })
+            .collect();
+        let weights = labels
+            .iter()
+            .map(|&label| if label > 0.0 { 1.0 } else { loss_weight })
+            .collect();
+        let set = TrainingSet::weighted(1, vec![0.5; 600], labels, weights).unwrap();
+
+        let model = LearnerConfig::Perpetual(config()).fit(&set).unwrap();
+
+        let predicted = model.predict(&[0.5]).unwrap();
+        assert!((predicted - mean).abs() < 1e-6, "{predicted}");
+    }
+
+    /// 900 rows of `2 x - 3 y` and noise of ±1, each row weighing as many rows overlapping 45 at a
+    /// time, `1/45`, so they hold 20 horizons. PerpetualBooster averages its loss over the 900 rows
+    /// (`booster/core.rs:2370`), so the weights shrink the loss its budget stops on, but its target
+    /// decrement shrinks with it (`base_target_loss_decrement`): boosting goes on past the mean,
+    /// -0.5, towards 1 at `(0.8, 0.2)` and -2 at `(0.2, 0.8)`.
+    #[rstest]
+    #[case::at_the_default_budget(0.5)]
+    #[case::at_a_budget_of_1(1.0)]
+    fn rows_overlapping_45_at_a_time_are_boosted_past_their_mean(#[case] budget: f32) {
+        let mut uniform = uniform();
+        let mut features = vec![];
+        let mut labels = vec![];
+
+        for _ in 0..900 {
+            let row = [uniform(), uniform(), uniform()];
+            labels.push(2.0f64.mul_add(row[0], -3.0 * row[1]) + 2.0 * (uniform() - 0.5));
+            features.extend(row);
+        }
+        let set = TrainingSet::weighted(3, features, labels, vec![1.0 / 45.0; 900]).unwrap();
+        let config = PerpetualConfig::builder()
+            .memory_limit(1.0)
+            .budget(budget)
+            .build();
+
+        let model = LearnerConfig::Perpetual(config).fit(&set).unwrap();
+
+        let (high, low) = (
+            model.predict(&[0.8, 0.2, 0.5]).unwrap(),
+            model.predict(&[0.2, 0.8, 0.5]).unwrap(),
+        );
+        assert!(high > 0.25 && low < -1.25, "{high}, {low}");
     }
 
     #[rstest]

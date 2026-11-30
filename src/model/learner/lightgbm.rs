@@ -23,7 +23,11 @@ pub struct LightGbmConfig {
     #[serde(default = "default_num_leaves")]
     #[builder(default = default_num_leaves())]
     pub num_leaves: u32,
-    /// The fewest rows in a leaf, at least 20.
+    /// The fewest rows in a leaf, at least 20, and the least weight of its rows.
+    ///
+    /// It is LightGBM's `min_sum_hessian_in_leaf` too. Under L2 regression a row's hessian is its
+    /// weight, so a leaf holds at least this many independent horizons when the weights are the
+    /// rows' uniqueness (`model::spans`), and this many rows when every weight is 1.
     ///
     /// lightgbm3 builds the dataset without parameters. LightGBM then drops each feature that has
     /// no split leaving 20 rows on each side.
@@ -97,6 +101,7 @@ impl LightGbmConfig {
             "learning_rate": self.learning_rate,
             "num_leaves": self.num_leaves,
             "min_data_in_leaf": self.min_data_in_leaf,
+            "min_sum_hessian_in_leaf": f64::from(self.min_data_in_leaf),
             "feature_fraction": self.feature_fraction,
             "seed": self.seed,
             "deterministic": true,
@@ -113,7 +118,12 @@ impl Learner for LightGbmConfig {
 
         // LightGBM stores labels as f32
         let labels: Vec<f32> = set.labels().iter().map(|&label| label as f32).collect();
-        let dataset = Dataset::from_slice(&features, &labels, i32::try_from(set.width())?, true)?;
+        let mut dataset =
+            Dataset::from_slice(&features, &labels, i32::try_from(set.width())?, true)?;
+
+        // LightGBM takes weights as f32 alone
+        let weights: Vec<f32> = set.weights().iter().map(|&weight| weight as f32).collect();
+        dataset.set_weights(&weights)?;
         Ok(Box::new(LightGbm::new(Booster::train(
             dataset,
             &self.parameters(),
@@ -215,6 +225,56 @@ mod tests {
         let model = LearnerConfig::LightGbm(config).fit(&halves()).unwrap();
 
         for (value, expected) in [(0.2, below), (0.7, above)] {
+            let predicted = model.predict(&[value]).unwrap();
+            assert!((predicted - expected).abs() < 1e-6, "{value}: {predicted}");
+        }
+    }
+
+    /// `halves` with each row of `weight`: 150 rows on a side weigh `150 * weight`.
+    fn halves_weighing(weight: f64) -> TrainingSet {
+        let set = halves();
+        let weights = vec![weight; set.labels.len()];
+        TrainingSet::weighted(1, set.features, set.labels, weights).unwrap()
+    }
+
+    /// A leaf of 150 rows holds 150 horizons at a weight of 1, but 15 at a weight of 0.1, rows
+    /// overlapping 10 at a time: below 150, no split is made and the model predicts the mean.
+    #[rstest]
+    #[case::of_rows_each_alone(1.0, 1.0 - 0.5 * 0.95_f64.powi(100), 0.5 * 0.95_f64.powi(100))]
+    #[case::of_rows_overlapping_10_at_a_time(0.1, 0.5, 0.5)]
+    fn a_leaf_weighs_at_least_min_data_in_leaf(
+        #[case] weight: f64,
+        #[case] below: f64,
+        #[case] above: f64,
+    ) {
+        let config = LightGbmConfig::builder().min_data_in_leaf(150).build();
+        let model = LearnerConfig::LightGbm(config)
+            .fit(&halves_weighing(weight))
+            .unwrap();
+
+        for (value, expected) in [(0.2, below), (0.7, above)] {
+            let predicted = model.predict(&[value]).unwrap();
+            assert!((predicted - expected).abs() < 1e-6, "{value}: {predicted}");
+        }
+    }
+
+    /// The rows above 0.5 weigh half, so the boosting starts from the weighted mean,
+    /// `(300 * 2 - 150) / 450 = 1`, and each round takes 5% off what is left of each step.
+    #[rstest]
+    fn a_step_is_boosted_from_the_weighted_mean_of_its_labels() {
+        let set = step();
+        let weights = set
+            .labels
+            .iter()
+            .map(|&label| if label > 0.0 { 1.0 } else { 0.5 })
+            .collect();
+        let set = TrainingSet::weighted(1, set.features, set.labels, weights).unwrap();
+        let config = LightGbmConfig::builder().min_data_in_leaf(100).build();
+
+        let model = LearnerConfig::LightGbm(config).fit(&set).unwrap();
+
+        let left = 0.95_f64.powi(100);
+        for (value, expected) in [(0.2, 2.0 - left), (0.7, -1.0 + 2.0 * left)] {
             let predicted = model.predict(&[value]).unwrap();
             assert!((predicted - expected).abs() < 1e-6, "{value}: {predicted}");
         }

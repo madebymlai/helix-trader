@@ -347,12 +347,17 @@ fn a_train_reports_its_model_set_run_figures_dataset_days_and_rows_of_each_slice
     let store = model_store(CONFIG, &models);
 
     for (stdout, at, days, rows) in [
-        (&first, t(), "2 built, 0 cached", "34 fit, 12 calibration"),
+        (
+            &first,
+            t(),
+            "2 built, 0 cached",
+            "34 fit (34.00 horizons), 12 calibration (12.00 horizons)",
+        ),
         (
             &second,
             later,
             "2 built, 1 cached",
-            "33 fit, 11 calibration",
+            "33 fit (33.00 horizons), 11 calibration (11.00 horizons)",
         ),
     ] {
         let report = report(stdout, at);
@@ -396,9 +401,9 @@ fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta
         &report,
         &[
             "  Dataset days: 3 built, 0 cached",
-            "  Rows of the primary: 34 fit, 12 calibration, min_rows 1",
-            "  Rows of the out-of-fold pair: 34 fit, 12 calibration, min_rows 1",
-            "  Rows of the meta: 18 fit, 6 calibration, min_rows 1",
+            "  Rows of the primary: 34 fit (34.00 horizons), 12 calibration (12.00 horizons), min_rows 1",
+            "  Rows of the out-of-fold pair: 34 fit (34.00 horizons), 12 calibration (12.00 horizons), min_rows 1",
+            "  Rows of the meta: 18 fit (18.00 horizons), 6 calibration (6.00 horizons), min_rows 1",
         ],
     );
     assert_no_performance(&report);
@@ -409,15 +414,15 @@ fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta
 #[case::primary(
     of_min_rows(35),
     "34 rows in the fit slice",
-    &["  Dataset days: 2 built, 0 cached", "  Rows of the primary: 34 fit, 12 calibration, min_rows 35"],
+    &["  Dataset days: 2 built, 0 cached", "  Rows of the primary: 34 fit (34.00 horizons), 12 calibration (12.00 horizons), min_rows 35"],
 )]
 #[case::meta(
     with_meta_section(&META.replace("min_rows = 1", "min_rows = 19")),
     "18 rows in the fit slice",
     &[
         "  Dataset days: 3 built, 0 cached",
-        "  Rows of the out-of-fold pair: 34 fit, 12 calibration, min_rows 1",
-        "  Rows of the meta: 18 fit, 6 calibration, min_rows 19",
+        "  Rows of the out-of-fold pair: 34 fit (34.00 horizons), 12 calibration (12.00 horizons), min_rows 1",
+        "  Rows of the meta: 18 fit (18.00 horizons), 6 calibration (6.00 horizons), min_rows 19",
     ],
 )]
 fn a_failed_train_reports_the_figures_it_reached_and_its_reason(

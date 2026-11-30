@@ -30,13 +30,17 @@
 //!
 //! The last `C` of the window is the calibration slice (`LevelConfig::calibration`). The rest
 //! before it is the fit slice. Both slices are purged the same way (`split`).
-//! - Each side is fitted on the rows of `[t' - W, t' - C)` settled by `t' - C`.
+//! - Each side is fitted on the rows of `[t' - W, t' - C)` settled by `t' - C`, each weighted by
+//!   its uniqueness among them (`spans::uniqueness`), so rows whose trades overlap share their
+//!   weight.
 //! - The pair is calibrated together (`calibration::Ksplit`) on both sides' predictions and R, on
 //!   the rows of `[t' - C, t')` settled by `t'`.
 //!
 //! There is no holdout and no gate. Out-of-sample evidence comes from a backtest
 //! (`walk::WalkForward::scores`). A train fails, and publishes nothing, when:
-//! - A slice has fewer rows than its level's minimum (`LevelConfig::min_rows`).
+//! - A slice holds fewer independent horizons than its level's minimum (`LevelConfig::min_rows`):
+//!   the sum of its rows' uniqueness among them (`spans::Horizons`), its row count when no trades
+//!   overlap.
 //! - A model's prediction on a calibration row, or a calibration, is no finite number.
 //! - A model reloaded from what it saved does not predict its probes as fitted. A reader makes this
 //!   check before use (`store::StoredModel`).
@@ -56,15 +60,16 @@
 //! picks come before any meta (`deciding::DecidingModels::pick_among`). It does so whatever the
 //! store holds. These rows are out of sample for the pair (`meta::examples`).
 //!
-//! The meta regresses the realized net R of the picked side's trade. It has its own calibration
-//! slice (`LevelConfig::calibration`) and is calibrated by its level line alone. It is held to its
+//! The meta regresses the realized net R of the picked side's trade, each pick weighted by its
+//! uniqueness among the picks of its fit slice. It has its own calibration slice
+//! (`LevelConfig::calibration`) and is calibrated by its level line alone. It is held to its
 //! own minimum (`LevelConfig::min_rows`) and checked as a side is. Its manifest records the pair's
 //! time (`store::ModelManifest::out_of_fold`). The pair is not published: the model set ships the
 //! primary fitted as of `t`. Every model set of a strategy with a meta holds a meta.
 //!
 //! A train never errors. A failure is an outcome with its reason (`Failure`). It publishes nothing,
 //! and the current model set keeps deciding. `Reached` holds the figures the train reached, whether
-//! it failed or not: the days read, and the rows of each slice beside their minimum
+//! it failed or not: the days read, and the rows and horizons of each slice beside their minimum
 //! (`model::report`).
 
 use std::{fmt::Display, path::PathBuf};
@@ -84,6 +89,7 @@ use super::{
     learner::{LearnerConfig, SavedModel, TrainingSet},
     meta,
     schedule::{Fit, Fits, Plan, Schedule},
+    spans::{self, Horizons, Span},
     store::{
         Baselined, ModelLevel, ModelManifest, ModelStore, Pair, Probe, SideModel, StoredLevel,
         StoredModel, StoredModelSet,
@@ -156,7 +162,7 @@ pub enum Outcome {
 }
 
 /// The figures a train reached. A train whose model set is already published reached none.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Reached {
     /// The days of the dataset it read.
     pub days: Option<DaysRead>,
@@ -168,19 +174,32 @@ pub struct Reached {
     pub meta: Option<Slices>,
 }
 
-/// The rows of a fit's two slices, and the fewest each must hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A fit's two slices, and the fewest independent horizons each must hold.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Slices {
-    pub fit: usize,
-    pub calibration: usize,
+    pub fit: Slice,
+    pub calibration: Slice,
     pub min_rows: usize,
+}
+
+/// A slice's rows, and the independent horizons they hold (`spans::Horizons`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Slice {
+    pub rows: usize,
+    pub horizons: Horizons,
+}
+
+/// A slice's rows, each with its uniqueness among them (`spans::uniqueness`).
+struct Weighted<T> {
+    rows: Vec<T>,
+    weights: Vec<f64>,
 }
 
 /// Why a train failed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Failure {
-    /// The replay, the dataset, a fit, a check or the store failed, or a slice had fewer rows than
-    /// the minimum. Holds the error.
+    /// The replay, the dataset, a fit, a check or the store failed, or a slice held fewer horizons
+    /// than the minimum. Holds the error.
     Error(String),
     /// The dataset holds rows that do not match the strategy's features. Holds the mismatch.
     SchemaMismatch(String),
@@ -246,8 +265,8 @@ impl Training {
     ///
     /// # Errors
     ///
-    /// Returns an error if the replay, a fit, a check or the store fails, or a slice has fewer rows
-    /// than its level's minimum. An error for the out-of-fold pair or the meta names it.
+    /// Returns an error if the replay, a fit, a check or the store fails, or a slice holds fewer
+    /// horizons than its level's minimum. An error for the out-of-fold pair or the meta names it.
     ///
     /// # Panics
     ///
@@ -343,13 +362,13 @@ impl Training {
             .context("checking the meta model")
     }
 
-    /// Fits the primary's pair of the sides `margins` trade on `rows` as `fit` says, and calibrates
-    /// them together (`Ksplit::fit`).
+    /// Fits the primary's pair of the sides `margins` trade on `rows` as `fit` says, each row of
+    /// the fit slice weighted by its uniqueness, and calibrates them together (`Ksplit::fit`).
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - A slice has fewer rows than the minimum.
+    /// - A slice holds fewer horizons than the minimum.
     /// - A side's fit fails, naming the side.
     /// - A model fails to predict or predicts no finite number.
     /// - The calibration is no finite line.
@@ -363,16 +382,20 @@ impl Training {
         let at = fit.at;
         let level = &self.levels.primary;
         let cut = at - level.calibration;
-        let (fitted, calibrating) =
-            split(in_fit(rows, fit), cut, |row| (row.ts_event, row.settled_at));
-        level.ensure_rows((cut, at), fitted.len(), calibrating.len(), slices)?;
+        let span = |row: &&DatasetRow| Span {
+            start: row.ts_event,
+            end: row.settled_at,
+        };
+        let (fitted, calibrating) = split(in_fit(rows, fit), cut, span);
+        level.ensure_rows((cut, at), &fitted, &calibrating, slices)?;
         let fits = margins
             .sides()
             .map(|(side, _)| {
-                fit_side(side, level, &fitted, &calibrating)
+                fit_side(side, level, &fitted, &calibrating.rows)
                     .with_context(|| format!("fitting the {} model", side.name()))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let calibrating = calibrating.rows;
         let predicted = calibrating
             .iter()
             .map(|row| {
@@ -469,47 +492,54 @@ impl Fitting {
         }
     }
 
-    /// Refuses a slice with fewer rows than the level's minimum, naming the slice, its count and
-    /// the minimum.
+    /// Refuses a slice holding fewer independent horizons than the level's minimum, naming the
+    /// slice, its rows, its horizons and the minimum.
     ///
-    /// Both counts go in `slices` first, refused or not.
+    /// Both slices' figures go in `slices` first, refused or not.
     ///
     /// # Errors
     ///
-    /// Returns an error if a slice has fewer rows than the minimum.
-    fn ensure_rows(
+    /// Returns an error if a slice holds fewer horizons than the minimum.
+    fn ensure_rows<T>(
         &self,
         (cut, at): (Timestamp, Timestamp),
-        fitted: usize,
-        calibrating: usize,
+        fitted: &Weighted<T>,
+        calibrating: &Weighted<T>,
         slices: &mut Option<Slices>,
     ) -> anyhow::Result<()> {
         let min_rows = self.min_rows;
+        let (fit, calibration) = (fitted.slice(), calibrating.slice());
         *slices = Some(Slices {
-            fit: fitted,
-            calibration: calibrating,
+            fit,
+            calibration,
             min_rows,
         });
         anyhow::ensure!(
-            fitted >= min_rows,
-            "{fitted} rows in the fit slice before {cut}, fewer than min_rows {min_rows}"
+            fit.horizons.reach(min_rows),
+            "{} rows in the fit slice before {cut} hold {} horizons, fewer than min_rows \
+             {min_rows}",
+            fit.rows,
+            fit.horizons
         );
         anyhow::ensure!(
-            calibrating >= min_rows,
-            "{calibrating} rows in the calibration slice from {cut} to {at}, fewer than \
-             min_rows {min_rows}"
+            calibration.horizons.reach(min_rows),
+            "{} rows in the calibration slice from {cut} to {at} hold {} horizons, fewer than \
+             min_rows {min_rows}",
+            calibration.rows,
+            calibration.horizons
         );
         Ok(())
     }
 
-    /// Fits the meta model as of `at` on `examples`, in time order.
+    /// Fits the meta model as of `at` on `examples`, in time order, each example of the fit slice
+    /// weighted by its uniqueness.
     ///
     /// The meta is calibrated by its level line alone.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - A slice has fewer rows than the minimum.
+    /// - A slice holds fewer horizons than the minimum.
     /// - A label is no finite number.
     /// - The learner fails.
     /// - A prediction on the calibration slice is no finite number, or the line is not finite.
@@ -521,8 +551,18 @@ impl Fitting {
         slices: &mut Option<Slices>,
     ) -> anyhow::Result<Fitted> {
         let cut = at - self.calibration;
-        let (fitted, calibrating) = split(examples, cut, |row| (row.ts_event, row.settled_at));
-        self.ensure_rows((cut, at), fitted.len(), calibrating.len(), slices)?;
+        let (fitted, calibrating) = split(examples, cut, |row| Span {
+            start: row.ts_event,
+            end: row.settled_at,
+        });
+        self.ensure_rows((cut, at), &fitted, &calibrating, slices)?;
+        let (
+            Weighted {
+                rows: fitted,
+                weights,
+            },
+            calibrating,
+        ) = (fitted, calibrating.rows);
         let set = |rows: &[&Example]| {
             TrainingSet::new(
                 self.feature_names.len(),
@@ -530,9 +570,14 @@ impl Fitting {
                 rows.iter().map(|row| row.realized()).collect(),
             )
         };
-        let model = self
-            .learner
-            .fit(&set(&fitted.iter().collect::<Vec<_>>()).context("fitting on the fit slice")?)?;
+        let fitting = TrainingSet::weighted(
+            self.feature_names.len(),
+            fitted.iter().flat_map(|row| row.features.clone()).collect(),
+            fitted.iter().map(Example::realized).collect(),
+            weights,
+        )
+        .context("fitting on the fit slice")?;
+        let model = self.learner.fit(&fitting)?;
         let predictions = calibrating
             .iter()
             .map(|row| finite_prediction(model.predict(&row.features)?, "meta", row.ts_event))
@@ -611,7 +656,7 @@ fn finite_prediction(prediction: f64, model: &str, ts_event: UnixNanos) -> anyho
     Ok(prediction)
 }
 
-/// Fits the `side` model of `level` on the fit slice.
+/// Fits the `side` model of `level` on the fit slice, each row weighted by its uniqueness.
 ///
 /// The model is not calibrated yet.
 ///
@@ -621,7 +666,7 @@ fn finite_prediction(prediction: f64, model: &str, ts_event: UnixNanos) -> anyho
 fn fit_side(
     side: Side,
     level: &Fitting,
-    fitted: &[&DatasetRow],
+    fitted: &Weighted<&DatasetRow>,
     calibrating: &[&DatasetRow],
 ) -> anyhow::Result<SideFit> {
     let width = level.feature_names.len();
@@ -633,12 +678,22 @@ fn fit_side(
         )
     };
     let fitting: Vec<Example> = fitted
+        .rows
         .iter()
         .map(|row| Example::of_side(row, side, &level.features))
         .collect();
-    let model = level
-        .learner
-        .fit(&set(&fitting).context("fitting on the fit slice")?)?;
+    let model = level.learner.fit(
+        &TrainingSet::weighted(
+            width,
+            fitting
+                .iter()
+                .flat_map(|row| row.features.clone())
+                .collect(),
+            fitting.iter().map(Example::realized).collect(),
+            fitted.weights.clone(),
+        )
+        .context("fitting on the fit slice")?,
+    )?;
     let trained: Vec<Example> = fitting
         .into_iter()
         .chain(
@@ -664,29 +719,42 @@ fn in_fit(rows: &[DatasetRow], Fit { from, at }: Fit) -> Vec<&DatasetRow> {
 
 /// Splits settled `items` at `cut`, the start of the calibration slice.
 ///
-/// Returns two slices:
+/// Returns two slices, each item weighted by its uniqueness among its slice's:
 /// - The fit slice: the items before `cut` that settled by `cut`.
 /// - The calibration slice: the items from `cut` on.
 ///
-/// An item before `cut` that settles after it is in neither. `of` reads an item's decision time and
-/// settlement.
+/// An item before `cut` that settles after it is in neither. `span` reads an item's decision time
+/// and settlement.
 fn split<T>(
     items: Vec<T>,
     cut: Timestamp,
-    of: impl Fn(&T) -> (UnixNanos, UnixNanos),
-) -> (Vec<T>, Vec<T>) {
+    span: impl Fn(&T) -> Span,
+) -> (Weighted<T>, Weighted<T>) {
     let cut = UnixNanos::from(cut);
     let (mut fitted, mut calibrating) = (vec![], vec![]);
 
     for item in items {
-        let (ts_event, settled_at) = of(&item);
-        if ts_event >= cut {
+        let Span { start, end } = span(&item);
+        if start >= cut {
             calibrating.push(item);
-        } else if settled_at <= cut {
+        } else if end <= cut {
             fitted.push(item);
         }
     }
-    (fitted, calibrating)
+    let weighted = |rows: Vec<T>| Weighted {
+        weights: spans::uniqueness(&rows.iter().map(&span).collect::<Vec<_>>()),
+        rows,
+    };
+    (weighted(fitted), weighted(calibrating))
+}
+
+impl<T> Weighted<T> {
+    fn slice(&self) -> Slice {
+        Slice {
+            rows: self.rows.len(),
+            horizons: Horizons::of(&self.weights),
+        }
+    }
 }
 
 /// Returns the training mean of the labels of `set`.
@@ -903,10 +971,15 @@ mod tests {
         }
     }
 
+    /// The slices of `fit` and `calibration` rows, none overlapping another.
     fn slices(fit: usize, calibration: usize, min_rows: usize) -> Slices {
+        let alone = |rows| Slice {
+            rows,
+            horizons: Horizons::of(&vec![1.0; rows]),
+        };
         Slices {
-            fit,
-            calibration,
+            fit: alone(fit),
+            calibration: alone(calibration),
             min_rows,
         }
     }
@@ -1369,6 +1442,71 @@ mod tests {
             }
         );
         assert_eq!(model_sets(dir.path(), &config()), []);
+    }
+
+    /// Four decisions a quarter apart from 08:00 on the 6th, each settled an hour later, the first
+    /// and the last won, then the calibration slice of `rows`. The four spans cover 08:00 to 09:45
+    /// once, twice, three, four, three, twice and once a quarter each, so the first and the last
+    /// hold `(1 + 1/2 + 1/3 + 1/4) / 4 = 25/48` of a horizon, the middle two `17/48`, and the four
+    /// `84/48 = 1.75`.
+    fn overlapping() -> Vec<TargetRow> {
+        let quarters = [
+            ("2026-01-06T08:00:00Z", true),
+            ("2026-01-06T08:15:00Z", false),
+            ("2026-01-06T08:30:00Z", false),
+            ("2026-01-06T08:45:00Z", true),
+        ]
+        .map(|(time, wins)| row_of(time, vec![f64::NAN], (wins, wins), hour()));
+        quarters.into_iter().chain(rows().drain(4..6)).collect()
+    }
+
+    #[rstest]
+    fn a_fit_slice_of_enough_rows_holding_too_few_horizons_fails_naming_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.levels.primary.min_rows = 2;
+
+        let trained = training(dir.path(), config.clone())
+            .train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(overlapping()));
+
+        let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
+            panic!("{trained:?}");
+        };
+
+        for fact in ["fit slice", "4 rows", "1.75 horizons", "min_rows 2"] {
+            assert!(why.contains(fact), "{fact}: {why}");
+        }
+        let Some(Slices {
+            fit, calibration, ..
+        }) = trained.reached.primary
+        else {
+            panic!("{trained:?}");
+        };
+        assert_eq!((fit.rows, calibration.rows), (4, 2));
+        assert!((fit.horizons.as_f64() - 1.75).abs() < 1e-12, "{fit:?}");
+        assert_eq!(calibration.horizons.as_f64(), 2.0);
+        assert_eq!(model_sets(dir.path(), &config), []);
+    }
+
+    /// A win is 3 USD on a unit of 2, 1.5R, and a loss -1R. Unweighted, the four rows' mean is
+    /// 0.25R; weighted, `(2 * 25/48 * 1.5 - 2 * 17/48) / (84/48) = 41/84`.
+    #[rstest]
+    fn a_side_is_fitted_on_its_fit_slice_weighted_by_each_rows_uniqueness() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = at("2026-01-07T00:00:00Z");
+
+        let trained = training(dir.path(), config()).train_at(t, |_, _| Ok(overlapping()));
+
+        assert!(trained.succeeded(), "{trained:?}");
+        let model_set = model_set(dir.path(), &config(), t);
+
+        for side in Side::BOTH {
+            let fake = LearnerConfig::Fake {}
+                .load(&side_of(&model_set, side).model)
+                .unwrap();
+            let row = [&[f64::NAN][..], bracket_payoff().of(side)].concat();
+            close(fake.predict(&row).unwrap(), 41.0 / 84.0);
+        }
     }
 
     #[rstest]
@@ -1934,9 +2072,8 @@ mod tests {
         close(second[5], 0.725);
     }
 
-    #[rstest]
-    fn a_meta_prediction_on_its_calibration_slice_that_is_no_finite_number_fails_its_fit() {
-        let level = Fitting {
+    fn meta_fitting() -> Fitting {
+        Fitting {
             label: Label::NetR(NetR {
                 margin: Margin::Single(R::new(0.5)),
             }),
@@ -1947,7 +2084,47 @@ mod tests {
             calibration: SignedDuration::from_hours(12),
             min_rows: 1,
             learner: LearnerConfig::Fake {},
+        }
+    }
+
+    /// The short's examples of `overlapping`'s decisions on the 7th: 1.5R won, -1R lost.
+    #[rstest]
+    fn a_meta_is_fitted_on_its_fit_slice_weighted_by_each_examples_uniqueness() {
+        let example = |time, wins| {
+            Example::on(
+                &DatasetRow::of(&row_of(time, vec![f64::NAN], (wins, wins), hour())),
+                Side::Short,
+                vec![f64::NAN, 1.3, 1.2, 0.08, -1.0, 0.65, 0.0],
+            )
         };
+        let examples = vec![
+            example("2026-01-07T08:00:00Z", true),
+            example("2026-01-07T08:15:00Z", false),
+            example("2026-01-07T08:30:00Z", false),
+            example("2026-01-07T08:45:00Z", true),
+            example("2026-01-07T13:00:00Z", true),
+        ];
+
+        let fitted = meta_fitting()
+            .fit(
+                at("2026-01-08T00:00:00Z"),
+                at("2026-01-07T00:00:00Z"),
+                examples,
+                &mut None,
+            )
+            .unwrap();
+
+        let fake = LearnerConfig::Fake {}.load(&fitted.saved).unwrap();
+        close(
+            fake.predict(&[f64::NAN, 1.3, 1.2, 0.08, -1.0, 0.65, 0.0])
+                .unwrap(),
+            41.0 / 84.0,
+        );
+    }
+
+    #[rstest]
+    fn a_meta_prediction_on_its_calibration_slice_that_is_no_finite_number_fails_its_fit() {
+        let level = meta_fitting();
         let example = |time, p| {
             Example::on(
                 &DatasetRow::of(&row_of(time, vec![p], (true, true), hour())),

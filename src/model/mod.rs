@@ -9,6 +9,8 @@
 //! - `dataset`: the settled rows of a strategy, stored by day in the catalog. Its coverage is the
 //!   cache of the days built.
 //! - `learner`: the model port.
+//! - `spans`: how much the trade horizons of rows overlap, each row's uniqueness weighing it in a
+//!   fit.
 //! - `calibration`: maps a pair's predictions of R to each side's expected R, and a meta's
 //!   predictions to its expected R.
 //! - `payoff`: the side a decision trades, picked by its expected R.
@@ -51,6 +53,7 @@ pub mod payoff;
 pub mod report;
 pub mod schedule;
 pub mod score;
+pub mod spans;
 pub mod store;
 pub mod targets;
 pub mod train;

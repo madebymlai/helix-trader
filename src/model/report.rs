@@ -8,7 +8,7 @@
 //! - The wall time, CPU time (user and system) and peak memory of the train process.
 //! - The dataset days read, built or cached.
 //! - The rows in the fit and calibration slices of the primary, the out-of-fold pair and the meta,
-//!   beside each level's `min_rows`.
+//!   and the independent horizons each holds (`spans::Horizons`), beside each level's `min_rows`.
 //!
 //! The process figures are read once at the end of a train (`Meter::lap`). Wall time comes from
 //! Nautilus' real-time clock. CPU time and peak memory come from `getrusage` (`RUSAGE_SELF`),
@@ -22,7 +22,7 @@ use std::{fmt::Display, time::Duration};
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 
-use super::train::{Reached, Slices, Trained};
+use super::train::{Reached, Slice, Slices, Trained};
 
 /// Bytes in a mebibyte, the unit the peak memory is reported in.
 const MIB: f64 = 1024.0 * 1024.0;
@@ -176,9 +176,15 @@ impl Display for Report<'_> {
                 min_rows,
             }) = slices
             {
+                let Slice { rows, horizons } = fit;
+                write!(
+                    f,
+                    "  Rows of the {name}: {rows} fit ({horizons} horizons), "
+                )?;
+                let Slice { rows, horizons } = calibration;
                 writeln!(
                     f,
-                    "  Rows of the {name}: {fit} fit, {calibration} calibration, min_rows {min_rows}"
+                    "{rows} calibration ({horizons} horizons), min_rows {min_rows}"
                 )?;
             }
         }
@@ -199,6 +205,7 @@ mod tests {
     use super::*;
     use crate::model::{
         dataset::DaysRead,
+        spans::Horizons,
         train::{Failure, Outcome},
     };
 
@@ -219,10 +226,15 @@ mod tests {
         }
     }
 
-    fn slices(fit: usize, calibration: usize, min_rows: usize) -> Slices {
+    /// The slices of `fit` and `calibration` rows of uniqueness `weight` each.
+    fn slices(fit: usize, calibration: usize, weight: f64, min_rows: usize) -> Slices {
+        let slice = |rows| Slice {
+            rows,
+            horizons: Horizons::of(&vec![weight; rows]),
+        };
         Slices {
-            fit,
-            calibration,
+            fit: slice(fit),
+            calibration: slice(calibration),
             min_rows,
         }
     }
@@ -247,9 +259,9 @@ mod tests {
                     built: 1,
                     cached: 2,
                 }),
-                primary: Some(slices(34, 12, 1)),
-                out_of_fold: Some(slices(33, 11, 1)),
-                meta: Some(slices(18, 6, 2)),
+                primary: Some(slices(36, 12, 0.25, 1)),
+                out_of_fold: Some(slices(33, 11, 1.0, 1)),
+                meta: Some(slices(18, 6, 0.5, 2)),
             },
         };
 
@@ -261,9 +273,12 @@ mod tests {
              \x20 CPU time: 1.250 s user, 0.125 s system\n\
              \x20 Peak memory: 150.0 MiB\n\
              \x20 Dataset days: 1 built, 2 cached\n\
-             \x20 Rows of the primary: 34 fit, 12 calibration, min_rows 1\n\
-             \x20 Rows of the out-of-fold pair: 33 fit, 11 calibration, min_rows 1\n\
-             \x20 Rows of the meta: 18 fit, 6 calibration, min_rows 2\n"
+             \x20 Rows of the primary: 36 fit (9.00 horizons), 12 calibration (3.00 horizons), \
+             min_rows 1\n\
+             \x20 Rows of the out-of-fold pair: 33 fit (33.00 horizons), 11 calibration (11.00 \
+             horizons), min_rows 1\n\
+             \x20 Rows of the meta: 18 fit (9.00 horizons), 6 calibration (3.00 horizons), \
+             min_rows 2\n"
         );
     }
 
@@ -276,7 +291,7 @@ mod tests {
                     built: 3,
                     cached: 0,
                 }),
-                out_of_fold: Some(slices(0, 12, 1)),
+                out_of_fold: Some(slices(0, 12, 1.0, 1)),
                 ..Reached::default()
             },
         };
@@ -288,7 +303,8 @@ mod tests {
              \x20 CPU time: 1.250 s user, 0.125 s system\n\
              \x20 Peak memory: 150.0 MiB\n\
              \x20 Dataset days: 3 built, 0 cached\n\
-             \x20 Rows of the out-of-fold pair: 0 fit, 12 calibration, min_rows 1\n"
+             \x20 Rows of the out-of-fold pair: 0 fit (0.00 horizons), 12 calibration (12.00 \
+             horizons), min_rows 1\n"
         );
     }
 
