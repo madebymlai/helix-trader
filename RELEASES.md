@@ -20,6 +20,7 @@ Released on TBD (UTC).
 - Added `option_underlyings` to LSE's client config: an OPRA underlying's chain and a GLBX underlying's options at Level 1, trades with their aggressor side
 - Added `Declared::primary` and `Declared::meta`: a model strategy's feature read by one level alone, its level in the dataset fingerprint
 - Added `LastValue`: a feature of the latest point of a custom series, declared from an empty `[indicators]` table and read by a `ReadCustom`
+- Added the picked side's payoff features to a filtering meta's row, after its features and before `PICKED_FEATURES`
 
 ### Breaking Changes
 
@@ -38,6 +39,7 @@ Released on TBD (UTC).
 - Changed `Backtest` and `DataRequirements` to take `options` and `Series` to have `Options`; set `options: vec![]` where no option series is read
 - Changed `Subscriptions::roll` to take what the option series read, kept on the pre contract; pass `Rotator::reads`, or `&[]` with no option series
 - Changed `Mode::Live` to take `limits`, the contracts the run's live data streams at once; pass `venues::stream_limits`, or `StreamLimits::default()`
+- Changed `LevelFeatures::meta_names` and `meta_row` to take the picked side's payoff, and the store version to 14; pass it, and train again
 - Removed `FeatureSetBuilder::custom` and `FeatureSet::handled_custom`; declare a `LastValue` from its table and read `FeatureSet::custom`
 
 ### Fixes

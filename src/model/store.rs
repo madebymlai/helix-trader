@@ -99,7 +99,7 @@ static PUBLISHES: AtomicU64 = AtomicU64::new(0);
 ///
 /// It is keyed with the model set key (`model_set_directory`). Bump it by hand when they change,
 /// which keys every store anew and trains every model again.
-const VERSION: u32 = 13;
+const VERSION: u32 = 14;
 
 /// A strategy's published model sets, keyed by its dataset's fingerprint and its model set key.
 #[derive(Debug, Clone)]
@@ -396,7 +396,7 @@ impl ModelStore {
                     }) => features.side_names(&config.target.payoff_names()),
                     Label::NetR(NetR {
                         margin: Margin::Single(_),
-                    }) => features.meta_names(),
+                    }) => features.meta_names(&config.target.payoff_names()),
                 },
                 features,
                 config: level.clone(),
@@ -1646,11 +1646,11 @@ mod tests {
     #[rstest]
     #[case::without_a_meta(
         config(),
-        "09286b0e418a39315baab739f7103f094d7cb6662a2281e69273b4e5e86916d1"
+        "6e1bd1795e583f40e8cd037f33c6e869c6c8aeba53533f298fe93386183d6e9d"
     )]
     #[case::with_a_meta(
         with_meta(),
-        "34864cb87296847dbdcdb241c5b51f9ece5d052d05b51d9a50c94d098a75a474"
+        "b505fa16e8409338ba773eb56bffc07adaa740d0d09398776a1eb0c355dd9b87"
     )]
     fn a_fixed_strategys_model_sets_keep_their_directory(
         #[case] config: ModelConfig,

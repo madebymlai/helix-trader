@@ -1860,27 +1860,40 @@ fn a_side_models_row_is_its_levels_features_then_its_sides_payoff() {
     );
 }
 
+/// A bracket's payoff is its take-profit and stop in R and its entry cost, a time-only target's its
+/// entry cost alone.
 #[rstest]
-fn a_filtering_metas_row_is_its_levels_features_then_the_side_picked_its_level_and_side_call() {
+#[case::a_bracket(
+    &["take_profit_r", "stop_loss_r", "entry_cost"],
+    &[1.5, 2.0, 0.125],
+)]
+#[case::a_time_only_target(&["entry_cost"], &[0.125])]
+fn a_filtering_metas_row_is_its_levels_features_then_the_picked_sides_payoff_then_the_picked_features(
+    #[case] payoff_names: &[&str],
+    #[case] payoff: &[f64],
+) {
     let meta = by_level().level(config::Level::Meta);
     let expected = Expected {
         level: 0.25,
         side_call: -0.5,
     };
+    let payoff_names: Vec<String> = payoff_names.iter().map(ToString::to_string).collect();
 
     assert_eq!(
-        meta.meta_names(),
+        meta.meta_names(&payoff_names),
         [
-            "QuoteTick of AUD/USD.SIM:last",
-            "QuoteTick of GBP/USD.SIM:last",
-            "picked_side",
-            "level",
-            "side_call",
+            &[
+                "QuoteTick of AUD/USD.SIM:last",
+                "QuoteTick of GBP/USD.SIM:last"
+            ][..],
+            &payoff_names.iter().map(String::as_str).collect::<Vec<_>>(),
+            &["picked_side", "level", "side_call"],
         ]
+        .concat()
     );
     assert_eq!(
-        meta.meta_row(&[0.7, 0.9, 1.1], OrderSide::Sell, expected),
-        [0.7, 0.9, -1.0, 0.25, -0.5]
+        meta.meta_row(&[0.7, 0.9, 1.1], payoff, OrderSide::Sell, expected),
+        [&[0.7, 0.9][..], payoff, &[-1.0, 0.25, -0.5]].concat()
     );
 }
 

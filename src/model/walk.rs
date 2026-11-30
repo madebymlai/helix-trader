@@ -208,8 +208,12 @@ impl WalkForward {
                 && let Some(verdict) = pick.meta
             {
                 let side = pick.picked.side;
-                let meta_row =
-                    features.meta_row(&row.features, side.order_side(), pick.picked.expected);
+                let meta_row = features.meta_row(
+                    &row.features,
+                    row.payoffs().of(side),
+                    side.order_side(),
+                    pick.picked.expected,
+                );
                 let (expected, taken) = match verdict {
                     MetaVerdict::Accepted(r) => (r.as_f64(), true),
                     MetaVerdict::Declined(r) => (r, false),
@@ -1040,7 +1044,9 @@ mod tests {
 
     /// Its R is the first feature of the row, calibrated by `CALIBRATION`. Its baseline is 0.5.
     fn meta_model(fingerprint: String) -> StoredModel {
-        let names = features().level(Level::Meta).meta_names();
+        let names = features()
+            .level(Level::Meta)
+            .meta_names(&config().target.payoff_names());
         let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
         let mut meta = model_of(&config(), Side::Long, fingerprint, 0.5);
         meta.manifest.side = None;

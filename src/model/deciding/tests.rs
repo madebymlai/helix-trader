@@ -622,7 +622,7 @@ fn learned_meta(config: &ModelConfig) -> StoredModel {
     for side in [1.0, -1.0] {
         for hundredths in 20..80 {
             for _ in 0..10 {
-                rows.extend([0.7, side, 0.0, side * f64::from(hundredths) / 100.0]);
+                rows.extend([0.7, 0.23, side, 0.0, side * f64::from(hundredths) / 100.0]);
                 labels.push(if side > 0.0 && hundredths >= 50 {
                     1.0
                 } else {
@@ -633,7 +633,7 @@ fn learned_meta(config: &ModelConfig) -> StoredModel {
     }
     let learner = &config.levels.meta.as_ref().unwrap().learner;
     let fitted = learner
-        .fit(&TrainingSet::new(4, rows, labels).unwrap())
+        .fit(&TrainingSet::new(5, rows, labels).unwrap())
         .unwrap();
     let mut meta = meta_baseline(&features(), config, 5);
     meta.manifest.learner = learner.clone();
@@ -651,7 +651,7 @@ fn learned_meta_decision(side: Side, tenths: usize) -> Option<Taken> {
     decided(&mut models, NOON)
 }
 
-/// The meta reads the side call from its place in the row, after the side and level.
+/// The meta reads the side call from its place in the row, after the payoff, side and level.
 #[rstest]
 #[case::a_buy_above(Side::Long, 8, Some(Side::Long))]
 #[case::a_buy_below(Side::Long, 6, None)]
@@ -687,6 +687,7 @@ fn predicting_nan(mut meta: StoredModel) -> StoredModel {
     meta.model = text.into();
     let row = features().level(Level::Meta).meta_row(
         &ROW,
+        payoffs_of_one().long,
         OrderSide::Buy,
         Expected {
             level: 0.0,
@@ -771,4 +772,55 @@ fn each_level_decides_on_its_own_row_of_the_decisions_features() {
 
     near(Some(taken.expected_r.as_f64()), Some(0.7));
     near(taken.meta_expected_r.map(R::as_f64), Some(1.6));
+}
+
+/// The last mid of AUD/USD, for the primary alone, so the meta's row starts at its payoff.
+fn for_the_primary_alone() -> Rc<FeatureSet> {
+    let tables: IndicatorsConfig =
+        toml::from_str(r#"only_primary = { period = 1, price_type = "MID" }"#).unwrap();
+    FeatureSet::builder()
+        .feature(
+            &[Series::quotes(InstrumentId::from(AUD))],
+            ONLY_PRIMARY.primary(),
+            &tables,
+        )
+        .build()
+        .unwrap()
+}
+
+/// The long's entry cost is 0.4 and the short's 0.9. The meta predicts the first value of its
+/// row, the picked side's entry cost, which its line takes to 0.1 + 0.5 * 0.4 for the long and
+/// 0.1 + 0.5 * 0.9 for the short.
+#[rstest]
+#[case::the_long((8, 6), Side::Long, 0.3)]
+#[case::the_short((6, 8), Side::Short, 0.55)]
+fn a_meta_reads_the_payoff_of_the_side_picked(
+    #[case] (long, short): (usize, usize),
+    #[case] side: Side,
+    #[case] meta_expected_r: f64,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let features = for_the_primary_alone();
+    let mut config = both_sides();
+    config.levels.meta = Some(meta());
+    let store = model_store(root.path(), &features, &config);
+    store
+        .publish(&model_set_of(
+            &features,
+            &config,
+            MIDNIGHT,
+            [(Side::Long, long), (Side::Short, short)],
+            Some(fake(meta_baseline(&features, &config, 5))),
+        ))
+        .unwrap();
+    let mut models = DecidingModels::new(&store).unwrap();
+    let payoffs = PerSide {
+        long: &[0.4][..],
+        short: &[0.9][..],
+    };
+
+    let taken = models.decide(at(NOON), &[0.7], payoffs).unwrap().unwrap();
+
+    assert_eq!(taken.side, side);
+    near(taken.meta_expected_r.map(R::as_f64), Some(meta_expected_r));
 }

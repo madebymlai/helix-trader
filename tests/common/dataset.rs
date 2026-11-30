@@ -20,7 +20,7 @@ use helix_trader::{
         config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         decide::{self, DecisionRule, FeatureRow},
-        features::{Feature, FeatureSet, FeatureSetBuilder, PICKED_FEATURES},
+        features::{Feature, FeatureSet, FeatureSetBuilder},
         handle::{Decision, Mode, ModelHandle, SettledRows},
         learner::{LearnerConfig, TrainingSet},
         store::{ModelManifest, Probe, StoredLevel, StoredModel, StoredModelSet},
@@ -588,12 +588,9 @@ pub(crate) fn meta_baseline_of(
     config: &ModelConfig,
     tenths: usize,
 ) -> StoredModel {
-    let names: Vec<String> = features
-        .names()
-        .iter()
-        .cloned()
-        .chain(PICKED_FEATURES.map(String::from))
-        .collect();
+    let names = features
+        .level(Level::Meta)
+        .meta_names(&config.target.payoff_names());
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
     stored_baseline(features, config, names, None, &set)
