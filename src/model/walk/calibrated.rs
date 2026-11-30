@@ -354,8 +354,8 @@ fn on_no_edge_the_calibration_fires_on_hardly_any_row(#[case] stream: Stream) {
     assert!(figures.picks * 100 <= figures.rows, "{figures:?}");
 }
 
-/// The picks earn, and realize what they expect to within 0.1R, about twice the error of the
-/// mean of a few hundred picks' R.
+/// The picks capture at least 30% of the oracle's profit, and realize what they expect to within
+/// 0.1R, about twice the error of the mean of a few hundred picks' R.
 #[rstest]
 #[case::weak(stream(0.08, (0.0, 0.0), 1))]
 #[case::moderate(stream(0.14, (0.0, 0.0), 1))]
@@ -368,5 +368,6 @@ fn on_a_known_edge_the_picks_earn_what_they_expect(#[case] stream: Stream) {
 
     assert!(figures.picks > 0, "{figures:?}");
     assert!(figures.realized > 0.0, "{figures:?}");
+    assert!(figures.captured() > 0.3, "{figures:?}");
     assert!(figures.bias().abs() < 0.1, "{figures:?}");
 }

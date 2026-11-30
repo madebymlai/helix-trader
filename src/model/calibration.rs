@@ -186,9 +186,10 @@ impl Ksplit {
 /// - Spans overlapping so much that they count two rows or fewer (`EffectiveCount`).
 /// - Residuals that are not nought but whose variance comes to nought.
 ///
-/// The slope's variance is HC2's sandwich, the scores `x_i e_i / sqrt(1 - h_i)` summed over the
-/// spans' overlap and scaled by `N_eff / (N_eff - 2)` for the two fitted parameters. Its weight is
-/// the Horseshoe's at `t^2 = S_xy^2 / meat`, or 1 for residuals of nought.
+/// The slope's variance is HC2's sandwich, the normalized scores `(x_i / S_xy) e_i / sqrt(1 - h_i)`
+/// summed over the spans' overlap and scaled by `N_eff / (N_eff - 2)` for the two fitted
+/// parameters, keeping the relative meat `meat / S_xy^2` invariant across scales. Its weight is
+/// the Horseshoe's at `t^2 = (N_eff - 2) / (N_eff * meat_rel)`, or 1 for residuals of nought.
 #[allow(clippy::many_single_char_names, reason = "the estimator's own symbols")]
 fn fit_shrunk_slope(x: &[f64], y: &[f64], spans: &Spans) -> (f64, f64, f64) {
     let (x_mean, y_mean) = (mean(x.iter().copied()), mean(y.iter().copied()));
@@ -211,34 +212,48 @@ fn fit_shrunk_slope(x: &[f64], y: &[f64], spans: &Spans) -> (f64, f64, f64) {
     if h.iter().any(|&h| h >= FULL_LEVERAGE) {
         return none;
     }
-    let s: Vec<f64> = (0..x.len())
-        .map(|i| x[i] * e[i] / (1.0 - h[i]).sqrt())
+    let u: Vec<f64> = (0..x.len())
+        .map(|i| (x[i] / s_xy) * e[i] / (1.0 - h[i]).sqrt())
         .collect();
-    let (meat, count) = spans.gram_meat_and_neff(&s);
+    let (meat_rel, count) = spans.gram_meat_and_neff(&u);
     let count = count.get();
     if count <= 2.0 {
         return none;
     }
-    let residual: f64 = e.iter().map(|e| e * e).sum();
-    let total: f64 = y.iter().map(|y| y * y).sum();
+    let y_max = y.iter().fold(0.0_f64, |largest, y| largest.max(y.abs()));
+    let (residual, total) = if y_max > 0.0 {
+        (
+            e.iter().map(|e| (e / y_max).powi(2)).sum::<f64>(),
+            y.iter().map(|y| (y / y_max).powi(2)).sum::<f64>(),
+        )
+    } else {
+        (0.0, 0.0)
+    };
     let weight = if residual <= NOISELESS * total {
         1.0
-    } else if meat <= 0.0 {
+    } else if !meat_rel.is_finite() || meat_rel <= 0.0 {
         return none;
     } else {
-        let adjusted = meat * count / (count - 2.0);
-        horseshoe_weight(s_xy * s_xy / adjusted)
+        let t2 = (count - 2.0) / (count * meat_rel);
+        horseshoe_weight(t2)
     };
+
+    if !weight.is_finite() {
+        return none;
+    }
     (x_mean, (weight * ols).min(STEEPEST), y_mean)
 }
 
 /// The Horseshoe's posterior share of a slope of t-statistic `t^2`, at a global scale of 1 and a
-/// half-Cauchy prior on the local scale, in `[1/3, 1)`, rising with `t^2`:
+/// half-Cauchy prior on the local scale, in `[1/3, 1]`, rising with `t^2`:
 /// `int_0^1 s^2 exp(t^2 (s^2 - 1) / 2) ds / int_0^1 exp(t^2 (s^2 - 1) / 2) ds`.
 ///
 /// Both integrals are taken on `[s_0, 1]`, beyond which the integrand is below `e^-30` of its
 /// largest, by 24-point Gauss-Legendre quadrature, within `1e-11` for `t` up to `1e4`.
 fn horseshoe_weight(t2: f64) -> f64 {
+    if t2.is_infinite() && t2.is_sign_positive() {
+        return 1.0;
+    }
     let from = (1.0 - TAIL / t2).max(0.0).sqrt();
     let (half, middle) = ((1.0 - from) / 2.0, f64::midpoint(1.0, from));
     let (mut moment, mut mass) = (0.0, 0.0);
@@ -456,6 +471,54 @@ mod tests {
         assert!(weights.windows(2).all(|two| two[0] < two[1]), "{weights:?}");
         assert!((weights[0] - 1.0 / 3.0).abs() < 1e-12, "{}", weights[0]);
         assert!(weights[400] < 1.0, "{}", weights[400]);
+    }
+
+    #[rstest]
+    fn the_horseshoes_weight_at_infinite_t_statistic_is_one() {
+        assert_eq!(horseshoe_weight(f64::INFINITY), 1.0);
+    }
+
+    /// Scaling both `x` and `y` leaves `noisy(8.0)`'s shrunk slope unchanged, even where unscaled
+    /// `s_xy^2` and `meat` would overflow at `1e100` or underflow at `1e-100`.
+    #[rstest]
+    #[case::unit(1.0)]
+    #[case::huge(1e100)]
+    #[case::tiny(1e-100)]
+    fn a_shrunk_slope_is_scale_invariant_across_extreme_magnitudes(#[case] scale: f64) {
+        let rows: Vec<Vec<(f64, f64)>> = noisy(8.0)
+            .into_iter()
+            .map(|sides| {
+                sides
+                    .into_iter()
+                    .map(|(x, y)| (x * scale, y * scale))
+                    .collect()
+            })
+            .collect();
+
+        let fit = Ksplit::fit(&rows, &disjoint(40)).unwrap();
+
+        near(fit.level.beta, 0.441_101_450_010_888_63);
+    }
+
+    /// A near-noiseless line of slope 0.1 at `1e80`, whose relative residual variance (~`7.5e-27`)
+    /// exceeds `NOISELESS` (`1e-30`) so it takes the Horseshoe branch, stays at 0.1 rather than
+    /// overflowing `s_xy^2` into `NaN.min(1.5) == 1.5`.
+    #[rstest]
+    fn a_near_noiseless_line_at_large_scale_keeps_its_slope() {
+        let scale = 1e80;
+        let xs: Vec<f64> = (0..40).map(|i| f64::from(i) * scale).collect();
+        let ys: Vec<f64> = xs
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let e = if matches!(i % 4, 0 | 3) { 1e67 } else { -1e67 };
+                0.1_f64.mul_add(*x, e)
+            })
+            .collect();
+
+        let fit = Ksplit::fit(&one_side(&xs, &ys), &disjoint(40)).unwrap();
+
+        near(fit.level.beta, 0.1);
     }
 
     /// A row of `x` 1 among noughts has a leverage of 1: `1/n + (1 - 1/n)^2 / ((n - 1)/n)`.

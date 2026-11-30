@@ -31,18 +31,23 @@
 //! A level is calibrated out of fold over its whole window (`Fitting::cross_fit`):
 //! - The window's rows, in time order, split into `CALIBRATION_FOLDS` contiguous folds of as many
 //!   rows as can be (`folds`).
+//! - The models published are fitted on the whole window, so they are as fresh as the train.
 //! - Each fold's models are fitted on the window's other rows whose trades share no time with any
 //!   of the fold's, from its first decision to its last settlement, and predict the fold's rows.
-//! - The predictions of all folds, one for each row of the window, calibrate the level
+//!   Each fold's predictions are re-based from that fold model's mean prediction over the whole
+//!   window to the full-window model's mean prediction over the whole window (reading features
+//!   alone, never the fold's labels), removing leave-one-fold-out base-score anti-correlation
+//!   under drifting labels and aligning the calibration's center and intercept with the published
+//!   models.
+//! - The re-based predictions of all folds, one for each row of the window, calibrate the level
 //!   (`calibration::Ksplit`), over the spans of the rows' trades (`spans::Spans`). A pair is
 //!   calibrated together on both sides' predictions and R.
-//! - The models published are fitted again on the whole window, so they are as fresh as the train.
 //!
 //! There is no holdout and no gate. Out-of-sample evidence comes from a backtest
 //! (`walk::WalkForward::scores`). A train fails, and publishes nothing, when:
 //! - A fold's models would be fitted on fewer rows than the level's minimum
 //!   (`LevelConfig::min_rows`).
-//! - A fold's model predicts no finite number on a row of its fold, or a calibration is no finite
+//! - A model predicts no finite number on a row of its window, or a calibration is no finite
 //!   number.
 //! - A model reloaded from what it saved does not predict its probes as fitted. A reader makes this
 //!   check before use (`store::StoredModel`).
@@ -475,17 +480,21 @@ impl Fitting {
     /// Fits the level's models on their window and calibrates them out of fold.
     ///
     /// `examples` holds each model's examples, `names` its name, each list the same rows of the
-    /// window in time order. For each fold (`folds`), each model is fitted on the fold's training
-    /// rows and predicts the fold's rows. Those predictions, one for each row, calibrate the models
-    /// together (`Ksplit::fit`) over the rows' spans. Each model is then fitted again on the whole
-    /// window, its baseline the mean R there, its probes rows spread across it.
+    /// window in time order. Each model is fitted on the whole window first, giving its published
+    /// fit, its baseline (the mean R there), its probes spread across the window, and its mean
+    /// prediction over the window (`full_mean`). For each fold (`folds`), each model is fitted on
+    /// the fold's training rows and evaluated on every row of the window (reading features alone)
+    /// to obtain its window mean (`fold_mean`); each held row's prediction is re-based by
+    /// `pred - fold_mean + full_mean` so leave-one-fold-out drift shifts do not anti-correlate
+    /// with held labels. Those re-based predictions, one for each row, calibrate the models
+    /// together (`Ksplit::fit`) over the rows' spans.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - A fold's models would be fitted on fewer rows than the minimum (`ensure_rows`).
     /// - A label is no finite number, or the learner fails, naming the model and the fold.
-    /// - A fold's model predicts no finite number on a row of its fold.
+    /// - A model predicts no finite number on a row of its window.
     /// - The calibration is not finite.
     fn cross_fit(
         &self,
@@ -499,10 +508,33 @@ impl Fitting {
             .collect();
         let folds = folds(&spans);
         self.ensure_rows(spans.len(), &folds, reached)?;
+        let mut models = Vec::with_capacity(examples.len());
+        let mut full_means = Vec::with_capacity(examples.len());
+
+        for (model, &name) in examples.iter().zip(names) {
+            let window: Vec<&Example> = model.iter().collect();
+            let fitted = self
+                .fit_model(&window)
+                .with_context(|| format!("fitting the {name} model on its window"))?;
+            let predictions = window_predictions(&fitted, model, name)?;
+            full_means.push(mean_prediction(&predictions));
+            let probes = spread(model.len())
+                .map(|i| Probe {
+                    row: model[i].features.clone(),
+                    prediction: predictions[i],
+                })
+                .collect();
+            models.push(Refit {
+                baseline: self.baseline(&window)?,
+                model: fitted,
+                probes,
+            });
+        }
+
         let mut predicted = vec![vec![]; spans.len()];
 
         for fold in &folds {
-            for (model, &name) in examples.iter().zip(names) {
+            for ((model, &name), &full_mean) in examples.iter().zip(names).zip(&full_means) {
                 let training: Vec<&Example> = fold.training.iter().map(|&j| &model[j]).collect();
                 let fitted = self.fit_model(&training).with_context(|| {
                     format!(
@@ -510,15 +542,16 @@ impl Fitting {
                         fold.index + 1
                     )
                 })?;
+                let predictions = window_predictions(&fitted, model, name)?;
+                let fold_mean = mean_prediction(&predictions);
 
                 for i in fold.held.clone() {
-                    let example = &model[i];
-                    let prediction = finite_prediction(
-                        fitted.predict(&example.features)?,
-                        name,
-                        example.ts_event,
-                    )?;
-                    predicted[i].push((prediction, example.realized()));
+                    let rebased = if fold_mean == full_mean {
+                        predictions[i]
+                    } else {
+                        (predictions[i] - fold_mean) + full_mean
+                    };
+                    predicted[i].push((rebased, model[i].realized()));
                 }
             }
         }
@@ -534,29 +567,6 @@ impl Fitting {
                 .all(|value| value.is_finite()),
             "the calibration {calibration:?} is not finite"
         );
-        let models = examples
-            .iter()
-            .zip(names)
-            .map(|(model, name)| {
-                let window: Vec<&Example> = model.iter().collect();
-                let fitted = self
-                    .fit_model(&window)
-                    .with_context(|| format!("fitting the {name} model on its window"))?;
-                let probes = spread(window.len())
-                    .map(|i| {
-                        Ok(Probe {
-                            row: window[i].features.clone(),
-                            prediction: fitted.predict(&window[i].features)?,
-                        })
-                    })
-                    .collect::<anyhow::Result<_>>()?;
-                Ok(Refit {
-                    baseline: self.baseline(&window)?,
-                    model: fitted,
-                    probes,
-                })
-            })
-            .collect::<anyhow::Result<_>>()?;
         Ok(CrossFitted {
             calibration,
             models,
@@ -667,9 +677,31 @@ fn failed(e: &anyhow::Error) -> Outcome {
     })
 }
 
+/// Evaluates `fitted` on every row of `model`, checking that each prediction is finite.
+fn window_predictions(fitted: &Model, model: &[Example], name: &str) -> anyhow::Result<Vec<f64>> {
+    model
+        .iter()
+        .map(|example| {
+            finite_prediction(fitted.predict(&example.features)?, name, example.ts_event)
+        })
+        .collect()
+}
+
+/// The unweighted mean of `predictions`, exact when every prediction is identical to the bit so
+/// constant models re-base to zero deviation without summation rounding.
+fn mean_prediction(predictions: &[f64]) -> f64 {
+    let first = predictions[0];
+    if predictions.iter().all(|&prediction| prediction == first) {
+        return first;
+    }
+    #[allow(clippy::cast_precision_loss, reason = "a count of rows")]
+    let count = predictions.len() as f64;
+    predictions.iter().sum::<f64>() / count
+}
+
 /// Returns `prediction` if it is finite.
 ///
-/// `prediction` is the `model`'s, fitted out of fold, on the row of `ts_event`.
+/// `prediction` is the `model`'s on the row of `ts_event`.
 ///
 /// # Errors
 ///
@@ -677,7 +709,7 @@ fn failed(e: &anyhow::Error) -> Outcome {
 fn finite_prediction(prediction: f64, model: &str, ts_event: UnixNanos) -> anyhow::Result<f64> {
     anyhow::ensure!(
         prediction.is_finite(),
-        "the {model} model predicts {prediction} out of fold on the row of {}",
+        "the {model} model predicts {prediction} on the row of {}",
         ts_event.to_rfc3339()
     );
     Ok(prediction)
@@ -712,7 +744,14 @@ fn folds(spans: &[(UnixNanos, UnixNanos)]) -> Vec<Fold> {
             let last = held.clone().map(|i| spans[i].1).max().unwrap_or_default();
             let training = (0..n)
                 .filter(|j| !held.contains(j))
-                .filter(|&j| spans[j].1 <= first || spans[j].0 >= last)
+                .filter(|&j| {
+                    let (from, to) = spans[j];
+                    if from == to {
+                        to < first || from > last
+                    } else {
+                        to <= first || from >= last
+                    }
+                })
                 .collect();
             Fold {
                 index,
@@ -758,7 +797,7 @@ mod tests {
     use nautilus_model::{
         data::NautilusDataType,
         identifiers::{InstrumentId, StrategyId},
-        types::Money,
+        types::{Currency, Money},
     };
     use rstest::rstest;
     use rust_decimal::Decimal;
@@ -774,7 +813,7 @@ mod tests {
             decide::{DecisionRule, FeatureRow},
             deciding::testing::unchanged,
             features::FeatureSet,
-            learner::LearnerConfig,
+            learner::{LearnerConfig, LightGbmConfig},
             schedule::Retrain,
             store::ModelStore,
             targets::{
@@ -1086,6 +1125,131 @@ mod tests {
             let row = |feature| [&[feature][..], &payoff].concat();
             close(fake.predict(&row(f64::NAN)).unwrap(), 0.6);
         }
+    }
+
+    /// A baseline learner on 37 drifting rows (unequal folds and non-exact decimal means) re-bases
+    /// every fold's constant prediction to the full-window baseline, fitting no slope and centering
+    /// the side call on the full-window baseline difference.
+    #[rstest]
+    fn a_baseline_learner_on_drifting_labels_fits_no_slope_and_centers_on_its_window_difference() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut baseline_config = config();
+        baseline_config.levels.primary.learner = LearnerConfig::Baseline {};
+        baseline_config.levels.primary.window = SignedDuration::from_hours(48);
+        let start = at("2026-01-06T00:00:00Z");
+        let end = at("2026-01-08T00:00:00Z");
+        let usd = Currency::USD();
+        let outcome = |r: f64| TargetOutcome {
+            pnl: Money::new(r * 100.0, usd),
+            commission: Money::new(0.0, usd),
+            exit: Exit::Time,
+            unit: Money::new(100.0, usd),
+        };
+        let count = 37_usize;
+        let rows: Vec<TargetRow> = (0..count)
+            .map(|i| {
+                let t = start + SignedDuration::from_hours(i64::try_from(i).unwrap());
+                let ns = UnixNanos::from(t);
+                let (long_r, short_r) = if i < 20 { (0.6, -0.4) } else { (-0.3, 0.5) };
+                TargetRow {
+                    decision: FeatureRow {
+                        strategy_id: StrategyId::from(STRATEGY),
+                        features: vec![0.1],
+                        ts_event: ns,
+                        ts_init: ns,
+                    },
+                    payoff: bracket_payoff(),
+                    outcomes: Outcomes {
+                        long: outcome(long_r),
+                        short: outcome(short_r),
+                    },
+                    settled_at: UnixNanos::from(t + SignedDuration::from_mins(30)),
+                }
+            })
+            .collect();
+        let expected_long = (20.0 * 0.6 + 17.0 * -0.3) / 37.0;
+        let expected_short = (20.0 * -0.4 + 17.0 * 0.5) / 37.0;
+        let expected_mean_r = f64::midpoint(expected_long, expected_short);
+
+        let trained = training(dir.path(), baseline_config.clone()).train_at(end, |_, _| Ok(rows));
+
+        assert!(trained.succeeded(), "{trained:?}");
+        let model_set = model_set(dir.path(), &baseline_config, end);
+        let calibration = primary_of(&model_set).1;
+        assert_eq!(calibration.level.beta, 0.0);
+        assert!(
+            (calibration.level.alpha - expected_mean_r).abs() < 1e-12,
+            "{} != {expected_mean_r}",
+            calibration.level.alpha
+        );
+        let side_call = calibration.side_call.unwrap();
+        assert_eq!(side_call.beta, 0.0);
+        assert!(
+            (side_call.center - (expected_long - expected_short)).abs() < 1e-12,
+            "{} != {}",
+            side_call.center,
+            expected_long - expected_short
+        );
+    }
+
+    /// A reversing drift over the window (`+0.5` in the first half, `-0.5` in the second) with a
+    /// genuine signal (`ic = 0.14`) would inject negative leave-one-fold-out covariance into `D`
+    /// without fold re-basing and zero out `beta_D`. Re-basing each fold's predictions to the
+    /// full-window model's mean preserves a positive side-call slope.
+    #[rstest]
+    fn a_reversing_drift_over_the_window_preserves_the_side_calls_positive_slope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lgbm_config = config();
+        lgbm_config.levels.primary.learner =
+            LearnerConfig::LightGbm(LightGbmConfig::builder().build());
+        lgbm_config.levels.primary.window = SignedDuration::from_hours(24 * 12);
+        let start = at("2026-01-01T00:00:00Z");
+        let end = at("2026-01-13T00:00:00Z");
+        let mut rng = fastrand::Rng::with_seed(42);
+        let mut normal = || {
+            let (u, v) = (1.0 - rng.f64(), rng.f64());
+            (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+        };
+        let usd = Currency::USD();
+        let outcome = |r: f64| TargetOutcome {
+            pnl: Money::new(r * 100.0, usd),
+            commission: Money::new(0.0, usd),
+            exit: Exit::Time,
+            unit: Money::new(100.0, usd),
+        };
+        let count = 1000_usize;
+        let ic = 0.14_f64;
+        let rows: Vec<TargetRow> = (0..count)
+            .map(|i| {
+                let t = start + SignedDuration::from_mins(15 * i64::try_from(i).unwrap());
+                let ns = UnixNanos::from(t);
+                let x = normal();
+                let noise = normal();
+                let drift = if i < count / 2 { 0.5 } else { -0.5 };
+                let m = ic.mul_add(x, (1.0 - ic * ic).sqrt() * noise) + drift;
+                TargetRow {
+                    decision: FeatureRow {
+                        strategy_id: StrategyId::from(STRATEGY),
+                        features: vec![x],
+                        ts_event: ns,
+                        ts_init: ns,
+                    },
+                    payoff: bracket_payoff(),
+                    outcomes: Outcomes {
+                        long: outcome(m - 0.05),
+                        short: outcome(-m - 0.05),
+                    },
+                    settled_at: UnixNanos::from(t + SignedDuration::from_mins(15)),
+                }
+            })
+            .collect();
+
+        let trained = training(dir.path(), lgbm_config.clone()).train_at(end, |_, _| Ok(rows));
+
+        assert!(trained.succeeded(), "{trained:?}");
+        let model_set = model_set(dir.path(), &lgbm_config, end);
+        let side_call = primary_of(&model_set).1.side_call.unwrap();
+        assert!(side_call.beta > 0.3, "{side_call:?}");
     }
 
     /// The window's 5 rows are fewer than the probes, so each is one.
@@ -1490,6 +1654,32 @@ mod tests {
         assert_eq!(shape, [(2, 0..1, vec![1]), (4, 1..2, vec![0])]);
     }
 
+    /// Two spans of no length at the same time share it, so neither fits the other's fold.
+    #[rstest]
+    fn zero_duration_spans_at_the_same_time_are_purged_from_each_others_folds() {
+        let spans: Vec<(UnixNanos, UnixNanos)> = [(10, 10), (10, 10), (20, 30), (40, 50), (60, 70)]
+            .into_iter()
+            .map(|(from, to)| (UnixNanos::from(from), UnixNanos::from(to)))
+            .collect();
+
+        let folds = folds(&spans);
+
+        let shape: Vec<(Range<usize>, Vec<usize>)> = folds
+            .into_iter()
+            .map(|fold| (fold.held, fold.training))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (0..1, vec![2, 3, 4]),
+                (1..2, vec![2, 3, 4]),
+                (2..3, vec![0, 1, 3, 4]),
+                (3..4, vec![0, 1, 2, 4]),
+                (4..5, vec![0, 1, 2, 3]),
+            ]
+        );
+    }
+
     /// Drawn windows of rows on a quarter-hour grid, some of no length, in time order.
     #[rstest]
     fn no_row_a_fold_is_fitted_on_shares_time_with_a_row_it_holds_and_none_sharing_none_is_left_out()
@@ -1523,7 +1713,11 @@ mod tests {
 
                 for (j, &(from, to)) in spans.iter().enumerate() {
                     let outside = !fold.held.contains(&j);
-                    let clear = to <= fold.spanned.0 || from >= fold.spanned.1;
+                    let clear = if from == to {
+                        to < fold.spanned.0 || from > fold.spanned.1
+                    } else {
+                        to <= fold.spanned.0 || from >= fold.spanned.1
+                    };
                     assert_eq!(
                         fold.training.contains(&j),
                         outside && clear,
