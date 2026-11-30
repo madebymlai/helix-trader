@@ -4,14 +4,18 @@
 //! holds its trades and depth snapshots of 10 levels a side, keyed by its id, with no quotes, on
 //! Wednesday 21 October 2026, the day of `common::ic`. The module also provides:
 //! - its book deltas, as Databento's MBO fills the catalog;
-//! - custom data under its id (`Imbalance`);
+//! - custom data under its id (`Imbalance`), and a feature of its last value (`last_imbalance`);
 //! - its quotes, kept apart, as LSE streams CME Globex's Level 1.
 //!
 //! Each series of trades, snapshots, deltas and imbalances has one record before the backtests'
 //! start, then two or three inside them.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, rc::Rc, sync::Arc};
 
+use helix_trader::{
+    model::features::{FeatureSet, LastValueArgs, ReadCustom},
+    strategy::{Declared, Series, requirements::CustomSeries},
+};
 use jiff::Timestamp;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
@@ -219,4 +223,33 @@ pub(crate) fn store_imbalances_as(dir: &Path, data_type: &DataType) {
             None,
         )
         .unwrap();
+}
+
+/// Reads the value of an `Imbalance` point.
+pub(crate) struct ReadImbalance;
+
+impl ReadCustom for ReadImbalance {
+    fn read(data: &CustomData) -> anyhow::Result<f64> {
+        data.data
+            .as_any()
+            .downcast_ref::<Imbalance>()
+            .map(|imbalance| imbalance.value)
+            .ok_or_else(|| anyhow::anyhow!("no imbalance: {}", data.data_type))
+    }
+}
+
+/// The last imbalance of its custom series, from the table `[indicators.imbalance]`.
+pub(crate) const LAST_IMBALANCE: Declared<LastValueArgs<ReadImbalance>> =
+    Declared::new("imbalance");
+
+/// A feature set of the last imbalance of `series` alone.
+pub(crate) fn last_imbalance(series: &CustomSeries) -> Rc<FeatureSet> {
+    FeatureSet::builder()
+        .feature(
+            &[Series::Custom(series.clone())],
+            LAST_IMBALANCE,
+            &toml::from_str("imbalance = {}").unwrap(),
+        )
+        .build()
+        .unwrap()
 }

@@ -5,8 +5,7 @@
 //! instrument or futures root) and custom series (`Series`), in any combination.
 //!
 //! A feature is built from a declared indicator's table in `[indicators]` (`strategy::Declared`,
-//! `IndicatorsConfig`), never by hand. A raw feature has no table and is named by the strategy.
-//! Other features are named as follows:
+//! `IndicatorsConfig`), never by hand. Features are named as follows:
 //! - If the table feeds the feature alone, the feature is named after its table (`fast`).
 //! - Otherwise it is named after its series and its table. The whole list of series comes in the
 //!   order declared, separated by `, ` (`QuoteTick of XAUUSD.ICMARKETS, TradeTick of
@@ -34,19 +33,14 @@
 //! Bars built from a warmup's quotes, trades or source bars reach only the cache. So the warmup
 //! reads them there and hands them to `handle_bar` (`Warmup::on_data_response`).
 //!
-//! A raw feature reads a custom series of a whole Nautilus data type (`FeatureSetBuilder::custom`),
-//! with no indicator. It reads from the cache of the actor the set is registered with (`register`).
-//! Its value is `read` applied to the latest point of the data type (`Cache::custom_data`), and it
-//! is cold until the cache holds one. The data engine caches each point it processes before the
-//! strategy's handlers run, but not a request's response. So a live warmup adds its own
-//! (`Warmup::on_historical_data`).
+//! A feature of the latest point of a custom series is a `LastValue`, declared from its table as any
+//! other feature: its value is a read (`ReadCustom`) of the latest point its custom handler got.
 //!
 //! A feature on a futures root (`GC.GLBX`, see `rolls`) reads the contract standing for the root.
 //! `register` sets that contract from the clock (`rolls::front`). The contract's data is matched to
 //! the feature, including custom data keyed by its id (`CustomSeries::on`). `roll` moves the root's
 //! features to the post contract and resets them (`Indicator::reset`). So their windows never mix
-//! two contracts, and decisions wait until the windows refill. A raw feature reads the post
-//! contract's latest cached point.
+//! two contracts, and decisions wait until the windows refill.
 //!
 //! A feature on an option series (`option_series`) reads the trades of every contract in the
 //! series' set, each once, in delivery order with its other series. The set changes as the
@@ -82,7 +76,7 @@
 //! dataset row holds.
 //!
 //! A feature is read by both model levels, unless its declaration names one alone
-//! (`Declared::primary`, `Declared::meta`). A raw feature is read by both. A level reads the
+//! (`Declared::primary`, `Declared::meta`). A level reads the
 //! features of both levels and its own, in the order of the names (`level`, a `LevelFeatures`).
 //! Its rows are those features, then its label's rule's extras:
 //! - A side model reads them, then its side's payoff features (`LevelFeatures::side_names`,
@@ -117,8 +111,7 @@
 //!
 //! The fingerprint covers:
 //! - The names, in order.
-//! - The series each feature reads, which a name from its table alone, or a raw feature's name,
-//!   does not tell.
+//! - The series each feature reads, which a name from its table alone does not tell.
 //! - The one level that reads each feature of a level alone. A feature of both levels adds
 //!   nothing, so a set without levels keeps its fingerprint.
 //! - The whole data type of each custom series.
@@ -180,9 +173,11 @@ use crate::{
 };
 
 mod event_times;
+mod last_value;
 mod tick_rule;
 
 pub use event_times::EventTimes;
+pub use last_value::{LastValue, LastValueArgs, ReadCustom};
 pub use tick_rule::TickRule;
 
 /// The names of the last values of a filtering meta model's rows.
@@ -386,12 +381,8 @@ pub trait OverBracket {
     fn over(&mut self, width: Rc<BracketWidth>);
 }
 
-type Read = Box<dyn Fn(&CustomData) -> f64>;
-
 enum Slot {
     Feature(Vec<Source>, Box<dyn Feature>),
-    /// A raw feature: a custom series read from the cache by its data type.
-    Custom(CustomSeries, Option<Reading>, Read),
     EventFilter(Vec<Source>, Box<dyn EventFilter>),
 }
 
@@ -476,8 +467,6 @@ pub struct FeatureSetBuilder {
 enum Name {
     /// A feature from its table, with the one level that reads it, or `None` if both do.
     Table(&'static str, Option<Level>),
-    /// A raw feature, which both levels read.
-    Given(String),
     /// The event filter, by its table. It names no feature.
     EventFilter(&'static str),
 }
@@ -535,13 +524,11 @@ impl FeatureSet {
     /// The value of each feature, in the order of the names, if every feature is initialized.
     #[must_use]
     pub fn values(&self) -> Option<Vec<f64>> {
-        let cache = self.cache.borrow();
-        let cache = cache.as_ref().map(|cache| cache.borrow());
         self.slots
             .borrow()
             .iter()
             .filter(|slot| !matches!(slot, Slot::EventFilter(..)))
-            .map(|slot| slot.value(cache.as_deref()))
+            .map(Slot::value)
             .collect()
     }
 
@@ -558,7 +545,7 @@ impl FeatureSet {
         let mut slots = self.slots.borrow_mut();
         let Some(filter) = slots.iter_mut().find_map(|slot| match slot {
             Slot::EventFilter(_, filter) => Some(filter),
-            Slot::Feature(..) | Slot::Custom(..) => None,
+            Slot::Feature(..) => None,
         }) else {
             return Ok(());
         };
@@ -623,37 +610,9 @@ impl FeatureSet {
     }
 
     /// The custom series the features and the event filter read, each once, in the order declared.
-    /// It covers the series of raw features and the custom series among a feature's or the event
-    /// filter's series.
+    /// The set hands their points to the custom handlers of their readers.
     #[must_use]
     pub fn custom(&self) -> Vec<CustomSeries> {
-        let mut custom: Vec<CustomSeries> = Vec::new();
-
-        for slot in self.slots.borrow().iter() {
-            let read = match slot {
-                Slot::Custom(series, ..) => vec![series],
-                Slot::Feature(sources, _) | Slot::EventFilter(sources, _) => sources
-                    .iter()
-                    .filter_map(|source| match source {
-                        Source::Custom(series, _) => Some(series),
-                        Source::Bars(_) | Source::Ticks(..) | Source::Options(..) => None,
-                    })
-                    .collect(),
-            };
-
-            for series in read {
-                if !custom.contains(series) {
-                    custom.push(series.clone());
-                }
-            }
-        }
-        custom
-    }
-
-    /// The custom series among the series of the features and the event filter, which the set hands
-    /// to their custom handlers. The series of raw features are not among them.
-    #[must_use]
-    pub fn handled_custom(&self) -> Vec<CustomSeries> {
         let mut custom: Vec<CustomSeries> = Vec::new();
 
         for slot in self.slots.borrow().iter() {
@@ -746,10 +705,7 @@ impl FeatureSet {
             .feeding(&self.bar_types(), Rc::clone(self) as SharedActorIndicator)
             .feeding_ticks(&ticks, Rc::clone(self) as SharedActorIndicator)
             .feeding_books(&ticks, Rc::clone(self) as Rc<dyn BookIndicator>)
-            .feeding_custom(
-                &self.handled_custom(),
-                Rc::clone(self) as Rc<dyn CustomIndicator>,
-            )
+            .feeding_custom(&self.custom(), Rc::clone(self) as Rc<dyn CustomIndicator>)
     }
 
     /// Registers the set on `actor`, from its `on_start`.
@@ -814,14 +770,14 @@ impl FeatureSet {
 impl BookIndicator for FeatureSet {
     fn handle_depth(&self, depth: &OrderBookDepth) {
         for slot in self.slots.borrow_mut().iter_mut() {
-            if let Some((sources, indicator)) = slot.indicator_mut()
-                && self.reads_ticks(
-                    sources,
-                    &NautilusDataType::OrderBookDepth,
-                    depth.instrument_id,
-                    depth.ts_init,
-                )
-            {
+            let (sources, indicator) = slot.indicator_mut();
+
+            if self.reads_ticks(
+                sources,
+                &NautilusDataType::OrderBookDepth,
+                depth.instrument_id,
+                depth.ts_init,
+            ) {
                 indicator.handle_depth(depth);
             }
         }
@@ -829,14 +785,14 @@ impl BookIndicator for FeatureSet {
 
     fn handle_deltas(&self, deltas: &OrderBookDeltas) {
         for slot in self.slots.borrow_mut().iter_mut() {
-            if let Some((sources, indicator)) = slot.indicator_mut()
-                && self.reads_ticks(
-                    sources,
-                    &NautilusDataType::OrderBookDelta,
-                    deltas.instrument_id,
-                    deltas.ts_init,
-                )
-            {
+            let (sources, indicator) = slot.indicator_mut();
+
+            if self.reads_ticks(
+                sources,
+                &NautilusDataType::OrderBookDelta,
+                deltas.instrument_id,
+                deltas.ts_init,
+            ) {
                 indicator.handle_deltas(deltas);
             }
         }
@@ -867,12 +823,9 @@ impl Slot {
     /// # Panics
     ///
     /// Panics if the slot is the event filter, which has no value.
-    fn value(&self, cache: Option<&Cache>) -> Option<f64> {
+    fn value(&self) -> Option<f64> {
         match self {
             Self::Feature(_, feature) => feature.initialized().then(|| feature.value()),
-            Self::Custom(series, reading, read) => cache?
-                .custom_data(&read_type(series, reading.as_ref()))
-                .map(&**read),
             Self::EventFilter(..) => unreachable!("the event filter has no value"),
         }
     }
@@ -880,16 +833,20 @@ impl Slot {
     fn sources(&self) -> &[Source] {
         match self {
             Self::Feature(sources, _) | Self::EventFilter(sources, _) => sources,
-            Self::Custom(..) => &[],
         }
     }
 
-    /// The series and indicator of a feature or the event filter. A raw feature has none.
-    fn indicator_mut(&mut self) -> Option<(&[Source], &mut dyn Indicator)> {
+    fn sources_mut(&mut self) -> &mut [Source] {
         match self {
-            Self::Feature(sources, feature) => Some((sources, feature.as_mut())),
-            Self::EventFilter(sources, filter) => Some((sources, filter.as_mut())),
-            Self::Custom(..) => None,
+            Self::Feature(sources, _) | Self::EventFilter(sources, _) => sources,
+        }
+    }
+
+    /// The series and indicator of a feature or the event filter.
+    fn indicator_mut(&mut self) -> (&[Source], &mut dyn Indicator) {
+        match self {
+            Self::Feature(sources, feature) => (sources, feature.as_mut()),
+            Self::EventFilter(sources, filter) => (sources, filter.as_mut()),
         }
     }
 
@@ -897,7 +854,6 @@ impl Slot {
         match self {
             Self::Feature(_, feature) => feature.custom_handler(),
             Self::EventFilter(_, filter) => filter.custom_handler(),
-            Self::Custom(..) => None,
         }
     }
 
@@ -905,7 +861,6 @@ impl Slot {
         match self {
             Self::Feature(_, feature) => feature.over_bracket(),
             Self::EventFilter(_, filter) => filter.over_bracket(),
-            Self::Custom(..) => None,
         }
     }
 
@@ -913,19 +868,15 @@ impl Slot {
         match self {
             Self::Feature(_, feature) => feature.option_set_handler(),
             Self::EventFilter(_, filter) => filter.option_set_handler(),
-            Self::Custom(..) => None,
         }
     }
 
     /// Moves the slot's reading of `change`'s series to its new set, returning whether it reads
     /// the series.
     fn rotate(&mut self, change: &SetChange) -> bool {
-        let (Self::Feature(sources, _) | Self::EventFilter(sources, _)) = self else {
-            return false;
-        };
         let mut read = false;
 
-        for source in sources {
+        for source in self.sources_mut() {
             if let Source::Options(series, members) = source
                 && *series == change.series
             {
@@ -937,17 +888,14 @@ impl Slot {
     }
 
     fn readings_mut(&mut self) -> Vec<&mut Reading> {
-        match self {
-            Self::Feature(sources, _) | Self::EventFilter(sources, _) => sources
-                .iter_mut()
-                .filter_map(|source| match source {
-                    Source::Ticks(_, reading) => Some(reading),
-                    Source::Custom(_, reading) => reading.as_mut(),
-                    Source::Bars(_) | Source::Options(..) => None,
-                })
-                .collect(),
-            Self::Custom(_, reading, _) => reading.iter_mut().collect(),
-        }
+        self.sources_mut()
+            .iter_mut()
+            .filter_map(|source| match source {
+                Source::Ticks(_, reading) => Some(reading),
+                Source::Custom(_, reading) => reading.as_mut(),
+                Source::Bars(_) | Source::Options(..) => None,
+            })
+            .collect()
     }
 
     fn roll(&mut self, roll: &Transition) {
@@ -966,21 +914,16 @@ impl Slot {
     }
 
     fn reset(&mut self) {
-        if let Some((_, indicator)) = self.indicator_mut() {
-            indicator.reset();
-        }
+        self.indicator_mut().1.reset();
     }
 
     /// The series as they appear in a feature's name and the fingerprint.
     fn series(&self) -> String {
-        match self {
-            Self::Feature(sources, _) | Self::EventFilter(sources, _) => sources
-                .iter()
-                .map(Source::series)
-                .collect::<Vec<_>>()
-                .join(", "),
-            Self::Custom(series, ..) => series.to_string(),
-        }
+        self.sources()
+            .iter()
+            .map(Source::series)
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -1069,14 +1012,14 @@ impl ActorIndicator for FeatureSet {
     fn handle_quote(&self, quote: &QuoteTick) -> anyhow::Result<()> {
         let mut slots = self.slots.borrow_mut();
         for (slot, label) in slots.iter_mut().zip(&self.labels) {
-            if let Some((sources, indicator)) = slot.indicator_mut()
-                && self.reads_ticks(
-                    sources,
-                    &NautilusDataType::QuoteTick,
-                    quote.instrument_id,
-                    quote.ts_init,
-                )
-                && let Err(e) = indicator.handle_quote(quote)
+            let (sources, indicator) = slot.indicator_mut();
+
+            if self.reads_ticks(
+                sources,
+                &NautilusDataType::QuoteTick,
+                quote.instrument_id,
+                quote.ts_init,
+            ) && let Err(e) = indicator.handle_quote(quote)
             {
                 log::error!("{label} on the quote {quote}: {e}");
             }
@@ -1086,14 +1029,14 @@ impl ActorIndicator for FeatureSet {
 
     fn handle_trade(&self, trade: &TradeTick) -> anyhow::Result<()> {
         for slot in self.slots.borrow_mut().iter_mut() {
-            if let Some((sources, indicator)) = slot.indicator_mut()
-                && self.reads_ticks(
-                    sources,
-                    &NautilusDataType::TradeTick,
-                    trade.instrument_id,
-                    trade.ts_init,
-                )
-            {
+            let (sources, indicator) = slot.indicator_mut();
+
+            if self.reads_ticks(
+                sources,
+                &NautilusDataType::TradeTick,
+                trade.instrument_id,
+                trade.ts_init,
+            ) {
                 indicator.handle_trade(trade);
             }
         }
@@ -1102,9 +1045,9 @@ impl ActorIndicator for FeatureSet {
 
     fn handle_bar(&self, bar: &Bar) -> anyhow::Result<()> {
         for slot in self.slots.borrow_mut().iter_mut() {
-            if let Some((sources, indicator)) = slot.indicator_mut()
-                && self.reads_bar(sources, bar)
-            {
+            let (sources, indicator) = slot.indicator_mut();
+
+            if self.reads_bar(sources, bar) {
                 indicator.handle_bar(bar);
             }
         }
@@ -1167,7 +1110,7 @@ impl FeatureSetBuilder {
         let table = declared.name();
         let declared_first = self.names.iter().find_map(|name| match name {
             Name::EventFilter(first) => Some(*first),
-            Name::Table(..) | Name::Given(_) => None,
+            Name::Table(..) => None,
         });
 
         if let Some(first) = declared_first {
@@ -1221,27 +1164,6 @@ impl FeatureSetBuilder {
         }
         self.width = Some(Rc::clone(width));
         self
-    }
-
-    /// Declares a raw feature, named `name`, on the custom series `series`.
-    ///
-    /// Its value is `read` applied to the latest point of its data type that the cache holds. A
-    /// series not on a root stands for itself, and no roll moves it.
-    #[must_use]
-    pub fn custom(
-        self,
-        series: &CustomSeries,
-        name: &str,
-        read: impl Fn(&CustomData) -> f64 + 'static,
-    ) -> Self {
-        self.declare(
-            Name::Given(name.to_string()),
-            Slot::Custom(
-                series.clone(),
-                series.root().map(Reading::of),
-                Box::new(read),
-            ),
-        )
     }
 
     /// Sets the version of the strategy's feature code, in the fingerprint.
@@ -1306,7 +1228,6 @@ impl FeatureSetBuilder {
                     (format!("{}:{table}", slot.series()), *level)
                 }
                 Name::Table(table, level) => ((*table).to_string(), *level),
-                Name::Given(name) => (name.clone(), None),
                 Name::EventFilter(table) => {
                     labels.push(format!("event filter of [indicators.{table}]"));
                     filtering = Some(format!(

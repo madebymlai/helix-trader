@@ -18,6 +18,7 @@ use helix_trader::{
     strategy::{
         requirements::{CustomSeries, TickSeries},
         subscriptions::Subscriptions,
+        warmup::CustomIndicator,
     },
 };
 use nautilus_common::{actor::DataActor, logging::logger::LoggerConfig, timer::TimeEvent};
@@ -185,6 +186,7 @@ impl DataActor for RollProbe {
         ));
 
         if let Subscribe::Featured(_, _, features) = &self.subscribe {
+            features.handle_custom(data);
             self.record(Got::Read(features.values()));
         }
         Ok(())
@@ -585,22 +587,15 @@ fn a_feature_over_a_roots_custom_series_reads_the_pre_then_the_post_contract() {
     let catalog = rolls::catalog();
     store_both_contracts_imbalances(catalog.path());
 
-    // Both contracts' own series beside the root's, so that the cache holds both sides
+    // Both contracts' own series beside the root's, so that each contract's imbalances come on both
+    // sides of the roll
     let custom = vec![
         imbalance_series(ROOT),
         imbalance_series(PRE),
         imbalance_series(POST),
     ];
     let backtest = backtest_of(&catalog, custom.clone());
-    let features = FeatureSet::builder()
-        .custom(&imbalance_series(ROOT), "imbalance", |data| {
-            data.data
-                .as_any()
-                .downcast_ref::<Imbalance>()
-                .map_or(f64::NAN, |imbalance| imbalance.value)
-        })
-        .build()
-        .unwrap();
+    let features = glbx::last_imbalance(&imbalance_series(ROOT));
     let roller =
         Roller::replayed(vec![]).custom_roots(custom.iter().filter_map(CustomSeries::root));
     let subscriptions = Subscriptions::new(vec![], vec![], custom);
@@ -626,9 +621,9 @@ fn a_feature_over_a_roots_custom_series_reads_the_pre_then_the_post_contract() {
                 },
                 before_roll(),
             ),
-            Got::Read(Some(vec![0.75])),
+            Got::Read(None),
             tick(imbalances(), PRE, "00:07:00"),
-            Got::Read(Some(vec![0.75])),
+            Got::Read(None),
             tick(imbalances(), POST, "00:17:00"),
             Got::Read(Some(vec![1.0])),
         ]

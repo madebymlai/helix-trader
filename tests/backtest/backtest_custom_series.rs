@@ -4,18 +4,18 @@
 //! (`lse::testing`). The rows are US10Y's for 9, 10 and 12 November 2026. Each is stamped at the
 //! end of its date, when its close is known. The backtest replays the rows in its window once
 //! known, beside IC's gold (`common::ic`). It replays them to a strategy subscribed through
-//! `strategy::subscriptions` and to a raw feature, which reads the close from the cache, where the
-//! data engine puts it before the strategy's handler runs. A config that names the identifier with
-//! other metadata fails the run, and the error names both data types.
+//! `strategy::subscriptions`, and through it to a feature of the last close (`LastValue`). A config
+//! that names the identifier with other metadata fails the run, and the error names both data types.
 
 use std::{cell::RefCell, path::Path, rc::Rc};
 
 use helix_trader::{
     backtest::Backtest,
     catalog::{NodeClient, NodeFill, missing_custom},
-    model::features::FeatureSet,
+    model::features::{FeatureSet, LastValueArgs, ReadCustom},
     strategy::{
-        Part, Series, StandardConfig, requirements::CustomSeries, subscriptions::Subscriptions,
+        Declared, Part, Series, StandardConfig, requirements::CustomSeries,
+        subscriptions::Subscriptions, warmup::CustomIndicator,
     },
     venues,
 };
@@ -294,25 +294,40 @@ impl DataActor for Featured {
         Ok(())
     }
 
-    fn on_data(&mut self, _data: &CustomData) -> anyhow::Result<()> {
+    fn on_data(&mut self, data: &CustomData) -> anyhow::Result<()> {
+        self.features.handle_custom(data);
         self.read.borrow_mut().push(self.features.values());
         Ok(())
     }
 }
 
+/// Reads the close of a row.
+struct ReadClose;
+
+impl ReadCustom for ReadClose {
+    fn read(data: &CustomData) -> anyhow::Result<f64> {
+        data.data
+            .as_any()
+            .downcast_ref::<LseRow>()
+            .and_then(|row| row.fields.get("close")?.as_f64())
+            .ok_or_else(|| anyhow::anyhow!("no close: {}", data.data_type))
+    }
+}
+
+/// The last close of its series.
+const CLOSE: Declared<LastValueArgs<ReadClose>> = Declared::new("close");
+
 #[rstest]
-fn a_raw_feature_over_a_custom_series_reads_each_replayed_row_from_the_cache() {
+fn a_feature_of_the_last_close_of_a_custom_series_reads_each_replayed_row() {
     let (_catalog, backtest) = bond_yields_backtest();
 
     let read = std::thread::spawn(move || {
         let features = FeatureSet::builder()
-            .custom(&us10y(), "close", |data| {
-                data.data
-                    .as_any()
-                    .downcast_ref::<LseRow>()
-                    .and_then(|row| row.fields["close"].as_f64())
-                    .unwrap_or(f64::NAN)
-            })
+            .feature(
+                &[Series::Custom(us10y())],
+                CLOSE,
+                &toml::from_str("close = {}").unwrap(),
+            )
             .build()
             .unwrap();
         let read = Rc::new(RefCell::new(Vec::new()));

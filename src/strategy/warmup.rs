@@ -143,14 +143,13 @@
 //!   the catalog and is written into it from outside helix (`venues::serves_custom`), and a client
 //!   would fail the request.
 //!
-//! Raw features read custom data from Nautilus' cache. The data engine puts each point it
-//! processes there, live or replayed, but not a request's response (`docs/concepts/cache.md`,
-//! "Custom data"). So the warmup adds the response's points to the cache itself, oldest first, as
-//! Nautilus' docs ask (`Cache::add_custom_data`). It skips a point no later than the latest the
-//! cache holds of its type (`Warmup::on_historical_data`). No source's live client streams a custom
-//! series yet, so a live start refuses a run reading one (`venues::streams_custom`) and no run
-//! reaches this request today. This is the warmup half of such a run, kept for when a source
-//! streams it.
+//! A live warmup leaves its custom data in Nautilus' cache, as a replay does. The data engine puts
+//! each point it processes there, live or replayed, but not a request's response, which Nautilus
+//! leaves to the requesting actor (`docs/concepts/cache.md`, "Event histories"). The warmup
+//! requests for the strategy, whose `on_historical_data` it owns (`model_data_hooks!`), so it adds
+//! the response's points to the cache itself, oldest first (`Cache::add_custom_data`): the strategy
+//! reads the same custom history from the cache live as in a backtest. It skips a point no later
+//! than the latest the cache holds of its type (`Warmup::on_historical_data`).
 //!
 //! A strategy holds a `Warmup` and delegates its hooks to it: `start` from `on_start`, the
 //! `Warmup::on_*` methods from the hooks of the same names, then `continuous_bars` on a root's
