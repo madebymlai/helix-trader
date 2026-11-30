@@ -27,7 +27,7 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
-- Changed `[model]` to share `decision`, `target`, `retrain` and `dataset`; move `window`, `calibration`, `min_rows` and `learner` to `[model.primary]`
+- Changed `[model]` to share `decision`, `target`, `retrain` and `dataset`; move `window`, `min_rows` and `learner` to `[model.primary]`
 - Changed `[model.meta]` to take a `label`; write `margin = "0.2R"` as `label = { net_r = { margin = "0.2R" } }`
 - Changed `[model] margins` to the primary's label's `margin`; write `label = { net_r = { margin = { long = "0.5R" } } }` in `[model.primary]`
 - Changed the store version to 15 and a model set to a directory per level, `primary/` and `meta/`; train again
