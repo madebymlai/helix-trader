@@ -114,15 +114,26 @@ impl LightGbmConfig {
 
 impl Learner for LightGbmConfig {
     fn fit(&self, set: &TrainingSet) -> anyhow::Result<Box<dyn Predictor>> {
+        // LightGBM takes weights as f32 alone
+        let weights: Vec<f32> = set
+            .weights()
+            .iter()
+            .map(|&weight| {
+                let w = weight as f32;
+                anyhow::ensure!(
+                    w.is_finite() && w > 0.0,
+                    "a weight of {weight} is not a positive finite f32 for LightGBM ({w})"
+                );
+                Ok(w)
+            })
+            .collect::<anyhow::Result<_>>()?;
+
         let features: Vec<f64> = set.rows().flatten().copied().collect();
 
         // LightGBM stores labels as f32
         let labels: Vec<f32> = set.labels().iter().map(|&label| label as f32).collect();
         let mut dataset =
             Dataset::from_slice(&features, &labels, i32::try_from(set.width())?, true)?;
-
-        // LightGBM takes weights as f32 alone
-        let weights: Vec<f32> = set.weights().iter().map(|&weight| weight as f32).collect();
         dataset.set_weights(&weights)?;
         Ok(Box::new(LightGbm::new(Booster::train(
             dataset,
@@ -322,5 +333,21 @@ mod tests {
             model.predict(&[0.2, 0.5, 0.7]).unwrap().to_bits()
         };
         assert_ne!(fit(1), fit(2));
+    }
+
+    #[rstest]
+    #[case::sub_f32_underflow(1e-46)]
+    #[case::f32_overflow(1e39)]
+    fn a_weight_that_loses_positivity_or_finiteness_as_f32_is_refused(#[case] weight: f64) {
+        let config = LearnerConfig::LightGbm(LightGbmConfig::builder().build());
+        let err = config
+            .fit(&halves_weighing(weight))
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.contains("f32") && err.contains(&weight.to_string()),
+            "{err}"
+        );
     }
 }

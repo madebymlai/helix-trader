@@ -47,7 +47,8 @@
 //!
 //! Otherwise the model set publishes whole (`store::ModelStore::publish`). It holds:
 //! - The primary's sides, with the pair's calibration.
-//! - Each model's baseline: the training mean of R on the rows it was fitted and calibrated on.
+//! - Each model's baseline: the uniqueness-weighted training mean of R on the rows it was fitted
+//!   and calibrated on.
 //! - A manifest that probes each model on rows of the calibration slice.
 //!
 //! The manifest is written last, and it makes the set visible.
@@ -563,13 +564,6 @@ impl Fitting {
             },
             calibrating,
         ) = (fitted, calibrating.rows);
-        let set = |rows: &[&Example]| {
-            TrainingSet::new(
-                self.feature_names.len(),
-                rows.iter().flat_map(|row| row.features.clone()).collect(),
-                rows.iter().map(|row| row.realized()).collect(),
-            )
-        };
         let fitting = TrainingSet::weighted(
             self.feature_names.len(),
             fitted.iter().flat_map(|row| row.features.clone()).collect(),
@@ -596,7 +590,7 @@ impl Fitting {
             "the meta's calibration {line:?} is not finite"
         );
         let trained: Vec<&Example> = fitted.iter().chain(&calibrating).collect();
-        let baseline = baseline(&set(&trained)?, &trained[0].features)?;
+        let baseline = baseline_of(self.feature_names.len(), &trained)?;
         let probes = spread(calibrating.len())
             .map(|i| Probe {
                 row: calibrating[i].features.clone(),
@@ -670,13 +664,6 @@ fn fit_side(
     calibrating: &[&DatasetRow],
 ) -> anyhow::Result<SideFit> {
     let width = level.feature_names.len();
-    let set = |rows: &[Example]| {
-        TrainingSet::new(
-            width,
-            rows.iter().flat_map(|row| row.features.clone()).collect(),
-            rows.iter().map(Example::realized).collect(),
-        )
-    };
     let fitting: Vec<Example> = fitted
         .rows
         .iter()
@@ -702,7 +689,8 @@ fn fit_side(
                 .map(|row| Example::of_side(row, side, &level.features)),
         )
         .collect();
-    let baseline = baseline(&set(&trained)?, &trained[0].features)?;
+    let trained_refs: Vec<&Example> = trained.iter().collect();
+    let baseline = baseline_of(width, &trained_refs)?;
     Ok(SideFit {
         side,
         saved: model.save()?,
@@ -757,15 +745,30 @@ impl<T> Weighted<T> {
     }
 }
 
-/// Returns the training mean of the labels of `set`.
+/// Returns the uniqueness-weighted training mean of the labels of `rows`.
 ///
-/// The baseline learner predicts this mean on any row, `row` say.
+/// The baseline learner predicts this mean on any row, `rows[0]` say.
 ///
 /// # Errors
 ///
-/// Returns an error if the learner fails.
-fn baseline(set: &TrainingSet, row: &[f64]) -> anyhow::Result<f64> {
-    LearnerConfig::Baseline {}.fit(set)?.predict(row)
+/// Returns an error if the training set is invalid or the learner fails.
+fn baseline_of(width: usize, rows: &[&Example]) -> anyhow::Result<f64> {
+    let spans: Vec<Span> = rows
+        .iter()
+        .map(|row| Span {
+            start: row.ts_event,
+            end: row.settled_at,
+        })
+        .collect();
+    let set = TrainingSet::weighted(
+        width,
+        rows.iter().flat_map(|row| row.features.clone()).collect(),
+        rows.iter().map(|row| row.realized()).collect(),
+        spans::uniqueness(&spans),
+    )?;
+    LearnerConfig::Baseline {}
+        .fit(&set)?
+        .predict(&rows[0].features)
 }
 
 fn spread(len: usize) -> impl Iterator<Item = usize> {
@@ -1515,6 +1518,29 @@ mod tests {
         }
     }
 
+    /// On `overlapping`, the four fit rows hold `84/48` horizons with weighted sum `41/48`, and
+    /// the two disjoint calibration rows (`-0.5R` and `1.5R`) hold 2 horizons with sum `1`. The
+    /// uniqueness-weighted baseline over both slices is `(41/48 + 48/48) / (84/48 + 96/48) =
+    /// 89/180` (whereas unweighted it would be `2/6 = 1/3`).
+    #[rstest]
+    fn a_published_sides_baseline_is_weighted_by_uniqueness_over_its_fit_and_calibration_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = at("2026-01-07T00:00:00Z");
+
+        let trained = training(dir.path(), config()).train_at(t, |_, _| Ok(overlapping()));
+
+        assert!(trained.succeeded(), "{trained:?}");
+        let model_set = model_set(dir.path(), &config(), t);
+
+        for side in Side::BOTH {
+            let baseline = side_of(&model_set, side).manifest.baseline;
+            assert!(
+                (baseline - 89.0 / 180.0).abs() < 1e-12,
+                "{side:?}: {baseline}"
+            );
+        }
+    }
+
     #[rstest]
     fn rows_of_other_features_are_a_schema_mismatch() {
         let dir = tempfile::tempdir().unwrap();
@@ -2129,6 +2155,42 @@ mod tests {
             fake.predict(&[f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0, 0.65])
                 .unwrap(),
             41.0 / 84.0,
+        );
+    }
+
+    /// Four overlapping fit examples (`84/48` horizons, weighted sum `41/48`) and one disjoint
+    /// calibration win (`1` horizon, `1.5R = 72/48`): uniqueness-weighted baseline is
+    /// `(41/48 + 72/48) / (84/48 + 48/48) = 113/132` (unweighted: `0.5`).
+    #[rstest]
+    fn a_metas_baseline_is_weighted_by_uniqueness_over_its_fit_and_calibration_rows() {
+        let example = |time, wins| {
+            Example::on(
+                &DatasetRow::of(&row_of(time, vec![f64::NAN], (wins, wins), hour())),
+                Side::Short,
+                vec![f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0, 0.65],
+            )
+        };
+        let examples = vec![
+            example("2026-01-07T08:00:00Z", true),
+            example("2026-01-07T08:15:00Z", false),
+            example("2026-01-07T08:30:00Z", false),
+            example("2026-01-07T08:45:00Z", true),
+            example("2026-01-07T13:00:00Z", true),
+        ];
+
+        let fitted = meta_fitting()
+            .fit(
+                at("2026-01-08T00:00:00Z"),
+                at("2026-01-07T00:00:00Z"),
+                examples,
+                &mut None,
+            )
+            .unwrap();
+
+        assert!(
+            (fitted.baseline - 113.0 / 132.0).abs() < 1e-12,
+            "{}",
+            fitted.baseline
         );
     }
 

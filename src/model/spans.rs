@@ -71,14 +71,27 @@ impl Display for Horizons {
     }
 }
 
+/// An endpoint of a positive-duration span in the sweep of [`uniqueness`].
+///
+/// `Close` precedes `Open` so that touching disjoint spans drop the cover to zero between them and
+/// restart the running sum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum End {
+    Close,
+    Open,
+}
+
 /// Returns the uniqueness of each of `spans`, in their order, in `(0, 1]`.
+///
+/// Every span must satisfy `span.end >= span.start`.
 ///
 /// A span of positive duration `[a, b]` has `1/(b - a)` times the integral over `[a, b)` of one
 /// over the number of spans of positive duration covering each instant, `c(t) = #{j : a_j <= t <
-/// b_j}`. A sweep of the sorted ends cuts the covered time into segments of constant `c`, and a
-/// running sum of each segment's length over its `c` gives each span's integral as a difference,
-/// in `O(n log n)`. The sum restarts at each gap in the cover, so a span alone in its time
-/// integrates its own length exactly, and its uniqueness is 1 to the bit.
+/// b_j}`. A sweep of the sorted ends, closes before opens at the same instant, cuts the covered
+/// time into segments of constant `c`, and a running sum of each segment's length over its `c`
+/// gives each span's integral as a difference, in `O(n log n)`. The sum restarts whenever the
+/// cover drops to zero, between touching disjoint spans as across gaps, so a span alone in its
+/// time integrates its own length exactly, and its uniqueness is 1 to the bit.
 ///
 /// A span of no duration at `a` has `1 / #{j : a_j <= a <= b_j}`, every span counted.
 ///
@@ -86,39 +99,54 @@ impl Display for Horizons {
 /// so each uniqueness is held to its bounds, `[1/n, 1]` of `n` spans.
 #[must_use]
 pub fn uniqueness(spans: &[Span]) -> Vec<f64> {
-    let mut ends: Vec<(u64, i64)> = spans
+    for span in spans {
+        debug_assert!(
+            span.end >= span.start,
+            "a span's end ({}) precedes its start ({})",
+            span.end,
+            span.start
+        );
+    }
+
+    let mut ends: Vec<(u64, End, usize)> = spans
         .iter()
-        .filter(|span| span.end > span.start)
-        .flat_map(|span| [(span.start.as_u64(), 1), (span.end.as_u64(), -1)])
+        .enumerate()
+        .filter(|(_, span)| span.end > span.start)
+        .flat_map(|(i, span)| {
+            [
+                (span.start.as_u64(), End::Open, i),
+                (span.end.as_u64(), End::Close, i),
+            ]
+        })
         .collect();
     ends.sort_unstable();
 
-    // The running sum at each end, before the segment it starts
-    let mut sums: Vec<(u64, f64)> = vec![];
-    let (mut covering, mut sum) = (0_i64, 0.0_f64);
-    let mut i = 0;
+    let mut start_sum = vec![0.0_f64; spans.len()];
+    let mut integral = vec![0.0_f64; spans.len()];
+    let (mut covering, mut last_time, mut sum) = (0_usize, 0_u64, 0.0_f64);
 
-    while i < ends.len() {
-        let at = ends[i].0;
-        sums.push((at, sum));
-        while i < ends.len() && ends[i].0 == at {
-            covering += ends[i].1;
-            i += 1;
+    for (time, kind, i) in ends {
+        if covering > 0 && time > last_time {
+            #[allow(clippy::cast_precision_loss, reason = "segments are far below 2^52 ns")]
+            let segment = (time - last_time) as f64 / covering as f64;
+            sum += segment;
         }
+        last_time = time;
 
-        match ends.get(i) {
-            Some(&(next, _)) if covering > 0 => {
-                #[allow(clippy::cast_precision_loss, reason = "segments are far below 2^52 ns")]
-                let segment = (next - at) as f64 / covering as f64;
-                sum += segment;
+        match kind {
+            End::Close => {
+                integral[i] = sum - start_sum[i];
+                covering -= 1;
+                if covering == 0 {
+                    sum = 0.0;
+                }
             }
-            _ => sum = 0.0,
+            End::Open => {
+                start_sum[i] = sum;
+                covering += 1;
+            }
         }
     }
-    let sum_at = |at: UnixNanos| {
-        let i = sums.partition_point(|&(time, _)| time < at.as_u64());
-        sums[i].1
-    };
 
     let mut starts: Vec<UnixNanos> = spans.iter().map(|span| span.start).collect();
     let mut settles: Vec<UnixNanos> = spans.iter().map(|span| span.end).collect();
@@ -135,14 +163,14 @@ pub fn uniqueness(spans: &[Span]) -> Vec<f64> {
     let least = 1.0 / spans.len() as f64;
     spans
         .iter()
-        .map(|span| {
+        .enumerate()
+        .map(|(i, span)| {
             #[allow(
                 clippy::cast_precision_loss,
                 reason = "counts and spans far below 2^52"
             )]
             let uniqueness = if span.end > span.start {
-                (sum_at(span.end) - sum_at(span.start))
-                    / (span.end.as_u64() - span.start.as_u64()) as f64
+                integral[i] / (span.end.as_u64() - span.start.as_u64()) as f64
             } else {
                 1.0 / covering_instant(span.start) as f64
             };
@@ -180,6 +208,33 @@ mod tests {
 
         assert_eq!(weights, [1.0, 1.0, 1.0]);
         assert_eq!(Horizons::of(&weights).as_f64(), 3.0);
+    }
+
+    /// A 1ns span touching the end of a long disjoint span shares no cover with it, so the
+    /// sweep's running sum restarts between them and both hold 1 to the bit.
+    #[rstest]
+    fn a_tiny_span_touching_a_long_disjoint_span_is_unique_to_the_bit() {
+        let weights = uniqueness(&spans(&[
+            (0, 40_000_000_000_000_000),
+            (40_000_000_000_000_000, 40_000_000_000_000_001),
+        ]));
+
+        assert_eq!(weights, [1.0, 1.0]);
+    }
+
+    /// 180 days of touching hourly spans followed by a touching 1ns span: each span stands alone
+    /// and holds 1 to the bit.
+    #[rstest]
+    fn a_tiny_span_touching_a_180_day_chain_of_hourly_spans_is_unique_to_the_bit() {
+        let hour = 3_600_000_000_000_u64;
+        let hours = 180 * 24;
+        let mut ends: Vec<(u64, u64)> = (0..hours).map(|k| (k * hour, (k + 1) * hour)).collect();
+        ends.push((hours * hour, hours * hour + 1));
+
+        let weights = uniqueness(&spans(&ends));
+
+        assert_eq!(weights[hours as usize], 1.0);
+        assert!(weights.iter().all(|&weight| weight == 1.0));
     }
 
     #[rstest]
@@ -270,5 +325,12 @@ mod tests {
         #[case] reach: bool,
     ) {
         assert_eq!(Horizons(horizons).reach(count), reach);
+    }
+
+    #[cfg(debug_assertions)]
+    #[rstest]
+    #[should_panic(expected = "precedes its start")]
+    fn an_inverted_span_is_refused_in_debug_builds() {
+        let _ = uniqueness(&spans(&[(10, 5)]));
     }
 }
