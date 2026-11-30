@@ -33,7 +33,7 @@ Released on TBD (UTC).
 - Changed `ModelConfig`, `StoredModelSet` and `ModelSet` to hold their levels in `Levels`, and replaced `MetaConfig` with `LevelConfig`; read each level there
 - Removed `MetaMargin`; a meta's margin is the `R` of its `label`'s `Margin::Single`, taken at `R::reached_by`
 - Renamed `Fits::sides`, `Reached::sides` and train's `Rows of the sides` to `primary`; match `Rows of the primary`
-- Changed the dataset version to 12, so every dataset and model store is keyed anew; build the datasets and train again
+- Changed the dataset version to 13, so every dataset and model store is keyed anew; build the datasets and train again
 - Replaced `side_names`, `side_row`, `meta_names` and `meta_row` with `LevelFeatures`'s; take a level's from `FeatureSet::level`
 - Changed `DecidingModels::decide` to take each side's payoff features and `DatasetRow::side` a level's features; read `DatasetRow::payoffs`
 - Changed `ModelHandle::decide` to take the decision timer's `TimeEvent` and decide at its scheduled time; pass it the event `on_time_event` gets
@@ -50,6 +50,7 @@ Released on TBD (UTC).
 - Changed the dataset balance of `model_ema`, `model_cross` and `model_option_flow` to 100,000 USD; build their datasets and train again
 - Changed `min_rows` to count a slice's independent horizons, its rows' sum of uniqueness; where trades overlap, lower it or lengthen the window
 - Changed `Slices` to hold a `Slice` of rows and `Horizons` for each slice, and `train` to report both; read `Slice::rows`
+- Replaced the payoff feature `entry_cost` with `spread_r` and `commission_r`, the round trip's spread and commission; build the datasets and train again
 
 ### Fixes
 
@@ -59,6 +60,7 @@ Released on TBD (UTC).
 - Fixed a staged file overlapping the catalog failing every later promotion and clean stop; it is set aside as `.feather.refused`
 - Fixed a catalog path not in UTF-8 opening the catalog at its lossy conversion; it is now refused, naming the path
 - Fixed a train weighing rows whose trades overlap as independent: each row of a fit slice is weighted by its uniqueness among the slice's
+- Fixed `entry_cost` mixing the round trip's spread with one fill's commission, so one value held different drags on a time-only target
 
 ### Internal Improvements
 

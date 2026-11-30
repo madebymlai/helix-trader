@@ -390,21 +390,26 @@ pub struct SideTarget {
 
 /// A payoff feature of a side's target (`SideTarget::payoff`), in money over the side's unit.
 ///
-/// The side enters at the ask (long) or bid (short), or at the target's price without a quote.
-/// `c(p)` is the commission on a fill of the side's size at `p` (`Commission::cost`). For a long
-/// with take profit `up` and stop `down`:
+/// The side enters at the ask (long) or bid (short), and leaves at once at the bid (long) or ask
+/// (short); without a quote, both are the target's price. `c(p)` is the commission on a fill of
+/// the side's size at `p` (`Commission::cost`). For a long with take profit `up` and stop `down`:
 ///
 /// - `TakeProfit` is the take profit's R: (up − ask − c(ask) − c(up)) / unit.
 /// - `StopLoss` is the stop's nominal loss, before any overshoot:
 ///   (ask − down + c(ask) + c(down)) / unit.
-/// - `EntryCost` is the spread plus the entry's commission: (ask − bid + c(ask)) / unit.
+/// - `SpreadCost` is the round trip's spread: (ask − bid) / unit, nought without a quote.
+/// - `CommissionCost` is the round trip's commission, entering and leaving at once:
+///   (c(ask) + c(bid)) / unit.
 ///
-/// A short mirrors them: its take profit is below, its stop is above, and it enters at the bid.
+/// A short mirrors them: its take profit is below, its stop is above, it enters at the bid and
+/// leaves at the ask. A spread and a commission move apart, with liquidity and with the price over
+/// the unit, so they are two features: one sum of both would hold different drags at one value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PayoffFeature {
     TakeProfit,
     StopLoss,
-    EntryCost,
+    SpreadCost,
+    CommissionCost,
 }
 
 /// Why a decision sets no target (`TargetSetter::at`). It displays its cause whole, for each caller
@@ -818,9 +823,10 @@ impl Target {
             Some(_) => &[
                 PayoffFeature::TakeProfit,
                 PayoffFeature::StopLoss,
-                PayoffFeature::EntryCost,
+                PayoffFeature::SpreadCost,
+                PayoffFeature::CommissionCost,
             ],
-            None => &[PayoffFeature::EntryCost],
+            None => &[PayoffFeature::SpreadCost, PayoffFeature::CommissionCost],
         }
     }
 }
@@ -832,7 +838,8 @@ impl PayoffFeature {
         match self {
             Self::TakeProfit => "take_profit_r",
             Self::StopLoss => "stop_loss_r",
-            Self::EntryCost => "entry_cost",
+            Self::SpreadCost => "spread_r",
+            Self::CommissionCost => "commission_r",
         }
     }
 }
@@ -1250,10 +1257,11 @@ impl TargetSetter {
                 let money = match feature {
                     PayoffFeature::TakeProfit => net(exit_prices().take_profit)?,
                     PayoffFeature::StopLoss => -net(exit_prices().stop_loss)?,
-                    PayoffFeature::EntryCost => {
+                    PayoffFeature::SpreadCost => {
                         let spread = quote.ask.as_decimal() - quote.bid.as_decimal();
-                        worth(instrument, quantity, spread)? + cost(entry)?
+                        worth(instrument, quantity, spread)?
                     }
+                    PayoffFeature::CommissionCost => cost(entry)? + cost(quote.exit(side))?,
                 };
                 let money = money
                     .to_f64()
@@ -1894,6 +1902,14 @@ impl EntryQuote {
         match side {
             Side::Long => self.ask,
             Side::Short => self.bid,
+        }
+    }
+
+    /// The price `side` leaves at at once: the bid for a long, the ask for a short.
+    const fn exit(&self, side: Side) -> Price {
+        match side {
+            Side::Long => self.bid,
+            Side::Short => self.ask,
         }
     }
 }

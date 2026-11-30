@@ -1563,22 +1563,27 @@ fn assert_near(got: &PerSide<Vec<f64>>, want: &PerSide<Vec<f64>>) {
 fn a_target_names_the_payoff_features_of_the_barriers_it_has() {
     assert_eq!(
         lot(wide_take_profit()).payoff_names(),
-        ["take_profit_r", "stop_loss_r", "entry_cost"]
+        ["take_profit_r", "stop_loss_r", "spread_r", "commission_r"]
     );
-    assert_eq!(lot(no_exits()).payoff_names(), ["entry_cost"]);
+    assert_eq!(lot(no_exits()).payoff_names(), ["spread_r", "commission_r"]);
 }
 
+/// Gold quoted at 4001.50/4001.70, a stop worth 300 USD on 100 ounces. The spread is 0.20 on 100
+/// ounces, 20 USD. At a rate of 0.00003, a fill at the ask costs 12.01 USD (12.0051) and one at the
+/// bid 12.00 (12.0045), 24.01 the round trip on either side; 3 USD an order is 6; 0.035 USD an
+/// ounce is 3.50 a fill, 7.
 #[rstest]
 #[case::at_a_rate(
     commission(),
-    [565.97, 334.01, 32.01],
-    [566.01, 334.01, 32.00]
+    [565.97, 334.01, 20.0, 24.01],
+    [566.01, 334.01, 20.0, 24.01]
 )]
-#[case::per_order(per_order(), [584.0, 316.0, 23.0], [584.0, 316.0, 23.0])]
+#[case::per_order(per_order(), [584.0, 316.0, 20.0, 6.0], [584.0, 316.0, 20.0, 6.0])]
+#[case::per_ounce(per_ounce(), [583.0, 317.0, 20.0, 7.0], [583.0, 317.0, 20.0, 7.0])]
 fn a_brackets_payoff_is_worked_out_by_hand_on_each_side(
     #[case] commission: Commission,
-    #[case] long: [f64; 3],
-    #[case] short: [f64; 3],
+    #[case] long: [f64; 4],
+    #[case] short: [f64; 4],
 ) {
     let payoff = payoff_quoted(wide_take_profit(), commission);
 
@@ -1591,27 +1596,57 @@ fn a_brackets_payoff_is_worked_out_by_hand_on_each_side(
     );
 }
 
+/// Gold quoted at 4001.50/4001.70, an ATR of 2 worth 300 USD on 150 ounces. The spread is 0.20 on
+/// 150 ounces, 30 USD. At a rate of 0.00003, a fill at the ask costs 18.01 USD (18.00765) and one
+/// at the bid 18.01 (18.00675), 36.02 the round trip on either side; 3 USD an order is 6; 0.035 USD
+/// an ounce is 5.25 a fill, 10.50.
 #[rstest]
-#[case::at_a_rate(commission(), 48.01, 48.01)]
-#[case::per_order(per_order(), 33.0, 33.0)]
-#[case::per_ounce(per_ounce(), 35.25, 35.25)]
-fn a_time_only_targets_entry_cost_is_over_the_worth_of_its_atr_on_each_side(
+#[case::at_a_rate(commission(), 36.02)]
+#[case::per_order(per_order(), 6.0)]
+#[case::per_ounce(per_ounce(), 10.5)]
+fn a_time_only_targets_spread_and_commission_are_over_the_worth_of_its_atr_on_each_side(
     #[case] commission: Commission,
-    #[case] long: f64,
-    #[case] short: f64,
+    #[case] round_trip: f64,
 ) {
     let payoff = payoff_quoted(no_exits(), commission);
 
+    let side = vec![30.0 / 300.0, round_trip / 300.0];
     assert_near(
         &payoff,
         &PerSide {
-            long: vec![long / 300.0],
-            short: vec![short / 300.0],
+            long: side.clone(),
+            short: side,
         },
     );
 }
 
-/// A trade of gold at 4001.60 with no quote. Both sides enter at the trade, with no spread.
+/// Gold's last bar closed at 4000.00, with no quote or trade: both sides enter and leave at the
+/// close, with no spread. 150 ounces at a rate of 0.00003 cost 18.00 USD a fill.
+#[rstest]
+#[case::at_a_rate(commission(), 36.0)]
+#[case::per_order(per_order(), 6.0)]
+#[case::per_ounce(per_ounce(), 10.5)]
+fn a_time_only_target_on_bars_alone_pays_the_round_trip_commission_at_the_close_and_no_spread(
+    #[case] commission: Commission,
+    #[case] round_trip: f64,
+) {
+    let probe = Probe::holding(Some(gold()));
+    probe.cache_rc().borrow_mut().add_bar(gold_bar()).unwrap();
+
+    let payoff = payoff_on(&probe, no_exits(), commission);
+
+    let side = vec![0.0, round_trip / 300.0];
+    assert_near(
+        &payoff,
+        &PerSide {
+            long: side.clone(),
+            short: side,
+        },
+    );
+}
+
+/// A trade of gold at 4001.60 with no quote. Both sides enter and leave at the trade, with no
+/// spread: 100 ounces at a rate of 0.00003 cost 12.00 USD (12.0048) a fill.
 #[rstest]
 fn a_bracket_on_trades_alone_reads_its_payoff_from_the_last_trade_with_no_spread() {
     let probe = Probe::holding(Some(gold()));
@@ -1634,8 +1669,8 @@ fn a_bracket_on_trades_alone_reads_its_payoff_from_the_last_trade_with_no_spread
     assert_near(
         &payoff,
         &PerSide {
-            long: vec![575.98 / 300.0, 324.0 / 300.0, 12.0 / 300.0],
-            short: vec![576.01 / 300.0, 324.01 / 300.0, 12.0 / 300.0],
+            long: vec![575.98 / 300.0, 324.0 / 300.0, 0.0, 24.0 / 300.0],
+            short: vec![576.01 / 300.0, 324.01 / 300.0, 0.0, 24.0 / 300.0],
         },
     );
 }

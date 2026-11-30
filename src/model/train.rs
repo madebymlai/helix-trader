@@ -1054,8 +1054,8 @@ mod tests {
 
     fn bracket_payoff() -> PerSide<Vec<f64>> {
         PerSide {
-            long: vec![1.4, 1.1, 0.07],
-            short: vec![1.3, 1.2, 0.08],
+            long: vec![1.4, 1.1, 0.05, 0.07],
+            short: vec![1.3, 1.2, 0.05, 0.08],
         }
     }
 
@@ -1341,7 +1341,13 @@ mod tests {
 
         assert_eq!(
             manifest.feature_names,
-            ["mid_0", "take_profit_r", "stop_loss_r", "entry_cost"]
+            [
+                "mid_0",
+                "take_profit_r",
+                "stop_loss_r",
+                "spread_r",
+                "commission_r"
+            ]
         );
         assert_eq!(
             manifest.fingerprint,
@@ -1724,21 +1730,21 @@ mod tests {
         let [(first, at_first), (second, at_second)] = probes[..] else {
             panic!("{probes:?}");
         };
-        let short_payoff = [1.3, 1.2, 0.08];
+        let short_payoff = [1.3, 1.2, 0.05, 0.08];
         assert_eq!(
-            (first[0], &first[1..4], first[4], first[6], at_first),
+            (first[0], &first[1..5], first[5], first[7], at_first),
             (0.55, &short_payoff[..], -1.0, 0.0, 0.55)
         );
-        close(first[5], 0.575);
+        close(first[6], 0.575);
         assert_eq!(
-            (second[0], &second[1..4], second[4], second[6], at_second),
+            (second[0], &second[1..5], second[5], second[7], at_second),
             (0.65, &short_payoff[..], -1.0, 0.0, 0.65)
         );
-        close(second[5], 0.725);
+        close(second[6], 0.725);
         let model = LearnerConfig::Fake {}.load(&meta.model).unwrap();
         assert_eq!(
             model
-                .predict(&[f64::NAN, 1.3, 1.2, 0.08, -1.0, 0.6, 0.0])
+                .predict(&[f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.6, 0.0])
                 .unwrap(),
             0.25
         );
@@ -1781,7 +1787,7 @@ mod tests {
         )
     }
 
-    const PAYOFF: [&str; 3] = ["take_profit_r", "stop_loss_r", "entry_cost"];
+    const PAYOFF: [&str; 4] = ["take_profit_r", "stop_loss_r", "spread_r", "commission_r"];
 
     /// The rows of each of the primary's sides: `mid_0` at a probe of the calibration slice, then
     /// `with`, then the side's payoff features.
@@ -1825,10 +1831,10 @@ mod tests {
         );
         let probes: Vec<[f64; 3]> = probe_rows(&meta)
             .iter()
-            .map(|row| [row[0], row[1], row[5]])
+            .map(|row| [row[0], row[1], row[6]])
             .collect();
         assert_eq!(probes, [[0.55, 9.0, -1.0], [0.65, 9.0, -1.0]]);
-        assert!(probe_rows(&meta).iter().all(|row| row.len() == 8));
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 9));
     }
 
     #[rstest]
@@ -1854,10 +1860,10 @@ mod tests {
         );
         let probes: Vec<[f64; 2]> = probe_rows(&meta)
             .iter()
-            .map(|row| [row[0], row[4]])
+            .map(|row| [row[0], row[5]])
             .collect();
         assert_eq!(probes, [[0.55, -1.0], [0.65, -1.0]]);
-        assert!(probe_rows(&meta).iter().all(|row| row.len() == 7));
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 8));
     }
 
     #[rstest]
@@ -2009,8 +2015,8 @@ mod tests {
         rows.into_iter()
             .map(|row| TargetRow {
                 payoff: PerSide {
-                    long: vec![0.07],
-                    short: vec![0.08],
+                    long: vec![0.05, 0.07],
+                    short: vec![0.05, 0.08],
                 },
                 outcomes: Outcomes {
                     long: at_its_time(row.outcomes.long),
@@ -2059,17 +2065,17 @@ mod tests {
         let [first, second] = probes[..] else {
             panic!("{probes:?}");
         };
-        let long_payoff = [1.4, 1.1, 0.07];
+        let long_payoff = [1.4, 1.1, 0.05, 0.07];
         assert_eq!(
-            (first[0], &first[1..4], first[4], first[6]),
+            (first[0], &first[1..5], first[5], first[7]),
             (0.55, &long_payoff[..], 1.0, 0.0)
         );
-        close(first[5], 0.575);
+        close(first[6], 0.575);
         assert_eq!(
-            (second[0], &second[1..4], second[4], second[6]),
+            (second[0], &second[1..5], second[5], second[7]),
             (0.65, &long_payoff[..], 1.0, 0.0)
         );
-        close(second[5], 0.725);
+        close(second[6], 0.725);
     }
 
     fn meta_fitting() -> Fitting {
@@ -2094,7 +2100,7 @@ mod tests {
             Example::on(
                 &DatasetRow::of(&row_of(time, vec![f64::NAN], (wins, wins), hour())),
                 Side::Short,
-                vec![f64::NAN, 1.3, 1.2, 0.08, -1.0, 0.65, 0.0],
+                vec![f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0],
             )
         };
         let examples = vec![
@@ -2116,7 +2122,7 @@ mod tests {
 
         let fake = LearnerConfig::Fake {}.load(&fitted.saved).unwrap();
         close(
-            fake.predict(&[f64::NAN, 1.3, 1.2, 0.08, -1.0, 0.65, 0.0])
+            fake.predict(&[f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0])
                 .unwrap(),
             41.0 / 84.0,
         );
@@ -2129,7 +2135,7 @@ mod tests {
             Example::on(
                 &DatasetRow::of(&row_of(time, vec![p], (true, true), hour())),
                 Side::Short,
-                vec![p, 1.3, 1.2, 0.08, -1.0, 0.65, 0.0],
+                vec![p, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0],
             )
         };
         let examples = vec![

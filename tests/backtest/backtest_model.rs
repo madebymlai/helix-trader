@@ -155,7 +155,7 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
     let primary = features().level(Level::Primary);
     let long = |row: &DatasetRow| row.side(Side::Long, &primary).features;
     let set = TrainingSet::new(
-        4,
+        5,
         fitted.iter().flat_map(long).collect(),
         fitted
             .iter()
@@ -243,7 +243,8 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     .map(DatasetRow::of)
     .collect();
 
-    // A long's row: the mid, then its take profit's R, its stop's nominal loss and its entry cost
+    // A long's row: the mid, then its take profit's R, its stop's nominal loss, its spread and its
+    // commission
     let long_rows: Vec<Vec<f64>> = rows
         .iter()
         .map(|row| {
@@ -255,10 +256,10 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     take_profits.sort_by(f64::total_cmp);
     let median = take_profits[take_profits.len() / 2];
     let set = TrainingSet::new(
-        4,
+        5,
         long_rows
             .iter()
-            .flat_map(|row| [0.0, row[1], row[2], row[3]])
+            .flat_map(|row| [0.0, row[1], row[2], row[3], row[4]])
             .collect(),
         long_rows
             .iter()

@@ -1660,7 +1660,7 @@ mod tests {
             models(Path::new("models"), &config).directory(),
             Path::new(
                 "models/STORE-001/\
-                 806e129d8588d2b4f37dfeb3d11d833efdaa28f206feaef5881d07a7ceb47465"
+                 2ad911630951b06e2d09fceec24280f2907e0f247661e0ce12582e39d7b2f460"
             )
             .join(key)
         );
@@ -1726,7 +1726,7 @@ mod tests {
         for stored in sides_of(&mut published) {
             stored.manifest.fingerprint.clone_from(&fingerprint);
             stored.manifest.feature_names.clone_from(&names);
-            let set = TrainingSet::new(2, vec![0.2, 0.0], vec![0.0]).unwrap();
+            let set = TrainingSet::new(3, vec![0.2, 0.0, 0.0], vec![0.0]).unwrap();
             stored.model = LearnerConfig::Fake {}.fit(&set).unwrap().save().unwrap();
         }
         models.publish(&published).unwrap();
@@ -1740,10 +1740,10 @@ mod tests {
         let expected = pair
             .expect(&PerSide {
                 long: SideRow {
-                    features: vec![0.4, 0.02],
+                    features: vec![0.4, 0.01, 0.02],
                 },
                 short: SideRow {
-                    features: vec![0.1, 0.02],
+                    features: vec![0.1, 0.01, 0.02],
                 },
             })
             .unwrap();

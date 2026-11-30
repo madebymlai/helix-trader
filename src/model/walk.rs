@@ -524,8 +524,8 @@ mod tests {
                 ts_init: ns,
             },
             payoff: PerSide {
-                long: vec![0.07],
-                short: vec![0.08],
+                long: vec![0.05, 0.07],
+                short: vec![0.05, 0.08],
             },
             outcomes: Outcomes {
                 long: outcome(long),
@@ -1012,8 +1012,8 @@ mod tests {
         row.outcomes.long.unit = Money::new(long, Currency::USD());
         row.outcomes.short.unit = Money::new(short, Currency::USD());
         row.payoff = PerSide {
-            long: vec![1.4, 1.1, 0.07],
-            short: vec![1.3, 1.2, 0.08],
+            long: vec![1.4, 1.1, 0.05, 0.07],
+            short: vec![1.3, 1.2, 0.05, 0.08],
         };
         row
     }

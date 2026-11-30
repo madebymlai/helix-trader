@@ -31,11 +31,11 @@ const NOON: &str = "2026-10-22T12:00:00Z";
 /// The mid, which a baseline does not read.
 const ROW: [f64; 1] = [0.7];
 
-/// Each side's payoff feature, the same.
+/// Each side's payoff features, its spread and its commission, the same.
 fn payoffs_of_one() -> PerSide<&'static [f64]> {
     PerSide {
-        long: &[0.23],
-        short: &[0.23],
+        long: &[0.03, 0.23],
+        short: &[0.03, 0.23],
     }
 }
 
@@ -266,9 +266,10 @@ fn long_of_another_fingerprint(model_set: &mut StoredModelSet) {
     model_of(model_set, Some(Side::Long)).manifest.fingerprint = "f".repeat(64);
 }
 
-/// Makes the long model three wide, though a side's rows are two wide: the mid and the entry cost.
+/// Makes the long model four wide, though a side's rows are three wide: the mid, the spread and the
+/// commission.
 fn long_of_another_width(model_set: &mut StoredModelSet) {
-    let set = TrainingSet::new(3, vec![0.5; 6], vec![r(9); 2]).unwrap();
+    let set = TrainingSet::new(4, vec![0.5; 8], vec![r(9); 2]).unwrap();
     let long = model_of(model_set, Some(Side::Long));
     long.model = LearnerConfig::Baseline {}
         .fit(&set)
@@ -315,7 +316,7 @@ fn pair_calibrated_as_one_side(model_set: &mut StoredModelSet) {
     long_of_another_fingerprint,
     "the primary's long model: its fingerprint"
 )]
-#[case::of_the_longs_width(long_of_another_width, "the primary's long model: it takes 3 features")]
+#[case::of_the_longs_width(long_of_another_width, "the primary's long model: it takes 4 features")]
 #[case::of_the_longs_probes(
     long_not_predicting_its_probes,
     "the primary's long model: it predicts"
@@ -434,7 +435,7 @@ fn a_long_only_model_never_sells() {
 }
 
 fn in_hand(tenths: usize) -> SideModel {
-    let set = TrainingSet::new(2, vec![0.5; 2], vec![r(tenths)]).unwrap();
+    let set = TrainingSet::new(3, vec![0.5; 3], vec![r(tenths)]).unwrap();
     SideModel::new(LearnerConfig::Baseline {}.fit(&set).unwrap(), r(tenths))
 }
 
@@ -622,7 +623,14 @@ fn learned_meta(config: &ModelConfig) -> StoredModel {
     for side in [1.0, -1.0] {
         for hundredths in 20..80 {
             for _ in 0..10 {
-                rows.extend([0.7, 0.23, side, 0.0, side * f64::from(hundredths) / 100.0]);
+                rows.extend([
+                    0.7,
+                    0.03,
+                    0.23,
+                    side,
+                    0.0,
+                    side * f64::from(hundredths) / 100.0,
+                ]);
                 labels.push(if side > 0.0 && hundredths >= 50 {
                     1.0
                 } else {
@@ -633,7 +641,7 @@ fn learned_meta(config: &ModelConfig) -> StoredModel {
     }
     let learner = &config.levels.meta.as_ref().unwrap().learner;
     let fitted = learner
-        .fit(&TrainingSet::new(5, rows, labels).unwrap())
+        .fit(&TrainingSet::new(6, rows, labels).unwrap())
         .unwrap();
     let mut meta = meta_baseline(&features(), config, 5);
     meta.manifest.learner = learner.clone();
@@ -788,9 +796,9 @@ fn for_the_primary_alone() -> Rc<FeatureSet> {
         .unwrap()
 }
 
-/// The long's entry cost is 0.4 and the short's 0.9. The meta predicts the first value of its
-/// row, the picked side's entry cost, which its line takes to 0.1 + 0.5 * 0.4 for the long and
-/// 0.1 + 0.5 * 0.9 for the short.
+/// The long's spread is 0.4 and the short's 0.9. The meta predicts the first value of its row, the
+/// picked side's spread, which its line takes to 0.1 + 0.5 * 0.4 for the long and 0.1 + 0.5 * 0.9
+/// for the short.
 #[rstest]
 #[case::the_long((8, 6), Side::Long, 0.3)]
 #[case::the_short((6, 8), Side::Short, 0.55)]
@@ -815,8 +823,8 @@ fn a_meta_reads_the_payoff_of_the_side_picked(
         .unwrap();
     let mut models = DecidingModels::new(&store).unwrap();
     let payoffs = PerSide {
-        long: &[0.4][..],
-        short: &[0.9][..],
+        long: &[0.4, 0.23][..],
+        short: &[0.9, 0.23][..],
     };
 
     let taken = models.decide(at(NOON), &[0.7], payoffs).unwrap().unwrap();
