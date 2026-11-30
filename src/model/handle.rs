@@ -233,8 +233,9 @@ impl Decision {
     /// last trade, else the last close. It is either a bracket with the target's exits on the
     /// instrument's ticks, or a market entry closed at the time limit (`strategy::orders`). One R
     /// is the stop's distance or, for a time-only target, the target's ATR. The trade has no
-    /// quantity: it is sized as it is sent. Its send tags the entry with `expected_r`
-    /// (`orders::entry_expected_r`), which a dataset run's trade lacks.
+    /// quantity: it is sized as it is sent. Its send tags the entry with the expected R of the
+    /// level that took it (`orders::entry_expected_r`), `meta_expected_r` with a meta, else
+    /// `expected_r`, which a dataset run's trade lacks.
     #[must_use]
     pub const fn trade(&self) -> Trade {
         self.trade
@@ -882,7 +883,7 @@ impl Deciding {
             trade: targets
                 .of(taken.side)
                 .trade(self.instrument_id, taken.side)
-                .expecting(taken.expected_r),
+                .expecting(taken.meta_expected_r.unwrap_or(taken.expected_r)),
         }))
     }
 }
@@ -1295,6 +1296,24 @@ mod tests {
                 None
             )
         );
+    }
+
+    /// `expecting` replaces a trade's expected R, so a trade already tagged with `r` is itself
+    /// expecting `r`.
+    fn tagged(trade: Trade, r: f64) -> bool {
+        trade == trade.expecting(R::new(r))
+    }
+
+    #[rstest]
+    fn a_decision_without_a_meta_tags_its_trade_with_the_primarys_expected_r() {
+        let models = tempfile::tempdir().unwrap();
+        let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
+        let handle = sides_handle(&probe, models.path(), &config(), (Some(6), None));
+        started(&handle, &mut probe);
+
+        let decision = decide_now(&handle, &mut probe).unwrap().unwrap();
+
+        assert!(tagged(decision.trade(), 0.1), "{:?}", decision.trade());
     }
 
     mod entry;
@@ -2433,6 +2452,19 @@ mod tests {
                 Some(R::new(0.25))
             )
         );
+    }
+
+    /// The meta takes the long the primary expects 0.1R of, expecting 0.25R of it itself.
+    #[rstest]
+    fn a_decision_a_meta_took_tags_its_trade_with_the_metas_expected_r() {
+        let models = tempfile::tempdir().unwrap();
+        let handle = meta_handle(models.path(), &with_meta(meta()), 8);
+        let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
+        started(&handle, &mut probe);
+
+        let decision = decide_now(&handle, &mut probe).unwrap().unwrap();
+
+        assert!(tagged(decision.trade(), 0.25), "{:?}", decision.trade());
     }
 
     #[rstest]

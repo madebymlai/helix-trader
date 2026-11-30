@@ -62,6 +62,7 @@ Released on TBD (UTC).
 - Fixed a catalog path not in UTF-8 opening the catalog at its lossy conversion; it is now refused, naming the path
 - Fixed a train weighing rows whose trades overlap as independent: each row of a fit slice is weighted by its uniqueness among the slice's
 - Fixed a filtering meta reading the primary's side call unsigned by the side picked, which its trees had to split on the side to read
+- Fixed a model entry's `EXPECTED_R:` tag holding the primary's expected R when a meta took its trade; it holds the meta's
 - Fixed `entry_cost` mixing the round trip's spread with one fill's commission, so one value held different drags on a time-only target
 
 ### Internal Improvements
