@@ -2,6 +2,10 @@
 
 Released on TBD (UTC).
 
+### Breaking Changes
+
+- Changed calibration's Horseshoe prior global scale from 1 to 2; train again
+
 ### Documentation Updates
 
 - Removed the backtest guide's advice to seed strategy randomness, which no option of helix acts on

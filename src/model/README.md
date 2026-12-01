@@ -284,9 +284,9 @@ The folds' re-based predictions, one for each row of the window, calibrate the l
 
 ### Slope calibration
 
-Each slope is fitted by least squares shrunk by its own t-statistic, scale-invariant, under a Horseshoe prior, never below nought and with no ceiling. A learner whose predictions are a fraction of the R they foresee, as a heavily regularized one's are, is thus calibrated up to that R rather than held under it.
+Each slope is fitted by least squares shrunk by its own t-statistic, scale-invariant, under a Horseshoe prior (global scale 2), never below nought and with no ceiling. A learner whose predictions are a fraction of the R they foresee, as a heavily regularized one's are, is thus calibrated up to that R rather than held under it.
 
-A pick fires where its expected R clears its margin, so it selects the slopes that came out high by chance. Shrinking each slope by how sure it is keeps that winner's curse off the picks, and a slope with no more than chance behind it shrinks toward a third of itself or to nought.
+A pick fires where its expected R clears its margin, so it selects the slopes that came out high by chance. Shrinking each slope by how sure it is keeps that winner's curse off the picks, and a slope with no more than chance behind it shrinks toward just under half of itself or to nought.
 
 The t-statistic's variance counts the overlap of the rows' trades over time, the Gram kernel of their spans (`Spans` in [`spans.rs`](spans.rs)), so rows trading over shared time count as fewer than their number. Spans overlapping so much that they count two rows or fewer fit no slope, nor does a row of full leverage.
 
