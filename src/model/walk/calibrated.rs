@@ -35,7 +35,10 @@
 //! `min_sum_hessian_in_leaf` scaled by `1 / spans` (200.0 for disjoint spans, 20.0 for 10-span
 //! overlapping ones: a 20-day window of 10-span trades holds ~153 fold horizons, so
 //! `min_sum_hessian_in_leaf = 20.0` sizes leaves to ~13% of fold horizons), trained daily on a
-//! window of 20 days, 1920 rows, each side trading from 0.05R. Each scenario scores 20 days, 1920
+//! window of 20 days, 1920 rows, each side trading from 0.05R. A regularized learner
+//! (`Learner::Regularized`) boosts 30 rounds at a learning rate of 0.01 instead, so its trees take
+//! up about a quarter of what they foresee and its predictions sit well under the R they rank: its
+//! calibration slopes come out far steeper than one. Each scenario scores 20 days, 1920
 //! rows, on each of four seeds, and pools them. The oracle trades the side of the higher expected
 //! R where it clears 0.05R, the ranking's whole worth, which no drift moves. A pick's bias is its
 //! realized R less its expected R.
@@ -106,12 +109,22 @@ const SEEDS: [u64; 4] = [1, 2, 3, 108];
 #[derive(Debug, Clone, Copy)]
 struct Stream {
     ic: f64,
+    learner: Learner,
     /// The drift of a time-only target before the scored span, and over it.
     drift: (f64, f64),
     /// The decisions each trade spans, one for trades that share no time.
     spans: i64,
     trades: Trades,
     seed: u64,
+}
+
+/// The learner each model fits.
+#[derive(Debug, Clone, Copy)]
+enum Learner {
+    /// LightGBM at its defaults.
+    Default,
+    /// LightGBM boosting 30 rounds at a learning rate of 0.01.
+    Regularized,
 }
 
 /// The target each decision opens.
@@ -221,11 +234,16 @@ fn config(stream: Stream) -> ModelConfig {
     // 20.0 (200.0 / 10) sizes leaves to ~13% of fold horizons, matching 200.0 on disjoint spans.
     #[allow(clippy::cast_precision_loss, reason = "a few decisions")]
     let min_sum_hessian_in_leaf = 200.0 / stream.spans as f64;
-    let learner = LearnerConfig::LightGbm(
-        LightGbmConfig::builder()
+    let learner = LearnerConfig::LightGbm(match stream.learner {
+        Learner::Default => LightGbmConfig::builder()
             .min_sum_hessian_in_leaf(min_sum_hessian_in_leaf)
             .build(),
-    );
+        Learner::Regularized => LightGbmConfig::builder()
+            .min_sum_hessian_in_leaf(min_sum_hessian_in_leaf)
+            .num_iterations(30)
+            .learning_rate(0.01)
+            .build(),
+    });
     let limit = quarter() * i32::try_from(stream.spans).unwrap();
     let spec = match stream.trades {
         Trades::TimeOnly | Trades::TimeOnlyAtCosts => Target::builder()
@@ -571,6 +589,7 @@ fn judge(
 const fn stream(ic: f64, drift: (f64, f64), spans: i64) -> Stream {
     Stream {
         ic,
+        learner: Learner::Default,
         drift,
         spans,
         trades: Trades::TimeOnly,
@@ -582,10 +601,19 @@ const fn stream(ic: f64, drift: (f64, f64), spans: i64) -> Stream {
 const fn opening(ic: f64, trades: Trades) -> Stream {
     Stream {
         ic,
+        learner: Learner::Default,
         drift: (0.0, 0.0),
         spans: 1,
         trades,
         seed: 0,
+    }
+}
+
+/// `stream` fitted by the regularized learner.
+const fn regularized(stream: Stream) -> Stream {
+    Stream {
+        learner: Learner::Regularized,
+        ..stream
     }
 }
 
@@ -619,7 +647,8 @@ fn pooled(stream: Stream) -> Figures {
 #[case::at_costs(opening(0.0, Trades::TimeOnlyAtCosts))]
 #[case::symmetric_bracket(opening(0.0, Trades::Bracket { take_profit: 1 }))]
 #[case::asymmetric_bracket(opening(0.0, Trades::Bracket { take_profit: 2 }))]
-#[ignore = "trains about 17,300 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+#[case::regularized(regularized(stream(0.0, (0.0, 0.0), 1)))]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
 fn on_no_edge_the_calibration_fires_on_hardly_any_row(#[case] stream: Stream) {
     let figures = pooled(stream);
 
@@ -634,13 +663,28 @@ fn on_no_edge_the_calibration_fires_on_hardly_any_row(#[case] stream: Stream) {
 #[case::strong(stream(0.2, (0.0, 0.0), 1))]
 #[case::moderate_reversing(stream(0.14, (0.5, -0.5), 1))]
 #[case::moderate_overlapping(stream(0.14, (0.0, 0.0), 10))]
-#[ignore = "trains about 17,300 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
 fn on_a_known_edge_the_picks_earn_what_they_expect(#[case] stream: Stream) {
     let figures = pooled(stream);
 
     assert!(figures.picks > 0, "{figures:?}");
     assert!(figures.realized > 0.0, "{figures:?}");
     assert!(figures.captured() > 0.3, "{figures:?}");
+    assert!(figures.bias().abs() < 0.1, "{figures:?}");
+}
+
+/// A regularized learner's predictions are a fraction of the R they foresee, so its side call's
+/// mean slope is steeper than one and a half: calibrated up to that R, its picks capture at least
+/// 60% of the oracle's profit, as the default learner's do, and realize what they expect to within
+/// 0.1R.
+#[rstest]
+#[case::moderate(regularized(stream(0.14, (0.0, 0.0), 1)))]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+fn a_regularized_learners_picks_are_calibrated_up_to_what_they_foresee(#[case] stream: Stream) {
+    let figures = pooled(stream);
+
+    assert!(figures.slopes().1 > 1.5, "{figures:?}");
+    assert!(figures.captured() > 0.6, "{figures:?}");
     assert!(figures.bias().abs() < 0.1, "{figures:?}");
 }
 
@@ -651,7 +695,7 @@ fn on_a_known_edge_the_picks_earn_what_they_expect(#[case] stream: Stream) {
 #[case::moderate_at_costs(opening(0.14, Trades::TimeOnlyAtCosts))]
 #[case::moderate_symmetric_bracket(opening(0.14, Trades::Bracket { take_profit: 1 }))]
 #[case::moderate_asymmetric_bracket(opening(0.14, Trades::Bracket { take_profit: 2 }))]
-#[ignore = "trains about 17,300 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
 fn on_a_known_edge_at_a_cost_of_its_own_the_picks_earn_what_they_expect(#[case] stream: Stream) {
     let figures = pooled(stream);
 
@@ -666,7 +710,7 @@ fn on_a_known_edge_at_a_cost_of_its_own_the_picks_earn_what_they_expect(#[case] 
 #[rstest]
 #[case::no_edge(opening(0.0, Trades::TimeOnlyAtCosts))]
 #[case::moderate(opening(0.14, Trades::TimeOnlyAtCosts))]
-#[ignore = "trains about 17,300 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
 fn at_a_cost_of_its_own_the_calibrated_level_is_the_cost(#[case] stream: Stream) {
     let figures = pooled(stream);
 

@@ -1323,11 +1323,10 @@ mod tests {
     }
 
     /// The level line on the window of `rows`, which the fake predicts out of fold as it does in:
-    /// the line `R = 5 C - 1.5`, steeper than 1.5 whatever its shrinkage, clipped to 1.5 through
-    /// the means, `0.6 - 1.5 * 0.42`.
+    /// the line `R = 5 C - 1.5`, which a fit with no noise keeps whole.
     fn assert_lines(line: Line) {
-        close(line.alpha, -0.03);
-        close(line.beta, 1.5);
+        close(line.alpha, -1.5);
+        close(line.beta, 5.0);
     }
 
     /// A side call of nought, on sides realizing alike on every row: the fake's `D` is the row's
@@ -2294,16 +2293,16 @@ mod tests {
     }
 
     /// The decisions of the 7th, for the sides as `rows` calibrate them (`assert_lines`,
-    /// `assert_no_side_call`): each expects 0.795R at 0.55 and 0.945R at 0.65, so the short, from
-    /// 0.5R, is picked alone. Each
-    /// side's R is 1.5 at 0.65 and -1 at 0.55, the line `R = 25 mid_0 - 14.75`, its mean 0.25.
+    /// `assert_no_side_call`): each expects 0.7R at 0.44 and 0.95R at 0.49, so the short, from
+    /// 0.5R, is picked alone. Each side's R is 1.5 at 0.49 and -1 at 0.44, the line
+    /// `R = 50 mid_0 - 23`, its mean 0.25.
     fn decisions_of_the_seventh() -> Vec<TargetRow> {
         let short = |time, p, wins| row_of(time, vec![p], (wins, wins), hour());
         vec![
-            short("2026-01-07T08:00:00Z", 0.65, true),
-            short("2026-01-07T10:00:00Z", 0.55, false),
-            short("2026-01-07T13:00:00Z", 0.55, false),
-            short("2026-01-07T15:00:00Z", 0.65, true),
+            short("2026-01-07T08:00:00Z", 0.49, true),
+            short("2026-01-07T10:00:00Z", 0.44, false),
+            short("2026-01-07T13:00:00Z", 0.44, false),
+            short("2026-01-07T15:00:00Z", 0.49, true),
         ]
     }
 
@@ -2338,11 +2337,11 @@ mod tests {
         *meta
     }
 
-    /// The meta's level line, calibrated on the 7th's shorts: their line clipped to 1.5, through
-    /// their means, `0.25 - 1.5 * 0.6`.
+    /// The meta's level line, calibrated on the 7th's shorts: their line `R = 50 mid_0 - 23`,
+    /// which a fit with no noise keeps whole.
     const META_LINE: Line = Line {
-        alpha: -0.65,
-        beta: 1.5,
+        alpha: -23.0,
+        beta: 50.0,
     };
 
     #[rstest]
@@ -2398,7 +2397,7 @@ mod tests {
         for ((row, prediction), (mid, level)) in
             probes
                 .into_iter()
-                .zip([(0.65, 0.945), (0.55, 0.795), (0.55, 0.795), (0.65, 0.945)])
+                .zip([(0.49, 0.95), (0.44, 0.7), (0.44, 0.7), (0.49, 0.95)])
         {
             assert_eq!(
                 (row[0], &row[1..5], row[5], row[7], prediction),
@@ -2471,7 +2470,7 @@ mod tests {
     /// The rows of the primary's models: `mid_0` of each row of its window, then `with`, then the
     /// pair's payoff features.
     fn pair_probes(with: &[f64]) -> Vec<Vec<f64>> {
-        [0.65, 0.55, 0.55, 0.65]
+        [0.49, 0.44, 0.44, 0.49]
             .map(|mid| pair_row(mid, with))
             .to_vec()
     }
@@ -2515,10 +2514,10 @@ mod tests {
         assert_eq!(
             probes,
             [
-                [0.65, 9.0, -1.0],
-                [0.55, 9.0, -1.0],
-                [0.55, 9.0, -1.0],
-                [0.65, 9.0, -1.0]
+                [0.49, 9.0, -1.0],
+                [0.44, 9.0, -1.0],
+                [0.44, 9.0, -1.0],
+                [0.49, 9.0, -1.0]
             ]
         );
         assert!(probe_rows(&meta).iter().all(|row| row.len() == 10));
@@ -2551,7 +2550,7 @@ mod tests {
             .collect();
         assert_eq!(
             probes,
-            [[0.65, -1.0], [0.55, -1.0], [0.55, -1.0], [0.65, -1.0]]
+            [[0.49, -1.0], [0.44, -1.0], [0.44, -1.0], [0.49, -1.0]]
         );
         assert!(probe_rows(&meta).iter().all(|row| row.len() == 9));
     }
@@ -2576,12 +2575,12 @@ mod tests {
         let (level, side_call, calibration) = pair_of(&model_set);
         close(calibration.level.alpha, META_LINE.alpha);
         close(calibration.level.beta, META_LINE.beta);
-        assert_no_side_call(calibration.side_call, 0.6);
+        assert_no_side_call(calibration.side_call, 0.465);
 
         for stored in [level, side_call] {
             let role = stored.manifest.role;
             let probes: Vec<f64> = stored.manifest.probes.iter().map(|p| p.row[0]).collect();
-            assert_eq!(probes, [0.65, 0.55, 0.55, 0.65], "{role:?}");
+            assert_eq!(probes, [0.49, 0.44, 0.44, 0.49], "{role:?}");
             assert_eq!(stored.manifest.out_of_fold, None, "{role:?}");
         }
         assert_eq!(
@@ -2723,9 +2722,10 @@ mod tests {
             .collect()
     }
 
-    /// At a unit of 1 a side's R on the 6th is 3 or -2, the line of `mid_0` steeper than 1.5
-    /// whatever its shrinkage, so through the means `1 - 1.5 * 0.42`: each side expects 1.195R at
-    /// 0.55 and 1.345R at 0.65 on the 7th, the short picked alone from 1R.
+    /// At a unit of 1 a side's R on the 6th is 3 or -2, of mean 1 over `mid_0` of mean 0.42, its
+    /// least-squares slope on `mid_0` `2.7 / 0.248`, about 10.89, shrunk to between a third of it
+    /// and all of it: each side expects 1.07R to 1.22R at 0.44 and 1.25R to 1.76R at 0.49 on the
+    /// 7th, the short picked alone from 1R.
     #[rstest]
     fn a_meta_model_on_a_time_only_target_learns_from_its_out_of_fold_pairs_trades() {
         let dir = tempfile::tempdir().unwrap();
@@ -2772,7 +2772,7 @@ mod tests {
         for (row, (mid, level)) in
             probes
                 .into_iter()
-                .zip([(0.65, 0.945), (0.55, 0.795), (0.55, 0.795), (0.65, 0.945)])
+                .zip([(0.49, 0.95), (0.44, 0.7), (0.44, 0.7), (0.49, 0.95)])
         {
             assert_eq!(
                 (row[0], &row[1..5], row[5], row[7]),
