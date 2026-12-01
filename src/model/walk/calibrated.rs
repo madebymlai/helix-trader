@@ -67,6 +67,18 @@
 //! figures, with the mean slopes of the level and the side call of its trains
 //! (`calibration::Ksplit`).
 //!
+//! A meta reads a feature of its own, `z`, drawn standard normal at each decision, and on one
+//! scenario five more features of noise, behind a primary of the same learner that trades both
+//! sides from any expected R (`SideMargin::Any`), so the meta's margin of 0.05R alone takes or
+//! leaves each pick. Its window is 20 days, so its stream starts 20 days earlier, for its
+//! out-of-fold pair. On a regime-conditional edge the feature `x` has its edge `ic` where `z` is
+//! above nought and none elsewhere, so the meta filters the primary's picks by regime; on noise `z`
+//! says nothing of the edge; on no edge neither feature does. The primary alone is the same
+//! primary's picks held to 0.05R. A meta's scenario asserts its bounds on each seed apart. A train
+//! whose out-of-fold pair's side call is shrunk to nought ties both sides on every decision, so its
+//! meta has no row and the train fails, as it does on no edge on some days: the model set before it
+//! keeps deciding.
+//!
 //! The scenarios take up to an hour, most of it PerpetualBooster's, so a plain `cargo test`
 //! and CI skip them: run them with `cargo test calibrated -- --ignored` when the calibration, the
 //! train or a learner's defaults change.
@@ -102,7 +114,7 @@ use crate::{
             BracketSpec, Distance, Exit, Outcome, Outcomes, PerSide, Target, TargetConfig,
             TargetRow,
         },
-        train::Training,
+        train::{self, Failure, Training},
     },
     strategy::{
         Declared, EmaArgs, IndicatorsConfig, Series, requirements::DataRequirements, risk::R,
@@ -128,6 +140,25 @@ const WINDOW_DAYS: i64 = 20;
 const SMALL_WINDOW_HOURS: i64 = 112;
 const SCORED_DAYS: i64 = 20;
 const DECISIONS_A_DAY: i64 = 96;
+
+/// The meta's feature, read by it alone.
+const REGIME: Declared<EmaArgs> = Declared::new("regime");
+
+/// The meta's features of noise, read by it alone.
+const NOISE: [Declared<EmaArgs>; 5] = [
+    Declared::new("noise_1"),
+    Declared::new("noise_2"),
+    Declared::new("noise_3"),
+    Declared::new("noise_4"),
+    Declared::new("noise_5"),
+];
+
+/// The share of the oracle's profit by which a meta filtering a regime-conditional edge by regime
+/// may capture less than the primary alone on a seed, a little past the most it fell short by over
+/// seeds 1 to 15 and 108: 0.099 at IC 0.2, 0.013 at IC 0.28 and 0.032 among features of noise.
+const SHORTFALL_WEAK: f64 = 0.12;
+const SHORTFALL_MODERATE: f64 = 0.03;
+const SHORTFALL_AMONG_NOISE: f64 = 0.05;
 
 /// The seeds each scenario is drawn on.
 const SEEDS: [u64; 4] = [1, 2, 3, 108];
@@ -169,7 +200,22 @@ struct Stream {
     window_hours: i64,
     /// Each side's cost on a time-only target at one cost, and each side's margin, in R.
     cost: f64,
+    meta: Meta,
+    /// The meta's features of noise beside `z`, each drawn standard normal at each decision.
+    meta_noise: usize,
     seed: u64,
+}
+
+/// The meta behind the primary, and what its feature `z` says of the edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Meta {
+    /// No meta: the primary trades each side from `MARGIN`.
+    None,
+    /// A regime-conditional edge: the feature `x` has its edge where `z` is above nought, and none
+    /// elsewhere.
+    RegimeConditional,
+    /// `z` says nothing of the edge.
+    Noise,
 }
 
 /// The learner each model fits.
@@ -253,8 +299,17 @@ struct Figures {
     levels: usize,
     level_error: f64,
     trains: usize,
+    /// The trains that failed, publishing nothing.
+    failed: usize,
     level_slope: f64,
     side_call_slope: f64,
+}
+
+/// The figures of the primary's picks held to `MARGIN`, and of the meta's, if the stream has one.
+#[derive(Debug, Clone, Copy)]
+struct Picks {
+    primary: Figures,
+    meta: Option<Figures>,
 }
 
 impl Figures {
@@ -268,6 +323,7 @@ impl Figures {
             levels: self.levels + other.levels,
             level_error: self.level_error + other.level_error,
             trains: self.trains + other.trains,
+            failed: self.failed + other.failed,
             level_slope: self.level_slope + other.level_slope,
             side_call_slope: self.side_call_slope + other.side_call_slope,
         }
@@ -315,9 +371,22 @@ fn quarter() -> SignedDuration {
     SignedDuration::from_mins(15)
 }
 
-fn scored() -> (Timestamp, Timestamp) {
-    let from = start() + SignedDuration::from_hours(24 * (WINDOW_DAYS + 1));
+/// The days of the stream before the scored span's eve: a window, and with a meta its window too.
+const fn history_days(stream: Stream) -> i64 {
+    match stream.meta {
+        Meta::None => WINDOW_DAYS,
+        Meta::RegimeConditional | Meta::Noise => 2 * WINDOW_DAYS,
+    }
+}
+
+fn scored(stream: Stream) -> (Timestamp, Timestamp) {
+    let from = start() + SignedDuration::from_hours(24 * (history_days(stream) + 1));
     (from, from + SignedDuration::from_hours(24 * SCORED_DAYS))
+}
+
+/// The end of the stream's rows.
+fn end(stream: Stream) -> Timestamp {
+    start() + SignedDuration::from_hours(24 * (history_days(stream) + SCORED_DAYS + 2))
 }
 
 fn config(stream: Stream) -> ModelConfig {
@@ -381,6 +450,22 @@ fn config(stream: Stream) -> ModelConfig {
             .limit(limit)
             .build(),
     };
+    let (side_margin, meta) = match stream.meta {
+        Meta::None => (SideMargin::AtLeast(R::new(stream.cost)), None),
+        Meta::RegimeConditional | Meta::Noise => (
+            SideMargin::Any,
+            Some(
+                LevelConfig::builder()
+                    .label(Label::NetR(NetR {
+                        margin: Margin::Single(R::new(stream.cost)),
+                    }))
+                    .window(SignedDuration::from_hours(24 * WINDOW_DAYS))
+                    .min_horizons(100)
+                    .learner(learner.clone())
+                    .build(),
+            ),
+        ),
+    };
     ModelConfig::builder()
         .decision(DecisionRule::Every(quarter()))
         .target(
@@ -400,15 +485,15 @@ fn config(stream: Stream) -> ModelConfig {
             primary: LevelConfig::builder()
                 .label(Label::NetR(NetR {
                     margin: Margin::PerSide(Margins {
-                        long: Some(SideMargin::AtLeast(R::new(stream.cost))),
-                        short: Some(SideMargin::AtLeast(R::new(stream.cost))),
+                        long: Some(side_margin),
+                        short: Some(side_margin),
                     }),
                 }))
                 .window(SignedDuration::from_hours(stream.window_hours))
                 .min_horizons(100)
                 .learner(learner)
                 .build(),
-            meta: None,
+            meta,
         })
         .build()
 }
@@ -417,22 +502,32 @@ fn config(stream: Stream) -> ModelConfig {
 /// stream's own.
 fn features(stream: Stream) -> Rc<FeatureSet> {
     let names = &FEATURES[..stream.features];
+    let meta_names = [
+        "regime", "noise_1", "noise_2", "noise_3", "noise_4", "noise_5",
+    ];
     let tables: IndicatorsConfig = toml::from_str(
         &names
             .iter()
+            .chain(&meta_names)
             .map(|name| format!(r#"{name} = {{ period = 1, price_type = "MID" }}"#))
             .collect::<Vec<_>>()
             .join("\n"),
     )
     .unwrap();
     let quotes = [Series::quotes(InstrumentId::from(GOLD))];
-    names
+    let builder = names
         .iter()
         .fold(FeatureSet::builder(), |builder, &name| {
             builder.feature(&quotes, Declared::<EmaArgs>::new(name), &tables)
-        })
-        .build()
-        .unwrap()
+        });
+    let builder = match stream.meta {
+        Meta::None => builder,
+        Meta::RegimeConditional | Meta::Noise => NOISE[..stream.meta_noise].iter().fold(
+            builder.feature(&quotes, REGIME.meta(), &tables),
+            |features, noise| features.feature(&quotes, noise.meta(), &tables),
+        ),
+    };
+    builder.build().unwrap()
 }
 
 fn blueprint(stream: Stream) -> ModelBlueprint {
@@ -590,13 +685,13 @@ fn expected_mid(up: f64, (lower, upper): (i64, i64)) -> f64 {
 /// The stream's rows, each with each side's expected R given its decision.
 fn rows(stream: Stream) -> Vec<(PerSide<f64>, TargetRow)> {
     let mut rng = fastrand::Rng::with_seed(stream.seed);
-    let count = DECISIONS_A_DAY * (WINDOW_DAYS + SCORED_DAYS + 2);
+    let count = DECISIONS_A_DAY * (history_days(stream) + SCORED_DAYS + 2);
     let steps: Vec<f64> = (0..count + stream.spans)
         .map(|_| noise(&mut rng, stream.noise))
         .collect();
     #[allow(clippy::cast_precision_loss, reason = "a few decisions")]
     let spread = (stream.spans as f64).sqrt();
-    let scored = UnixNanos::from(scored().0);
+    let scored = UnixNanos::from(scored(stream).0);
     let usd = Currency::USD();
     let outcome = |(r, exit): (f64, Exit), commission: f64| Outcome {
         pnl: Money::new(r * 100.0, usd),
@@ -608,6 +703,12 @@ fn rows(stream: Stream) -> Vec<(PerSide<f64>, TargetRow)> {
         .map(|i| {
             let features: Vec<f64> = (0..stream.features).map(|_| normal(&mut rng)).collect();
             let x = ranking(stream.edge, &features);
+            let z = (stream.meta != Meta::None).then(|| normal(&mut rng));
+            let meta_noise: Vec<f64> = (0..stream.meta_noise).map(|_| normal(&mut rng)).collect();
+            let ic = match (stream.meta, z) {
+                (Meta::RegimeConditional, Some(z)) if z <= 0.0 => 0.0,
+                _ => stream.ic,
+            };
             let at = start() + quarter() * i32::try_from(i).unwrap();
             let ns = UnixNanos::from(at);
             let i = usize::try_from(i).unwrap();
@@ -618,22 +719,19 @@ fn rows(stream: Stream) -> Vec<(PerSide<f64>, TargetRow)> {
             } else {
                 stream.drift.1
             };
-            let m = stream
-                .ic
-                .mul_add(x, (1.0 - stream.ic.powi(2)).sqrt() * noise)
-                + drift;
+            let m = ic.mul_add(x, (1.0 - ic.powi(2)).sqrt() * noise) + drift;
             let drawn = match stream.trades {
-                Trades::TimeOnly => time_only(stream.ic * x, m, 0.0, stream.cost),
+                Trades::TimeOnly => time_only(ic * x, m, 0.0, stream.cost),
                 Trades::TimeOnlyAtCosts => {
                     let spread = WIDEST_SPREAD * rng.f64();
-                    time_only(stream.ic * x, m, spread, commission(&mut rng))
+                    time_only(ic * x, m, spread, commission(&mut rng))
                 }
-                Trades::Bracket { take_profit } => bracket(&mut rng, stream.ic, x, take_profit),
+                Trades::Bracket { take_profit } => bracket(&mut rng, ic, x, take_profit),
             };
             let row = TargetRow {
                 decision: FeatureRow {
                     strategy_id: StrategyId::from(STRATEGY),
-                    features,
+                    features: features.into_iter().chain(z).chain(meta_noise).collect(),
                     ts_event: ns,
                     ts_init: ns,
                 },
@@ -654,70 +752,92 @@ fn rows(stream: Stream) -> Vec<(PerSide<f64>, TargetRow)> {
 
 /// Trains the stream's strategy on each day of the scored span and returns its picks' figures
 /// there.
-fn figures(stream: Stream) -> Figures {
+fn figures(stream: Stream) -> Picks {
     let dir = tempfile::tempdir().unwrap();
     let (catalog, models) = (dir.path().join("catalog"), dir.path().join("models"));
     std::fs::create_dir_all(&catalog).unwrap();
     let rows = rows(stream);
     let target_rows: Vec<TargetRow> = rows.iter().map(|(_, row)| row.clone()).collect();
     let blueprint = blueprint(stream);
-    let end = start() + SignedDuration::from_hours(24 * (WINDOW_DAYS + SCORED_DAYS + 2));
     blueprint
         .dataset(&catalog)
         .unwrap()
-        .write(&target_rows, start(), end)
+        .write(&target_rows, start(), end(stream))
         .unwrap();
-    let (from, to) = scored();
-    let calibrations = train(
+    let (from, to) = scored(stream);
+    let (calibrations, failed) = train(
         &blueprint.training(&catalog, &models).unwrap(),
         &blueprint,
         &models,
-        (from, to),
+        stream,
     );
     let walk = blueprint.walk_forward(&catalog, &models).unwrap();
-    Figures {
-        trains: calibrations.len(),
-        level_slope: calibrations.iter().map(|ksplit| ksplit.level.beta).sum(),
-        side_call_slope: calibrations
-            .iter()
-            .map(|ksplit| ksplit.side_call.beta)
-            .sum(),
-        ..judge(&walk, &rows, (from, to), stream.cost)
+    let picks = judge(&walk, &rows, (from, to), stream.cost);
+    Picks {
+        primary: Figures {
+            trains: calibrations.len(),
+            failed,
+            level_slope: calibrations.iter().map(|ksplit| ksplit.level.beta).sum(),
+            side_call_slope: calibrations
+                .iter()
+                .map(|ksplit| ksplit.side_call.beta)
+                .sum(),
+            ..picks.primary
+        },
+        ..picks
     }
 }
 
-/// Trains at each retrain time of the span and returns the calibration each train published.
+/// Trains at each retrain time of the stream's scored span and returns the calibration each train
+/// published, beside the count of the trains that failed. A train of a stream with no meta fails
+/// none. A train of a stream with a meta fails only where its out-of-fold pair ties both sides on
+/// every decision of the meta's window, its side call shrunk to nought, so the meta has no row.
 fn train(
     training: &Training,
     blueprint: &ModelBlueprint,
     models: &std::path::Path,
-    (from, to): (Timestamp, Timestamp),
-) -> Vec<Ksplit> {
+    stream: Stream,
+) -> (Vec<Ksplit>, usize) {
     let store = blueprint.model_store(models).unwrap();
-    training
-        .retrain_times(from, to)
-        .unwrap()
-        .into_iter()
-        .map(|at| {
-            let trained =
-                training.train_at(at, |_, _| anyhow::bail!("the dataset holds every day"));
-            assert!(trained.succeeded(), "{at}: {trained:?}");
-            let StoredLevel::Orthogonal { calibration, .. } =
-                store.read(at).unwrap().levels.primary
-            else {
-                panic!("{at}: a primary trading both sides holds an orthogonal pair");
+    let (from, to) = scored(stream);
+    let (mut calibrations, mut failed) = (vec![], 0);
+
+    for at in training.retrain_times(from, to).unwrap() {
+        let trained = training.train_at(at, |_, _| anyhow::bail!("the dataset holds every day"));
+        if let train::Outcome::Failed(failure) = &trained.outcome {
+            assert_ne!(stream.meta, Meta::None, "{at}: {trained:?}");
+            let Failure::Error(why) = failure else {
+                panic!("{at}: {trained:?}");
             };
-            calibration
-        })
-        .collect()
+            assert!(
+                why.contains("fitting the meta model") && why.contains("no row in the window"),
+                "{at}: {why}"
+            );
+            assert_eq!(
+                trained.reached.meta.map(|rows| rows.window.rows),
+                Some(0),
+                "{at}: {trained:?}"
+            );
+            failed += 1;
+            continue;
+        }
+        let StoredLevel::Orthogonal { calibration, .. } = store.read(at).unwrap().levels.primary
+        else {
+            panic!("{at}: a primary trading both sides holds an orthogonal pair");
+        };
+        calibrations.push(calibration);
+    }
+    (calibrations, failed)
 }
 
+/// The figures of the picks over `[from, to)`: the primary's, held to `MARGIN`, and the meta's,
+/// those its margin takes, if the stream has one.
 fn judge(
     walk: &WalkForward,
     rows: &[(PerSide<f64>, TargetRow)],
     (from, to): (Timestamp, Timestamp),
     margin: f64,
-) -> Figures {
+) -> Picks {
     let mut scored = walk.dataset.read(from, to).unwrap();
     scored.retain(|row| row.ts_event < UnixNanos::from(to));
     let judged = walk.judged(&scored).unwrap();
@@ -739,12 +859,18 @@ fn judge(
             f64::midpoint(long.expected, short.expected) - f64::midpoint(truth.long, truth.short)
         })
         .collect();
-    let picks: Vec<(f64, f64)> = [long, short]
+    let primary: Vec<(f64, f64)> = [long, short]
         .into_iter()
         .flatten()
-        .filter(|judged| judged.taken)
+        .filter(|judged| judged.taken && judged.expected >= margin)
         .map(|judged| (judged.trade.realized(), judged.expected))
         .collect();
+    let meta: Option<Vec<(f64, f64)>> = judged.meta.map(|meta| {
+        meta.into_iter()
+            .filter(|judged| judged.taken)
+            .map(|judged| (judged.trade.realized(), judged.expected))
+            .collect()
+    });
     let r = |outcome: &Outcome| outcome.pnl.as_f64() / outcome.unit.as_f64();
     let oracle: f64 = in_span
         .values()
@@ -756,15 +882,21 @@ fn judge(
             }
         })
         .sum();
-    Figures {
+    let of = |picks: &[(f64, f64)]| Figures {
         rows: scored.len(),
         picks: picks.len(),
         realized: picks.iter().map(|pick| pick.0).sum(),
         expected: picks.iter().map(|pick| pick.1).sum(),
         oracle,
-        levels: level_errors.len(),
-        level_error: level_errors.iter().map(|gap| gap.powi(2)).sum(),
         ..Figures::default()
+    };
+    Picks {
+        primary: Figures {
+            levels: level_errors.len(),
+            level_error: level_errors.iter().map(|gap| gap.powi(2)).sum(),
+            ..of(&primary)
+        },
+        meta: meta.as_deref().map(of),
     }
 }
 
@@ -780,6 +912,8 @@ const fn stream(ic: f64, drift: (f64, f64), spans: i64) -> Stream {
         noise: Noise::Normal,
         window_hours: 24 * WINDOW_DAYS,
         cost: COST,
+        meta: Meta::None,
+        meta_noise: 0,
         seed: 0,
     }
 }
@@ -844,6 +978,21 @@ const fn learned(stream: Stream, learner: Learner) -> Stream {
     Stream { learner, ..stream }
 }
 
+/// A disjoint time-only stream of no drift behind a meta of `meta`.
+const fn behind(ic: f64, meta: Meta) -> Stream {
+    Stream {
+        meta,
+        ..opening(ic, Trades::TimeOnly)
+    }
+}
+
+/// `stream` with `meta_noise` features of noise beside the meta's `z`.
+const fn among_noise(stream: Stream, meta_noise: usize) -> Stream {
+    Stream {
+        meta_noise,
+        ..stream
+    }
+}
 /// `stream` fitted by LightGBM boosting `rounds` rounds at `learning_rate`.
 const fn regularized(stream: Stream, rounds: u32, learning_rate: f64) -> Stream {
     learned(
@@ -869,11 +1018,12 @@ const fn ridge_huber(stream: Stream, delta: f64) -> Stream {
     learned(stream, Learner::Ridge(RidgeObjective::Huber { delta }))
 }
 
-/// The figures of `stream` on each of `SEEDS`, pooled, printed as `--nocapture` shows them.
+/// The figures of `stream`'s primary on each of `SEEDS`, pooled, printed as `--nocapture` shows
+/// them.
 fn pooled(stream: Stream) -> Figures {
     let pooled = SEEDS
         .into_iter()
-        .map(|seed| figures(Stream { seed, ..stream }))
+        .map(|seed| figures(Stream { seed, ..stream }).primary)
         .fold(Figures::default(), Figures::plus);
     let (level_slope, side_call_slope) = pooled.slopes();
     println!(
@@ -885,6 +1035,28 @@ fn pooled(stream: Stream) -> Figures {
         pooled.level_rmse(),
     );
     pooled
+}
+
+/// The figures of `stream` behind a meta on each of `SEEDS` apart, its seed, the primary alone's
+/// and the meta's, each printed as `--nocapture` shows them.
+fn each_seed(stream: Stream) -> Vec<(u64, Figures, Figures)> {
+    SEEDS
+        .into_iter()
+        .map(|seed| {
+            let Picks { primary, meta } = figures(Stream { seed, ..stream });
+            let meta = meta.unwrap();
+            println!(
+                "{stream:?} on seed {seed}: the primary alone realized {:.4}R a pick, captured \
+                 {:.3}; the meta {meta:?}, realized {:.4}R a pick, bias {:.4}R, captured {:.3}",
+                primary.realized_r(),
+                primary.captured(),
+                meta.realized_r(),
+                meta.bias(),
+                meta.captured(),
+            );
+            (seed, primary, meta)
+        })
+        .collect()
 }
 
 /// A pick realizes the level on average while expecting at least its margin, so no calibration
@@ -1098,4 +1270,74 @@ fn on_an_edge_the_default_learner_barely_finds_the_picks_lose_little(#[case] str
     let figures = pooled(stream);
 
     assert!(figures.captured() > -0.3, "{figures:?}");
+}
+
+/// On a regime-conditional edge the meta filters the primary's picks by regime, its feature `z`
+/// alone or among five features of noise. Its picks capture on each seed what the primary alone's
+/// do, less at most `shortfall` of the oracle's profit, and on a moderate edge they earn more a
+/// pick than the primary alone's on each seed. Pooled over seeds 1 to 15 and 108 the meta captures
+/// more than the primary alone in each scenario.
+#[rstest]
+#[case::weak(behind(0.2, Meta::RegimeConditional), SHORTFALL_WEAK, false)]
+#[case::moderate(behind(0.28, Meta::RegimeConditional), SHORTFALL_MODERATE, true)]
+#[case::weak_among_noise(
+    among_noise(behind(0.2, Meta::RegimeConditional), 5),
+    SHORTFALL_AMONG_NOISE,
+    false
+)]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+fn on_a_regime_conditional_edge_the_meta_filtering_by_regime_keeps_the_primary_alones_capture(
+    #[case] stream: Stream,
+    #[case] shortfall: f64,
+    #[case] more_a_pick: bool,
+) {
+    for (seed, primary, meta) in each_seed(stream) {
+        assert_eq!(primary.failed, 0, "seed {seed}: {primary:?}");
+        assert!(
+            meta.captured() > primary.captured() - shortfall,
+            "seed {seed}: {meta:?}"
+        );
+        assert!(
+            !more_a_pick || meta.realized_r() > primary.realized_r(),
+            "seed {seed}: {meta:?}"
+        );
+    }
+}
+
+/// Where the meta's feature is noise, the meta does the primary alone's picks no material harm: on
+/// each seed they capture what the primary alone's do, less at most 0.3 of the oracle's profit,
+/// and earn as much a pick, less at most 0.08R, a little past the most it fell short by over seeds
+/// 1 to 15 and 108, its captured share swinging by about 0.1 from seed to seed either way.
+#[rstest]
+#[case::weak(behind(0.12, Meta::Noise))]
+#[case::moderate(behind(0.14, Meta::Noise))]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+fn on_noise_of_the_metas_feature_the_meta_does_the_primary_alones_picks_no_material_harm(
+    #[case] stream: Stream,
+) {
+    for (seed, primary, meta) in each_seed(stream) {
+        assert_eq!(primary.failed, 0, "seed {seed}: {primary:?}");
+        assert!(
+            meta.captured() > primary.captured() - 0.3,
+            "seed {seed}: {meta:?}"
+        );
+        assert!(
+            meta.realized_r() > primary.realized_r() - 0.08,
+            "seed {seed}: {meta:?}"
+        );
+    }
+}
+
+/// Where neither feature has an edge, the meta's picks are false ones: pooled over seeds 1 to 15
+/// and 108 they come to about a seventh of a percent of the rows, as a meta regressing the pick's R
+/// directly picks, and on each seed to at most 2% of its rows, 1.46% at the most. Any meta adding a
+/// term of its own to the primary's `E'` lifts a few of its picks over the margin, so it picks more
+/// than the primary alone.
+#[rstest]
+#[case::null(behind(0.0, Meta::Noise))]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+fn on_no_edge_the_metas_false_picks_stay_under_two_percent_of_the_rows(#[case] stream: Stream) {
+    for (seed, _, meta) in each_seed(stream) {
+        assert!(meta.picks * 50 <= meta.rows, "seed {seed}: {meta:?}");
+    }
 }

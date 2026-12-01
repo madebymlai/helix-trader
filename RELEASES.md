@@ -103,6 +103,7 @@ Released on TBD (UTC).
 - Added synthetic calibration scenarios of a regularized LightGBM of 30 rounds, at a learning rate of 0.01 on an edge and of 0.001 on none
 - Added synthetic calibration scenarios of a weak edge over 10 features, a small window, tail and fat-tailed edges, a tight margin, Huber and PerpetualBooster
 - Added synthetic calibration scenarios of Ridge on fifteen features: a weak linear edge under normal and fat-tailed noise, Huber's loss on the latter, and none
+- Added synthetic scenarios of a meta behind a primary of `"any"`: a regime-conditional edge, a meta feature of noise, and no edge
 
 ### Documentation Updates
 
