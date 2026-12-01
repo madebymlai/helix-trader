@@ -34,7 +34,7 @@ Released on TBD (UTC).
 - Changed `[model]` to share `decision`, `target`, `retrain` and `dataset`; move `window`, `min_horizons` (was `min_rows`) and `learner` to `[model.primary]`
 - Changed `[model.meta]` to take a `label`; write `margin = "0.2R"` as `label = { net_r = { margin = "0.2R" } }`
 - Changed `[model] margins` to the primary's label's `margin`; write `label = { net_r = { margin = { long = "0.5R" } } }` in `[model.primary]`
-- Changed the store version to 16 and a model set to a directory per level, `primary/` and `meta/`; train again
+- Changed the store version to 17 and a model set to a directory per level, `primary/` and `meta/`; train again
 - Changed `ModelConfig`, `StoredModelSet` and `ModelSet` to hold their levels in `Levels`, and replaced `MetaConfig` with `LevelConfig`; read each level there
 - Removed `MetaMargin`; a meta's margin is the `R` of its `label`'s `Margin::Single`, taken at `R::reached_by`
 - Renamed `Fits::sides`, `Reached::sides` and train's `Rows of the sides` to `primary`; match `Rows of the primary`
@@ -77,6 +77,7 @@ Released on TBD (UTC).
 - Fixed a filtering meta reading the primary's side call unsigned by the side picked, which its trees had to split on the side to read
 - Fixed a model entry's `EXPECTED_R:` tag holding the primary's expected R when a meta took its trade; it holds the meta's
 - Fixed `entry_cost` mixing the round trip's spread with one fill's commission, so one value held different drags on a time-only target
+- Fixed a calibration slope clipped at 1.5, which held a regularized learner's expected R under what its predictions foresee
 
 ### Internal Improvements
 
@@ -89,6 +90,7 @@ Released on TBD (UTC).
 - Changed the Rust formatting check to `nautilus_engineering`'s `check-rust-formatting`, over whole files and module declaration order
 - Changed the gated option series fill test to count each contract once, beside the definition recording its window's day as asked
 - Added synthetic calibration scenarios at a cost drawn per decision and on 1R and 2R brackets, and the calibrated level's error against the true level
+- Added synthetic calibration scenarios of a regularized LightGBM of 30 rounds, at a learning rate of 0.01 on an edge and of 0.001 on none
 
 ### Documentation Updates
 

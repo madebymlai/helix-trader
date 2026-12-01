@@ -20,17 +20,16 @@
 //! chance; shrinking each by its own t-statistic keeps that winner's curse off the picks. The
 //! t-statistic is scale-invariant, its variance a heteroskedasticity-consistent (HC2) sandwich
 //! over the rows' overlapping spans (`spans::Spans::gram_meat_and_neff`), and the shrinkage the
-//! posterior mean under a Horseshoe prior (`horseshoe_weight`). Each slope is at most 1.5 and never
-//! below nought: a part that ranks the rows the wrong way shows no signal.
+//! posterior mean under a Horseshoe prior (`horseshoe_weight`). Each slope is never below nought: a
+//! part that ranks the rows the wrong way shows no signal. It has no ceiling, so predictions scaled
+//! by any factor calibrate to what the unscaled ones do: a learner whose predictions are a fraction
+//! of the R they foresee, as a heavily regularized one's are, is calibrated up to it.
 //!
 //! Nautilus has no calibration.
 
 use serde::{Deserialize, Serialize};
 
 use super::{spans::Spans, targets::Side};
-
-/// The largest slope.
-const STEEPEST: f64 = 1.5;
 
 /// A row of at least this leverage fits its own residual, so the slope's variance is unknown.
 const FULL_LEVERAGE: f64 = 1.0 - 1e-12;
@@ -93,7 +92,7 @@ impl Line {
 pub struct CenteredSlope {
     /// The mean of the predictions it was fitted on.
     pub center: f64,
-    /// The shrunk slope, in `[0, 1.5]`.
+    /// The shrunk slope, at least nought.
     pub beta: f64,
 }
 
@@ -178,12 +177,11 @@ fn fit_rows(
 }
 
 /// Returns the means of `x` and `y` and the least-squares slope of `y` on `x`, shrunk by its
-/// t-statistic and clipped to at most 1.5, as `(x mean, slope, y mean)`. Row `i` spans `spans`'
-/// span `i`.
+/// t-statistic, as `(x mean, slope, y mean)`. Row `i` spans `spans`' span `i`.
 ///
 /// The slope is nought where it is not positive or cannot be judged:
 /// - An `x` that never varies, to the bit.
-/// - A covariance not above nought, or a sum that is not finite.
+/// - A covariance not above nought, or a sum or the shrunk slope that is not finite.
 /// - A row of full leverage, which fits its own residual, as each of two rows does.
 /// - Spans overlapping so much that they count two rows or fewer (`EffectiveCount`).
 /// - Residuals that are not nought but whose variance comes to nought.
@@ -240,10 +238,11 @@ fn fit_shrunk_slope(x: &[f64], y: &[f64], spans: &Spans) -> (f64, f64, f64) {
         horseshoe_weight(t2)
     };
 
-    if !weight.is_finite() {
+    let beta = weight * ols;
+    if !beta.is_finite() {
         return none;
     }
-    (x_mean, (weight * ols).min(STEEPEST), y_mean)
+    (x_mean, beta, y_mean)
 }
 
 /// The Horseshoe's posterior share of a slope of t-statistic `t^2`, at a global scale of 1 and a
@@ -461,7 +460,7 @@ mod tests {
 
     /// A near-noiseless line of slope 0.1 at `1e80`, whose relative residual variance (~`7.5e-27`)
     /// exceeds `NOISELESS` (`1e-30`) so it takes the Horseshoe branch, stays at 0.1 rather than
-    /// overflowing `s_xy^2` into `NaN.min(1.5) == 1.5`.
+    /// overflowing `s_xy^2` into a weight that is not finite, which would fit no slope.
     #[rstest]
     fn a_near_noiseless_line_at_large_scale_keeps_its_slope() {
         let scale = 1e80;
@@ -478,6 +477,44 @@ mod tests {
         let line = Line::fit(&xs, &ys, &disjoint(40)).unwrap();
 
         near(line.beta, 0.1);
+    }
+
+    /// Predictions scaled by `k` calibrate to what the unscaled ones do: the line and the centered
+    /// slope of `noisy_line(8.0)`, worked in `a_slope_shrinks_by_its_t_statistic_over_its_rows_spans`,
+    /// at each of its predictions, the slope over the scaled predictions `0.441 / k`, steeper than
+    /// one and a half where `k` is below 0.29.
+    #[rstest]
+    #[case::ten_thousandth(1e-4)]
+    #[case::tenth(0.1)]
+    #[case::ten_thousandfold(1e4)]
+    fn scaled_predictions_calibrate_to_what_the_unscaled_ones_do(#[case] k: f64) {
+        let (beta, alpha): (f64, f64) = (0.441_101_450_010_888_63, 1.148_521_724_787_671_6);
+        let (xs, ys) = noisy_line(8.0);
+        let scaled: Vec<f64> = xs.iter().map(|x| x * k).collect();
+
+        let line = Line::fit(&scaled, &ys, &disjoint(40)).unwrap();
+        let slope = CenteredSlope::fit(&scaled, &ys, &disjoint(40)).unwrap();
+
+        for (x, at) in xs.iter().zip(&scaled) {
+            near(line.apply(*at), beta.mul_add(*x, alpha));
+            near(slope.apply(*at), beta * (x - 19.5));
+        }
+    }
+
+    /// Predictions spread `1e-160` apart against R of `1e150` have a least-squares slope past the
+    /// largest float, `S_xy / S_xx` about `1e-10 / 1e-320`, which fits no slope: the line is the
+    /// mean R and the centered slope nought.
+    #[rstest]
+    fn a_least_squares_slope_past_the_largest_float_fits_no_slope() {
+        let xs = [0.0, 1e-160, 2e-160, 3e-160, 4e-160, 5e-160];
+        let ys = [0.0, 2e150, 1e150, 4e150, 3e150, 5e150];
+
+        let line = Line::fit(&xs, &ys, &disjoint(6)).unwrap();
+        let slope = CenteredSlope::fit(&xs, &ys, &disjoint(6)).unwrap();
+
+        assert_eq!(line.beta, 0.0);
+        assert_eq!(line.alpha, 2.5e150);
+        assert_eq!(slope.beta, 0.0);
     }
 
     /// A row of `x` 1 among noughts has a leverage of 1: `1/n + (1 - 1/n)^2 / ((n - 1)/n)`.
@@ -613,13 +650,12 @@ mod tests {
         near(trending.apply(0.6 + lean), flat.apply(0.6));
     }
 
-    /// The line through the means, 1.5 and 1: a noiseless `R = 0.25 + 0.5 x` keeps both, `2 x + 1`
-    /// over `x` of mean 3 is clipped to 1.5 through `7 - 1.5 * 3`, and R falling as `x` rises fits
-    /// the mean R 0.4. The shrunk slope of `noisy_line(8.0)` is the one worked in
-    /// `a_slope_shrinks_by_its_t_statistic_over_its_rows_spans`.
+    /// The line through the means: a noiseless `R = 0.25 + 0.5 x` keeps both, as does a steep
+    /// `R = 1 + 2 x`, and R falling as `x` rises fits the mean R 0.4. The shrunk slope of
+    /// `noisy_line(8.0)` is the one worked in `a_slope_shrinks_by_its_t_statistic_over_its_rows_spans`.
     #[rstest]
     #[case::noiseless(&[0.0, 1.0, 2.0, 3.0], &[0.25, 0.75, 1.25, 1.75], 0.25, 0.5)]
-    #[case::clipped(&[0.0, 2.0, 4.0, 6.0], &[1.0, 5.0, 9.0, 13.0], 2.5, 1.5)]
+    #[case::steep(&[0.0, 2.0, 4.0, 6.0], &[1.0, 5.0, 9.0, 13.0], 1.0, 2.0)]
     #[case::the_wrong_way(&[0.0, 1.0, 2.0, 3.0], &[0.9, 0.4, 0.5, -0.2], 0.4, 0.0)]
     #[case::shrunk(
         &noisy_line(8.0).0,
