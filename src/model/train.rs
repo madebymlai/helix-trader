@@ -59,6 +59,8 @@
 //! (`walk::WalkForward::scores`). A train fails, and publishes nothing, when:
 //! - A fold's training set holds fewer independent horizons (`spans::Horizons`) than the level's
 //!   minimum (`LevelConfig::min_horizons`).
+//! - A level's learner refuses a training set, as Ridge refuses a window holding an infinite
+//!   feature (`learner::LearnerConfig::fit`).
 //! - A model predicts no finite number on a row of its window, or a calibration is no finite
 //!   number.
 //! - A model reloaded from what it saved does not predict its probes as fitted. A reader makes this
@@ -1033,7 +1035,7 @@ mod tests {
             features::FeatureSet,
             learner::{
                 LearnerConfig, LightGbmConfig, LightGbmObjective, PerpetualConfig,
-                PerpetualObjective,
+                PerpetualObjective, RidgeConfig,
             },
             schedule::Retrain,
             store::{LoadedLevel, ModelStore},
@@ -1841,6 +1843,7 @@ mod tests {
             .objective(PerpetualObjective::HuberLoss { delta: 2.0 })
             .build()
     ))]
+    #[case::ridge(LearnerConfig::Ridge(RidgeConfig::builder().build()))]
     #[case::baseline(LearnerConfig::Baseline {})]
     fn a_constant_mean_r_trains_each_learners_level_model_to_it_with_no_slope(
         #[case] learner: LearnerConfig,

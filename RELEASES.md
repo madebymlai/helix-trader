@@ -33,6 +33,7 @@ Released on TBD (UTC).
 - Added an opt-in Huber `objective` to LightGBM (`huber`) and PerpetualBooster (`huber_loss`); squared loss stays the default
 - Added load-time checks of PerpetualBooster's `memory_limit`, `budget`, `iteration_limit` and `objective`, and of any learner's at `LearnerConfig::fit`
 - Added an average bag's rows and horizons to the LightGBM warnings of a level that cannot split, while it bags
+- Added the `ridge` learner, `learner = { kind = "ridge", lambda = 1.0 }`: a penalized line on standardized features, on squared error or Huber's loss
 
 ### Breaking Changes
 
@@ -99,6 +100,7 @@ Released on TBD (UTC).
 - Added synthetic calibration scenarios at a cost drawn per decision and on 1R and 2R brackets, and the calibrated level's error against the true level
 - Added synthetic calibration scenarios of a regularized LightGBM of 30 rounds, at a learning rate of 0.01 on an edge and of 0.001 on none
 - Added synthetic calibration scenarios of a weak edge over 10 features, a small window, tail and fat-tailed edges, a tight margin, Huber and PerpetualBooster
+- Added synthetic calibration scenarios of Ridge on fifteen features: a weak linear edge under normal and fat-tailed noise, Huber's loss on the latter, and none
 
 ### Documentation Updates
 
