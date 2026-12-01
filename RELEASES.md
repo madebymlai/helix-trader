@@ -1,3 +1,9 @@
+# Helix Trader 0.4.0
+
+Released on TBD (UTC).
+
+---
+
 # Helix Trader 0.3.0
 
 Released on 2026-12-01 (UTC).
