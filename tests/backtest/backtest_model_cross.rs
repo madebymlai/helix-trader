@@ -71,7 +71,7 @@ const CONFIG: &str = r#"
     [model.primary]
     window = "46h"
     label = { net_r = { margin = { long = "-1e9R" } } }
-    min_rows = 1
+    min_horizons = 1
     learner = { kind = "fake" }
 "#;
 
@@ -193,7 +193,7 @@ fn the_dataset_has_rows_only_at_the_grid_ticks_after_a_cross_and_each_trade_ente
         trained
             .matches(
                 "  Rows of the primary: 23 in the window (23.00 horizons), 18 fitting the smallest \
-                 fold (18.00 horizons), min_rows 1\n"
+                 fold (18.00 horizons), min_horizons 1\n"
             )
             .count(),
         2,

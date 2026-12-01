@@ -9,7 +9,7 @@
 //!   of 1, `n` identical spans have `1/n` each, and a span of no duration has one over the spans
 //!   covering its instant, ends included, itself among them. The weights are not rescaled: their
 //!   sum is the slice's count of independent horizons (`Horizons`), which a train holds to a
-//!   level's `min_rows` and LightGBM's leaf mass to its `min_data_in_leaf` (`learner`).
+//!   level's `min_horizons` and LightGBM's leaf mass to its `min_sum_hessian_in_leaf` (`learner`).
 //! - **Gram overlap kernel (`Spans::gram_meat_and_neff`)**: the Gram matrix of the spans'
 //!   unit-norm indicators, `phi_i = 1{t in [a_i, b_i]} / sqrt(b_i - a_i)`, a span of no length
 //!   being a unit point mass at its time:
@@ -58,7 +58,7 @@ impl Horizons {
         self.0
     }
 
-    /// Whether they reach `count`, a count of rows such as a `min_rows`.
+    /// Whether they reach `count`, a count of horizons such as a `min_horizons`.
     ///
     /// A sum of weights that is a whole count exactly can come out a rounding error below it, so
     /// horizons within `REACH_TOLERANCE` of `count`, relatively, reach it.

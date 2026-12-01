@@ -99,7 +99,7 @@ static PUBLISHES: AtomicU64 = AtomicU64::new(0);
 ///
 /// It is keyed with the model set key (`model_set_directory`). Bump it by hand when they change,
 /// which keys every store anew and trains every model again.
-const VERSION: u32 = 16;
+const VERSION: u32 = 15;
 
 /// A strategy's published model sets, keyed by its dataset's fingerprint and its model set key.
 #[derive(Debug, Clone)]
@@ -981,12 +981,12 @@ fn level_settings(level: Level, config: Option<&LevelConfig>) -> anyhow::Result<
         return Ok(format!("no {}", level.name()));
     };
     Ok(format!(
-        "{} label {} learner {} window {} min_rows {}",
+        "{} label {} learner {} window {} min_horizons {}",
         level.name(),
         label_text(config.label),
         serde_json::to_string(&config.learner)?,
         config.window.as_nanos(),
-        config.min_rows
+        config.min_horizons
     ))
 }
 
@@ -1186,7 +1186,7 @@ mod tests {
                         }),
                     }))
                     .window(SignedDuration::from_hours(48))
-                    .min_rows(30)
+                    .min_horizons(30)
                     .learner(LearnerConfig::Fake {})
                     .build(),
                 meta: None,
@@ -1200,7 +1200,7 @@ mod tests {
                 margin: Margin::Single(R::new(0.55)),
             }))
             .window(SignedDuration::from_hours(48))
-            .min_rows(20)
+            .min_horizons(20)
             .learner(LearnerConfig::Fake {})
             .build()
     }
@@ -1590,7 +1590,7 @@ mod tests {
     #[case::another_target(changed(with_meta(), |config| {
         config.target.spec.limit = SignedDuration::from_mins(30);
     }))]
-    #[case::more_rows(primary_changed(|primary| primary.min_rows = 50))]
+    #[case::more_horizons(primary_changed(|primary| primary.min_horizons = 50))]
     #[case::another_long_margin(margins_changed(|margins| margins.long = Some(R::new(0.75))))]
     #[case::another_short_margin(margins_changed(|margins| margins.short = Some(R::new(0.75))))]
     #[case::no_short(margins_changed(|margins| margins.short = None))]
@@ -1602,7 +1602,7 @@ mod tests {
     #[case::another_meta_learner(meta_changed(|meta| meta.learner = LearnerConfig::Baseline {}))]
     #[case::another_meta_window(meta_changed(|meta| meta.window = SignedDuration::from_hours(72)))]
     #[case::another_meta_margin(meta_changed(|meta| meta.label = Label::NetR(NetR { margin: Margin::Single(R::new(0.6)) })))]
-    #[case::more_meta_rows(meta_changed(|meta| meta.min_rows = 30))]
+    #[case::more_meta_horizons(meta_changed(|meta| meta.min_horizons = 30))]
     fn any_other_setting_of_a_level_lists_none_of_the_model_sets(#[case] other: ModelConfig) {
         let dir = tempfile::tempdir().unwrap();
         models(dir.path(), &with_meta())
@@ -1641,11 +1641,11 @@ mod tests {
     #[rstest]
     #[case::without_a_meta(
         config(),
-        "913daa891eeb9b925fb729f77e5e37c9644b07ba6cf98d76d5127177a7634d87"
+        "719aa244b1121d8c6895466187b126b35aba0f54bce36a8877b84393caae7fb7"
     )]
     #[case::with_a_meta(
         with_meta(),
-        "452dfd709c9ebdd4e8e44dbea64101b779a1d4bf51dd925a3319eb4789170488"
+        "26c7a5b912d61d34f7ab813c3651776a4e18f3e26546870b8a03bd8170f7af81"
     )]
     fn a_fixed_strategys_model_sets_keep_their_directory(
         #[case] config: ModelConfig,

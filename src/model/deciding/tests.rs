@@ -622,10 +622,10 @@ fn lightgbm_meta() -> LevelConfig {
     }
 }
 
-/// Fits a meta with at least 300 rows on each side of a split, where LightGBM's leaves need 200. Its
-/// rows are the mid, the payoff, the side picked, an expected R and a level of nought, and a side
-/// call signed by the side from 0.2 to 0.8: it learns that a buy whose signed side call is 0.5 or
-/// more wins, and every other pick loses.
+/// Fits a meta with at least 300 rows on each side of a split, where LightGBM's leaves need 200
+/// horizons by default. Its rows are the mid, the payoff, the side picked, an expected R and a
+/// level of nought, and a side call signed by the side from 0.2 to 0.8: it learns that a buy whose
+/// signed side call is 0.5 or more wins, and every other pick loses.
 fn learned_meta(config: &ModelConfig) -> StoredModel {
     let (mut rows, mut labels) = (vec![], vec![]);
 

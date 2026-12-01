@@ -1025,7 +1025,7 @@ mod tests {
     fn a_failed_train_fails_with_the_reason() {
         let t: Timestamp = "2026-10-23T00:00:00Z".parse().unwrap();
         let kept = Outcome::Failed(Failure::Error(
-            "36 rows to fit fold 5 of 5 on, fewer than min_rows 37".to_string(),
+            "36 rows to fit fold 5 of 5 on, fewer than min_horizons 37".to_string(),
         ));
         let published = Outcome::Published {
             model_set: PathBuf::from("models/2026-10-23T00:00:00Z"),

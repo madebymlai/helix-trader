@@ -105,11 +105,12 @@ label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
 # others.
 window = "720h"
 # A train fails, publishing nothing, if a fold's models are fitted on fewer
-# than 100 rows: a fold's are fitted on four fifths of the window, 24 days
-# of which 16 are weekdays at the fewest, 368 hourly decisions of gold's 23
-# hours a day.
-min_rows = 100
-# LightGBM, its trees of up to 31 leaves of 20 rows at least, over 100
-# rounds at a rate of 0.1: a fold's 368 hourly decisions at the fewest are
-# too few for the learner's default leaves of 200 rows to split.
-learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.1, num_leaves = 31, min_data_in_leaf = 20 }
+# than 100 independent horizons: a fold's are fitted on four fifths of the
+# window, 24 days of which 16 are weekdays at the fewest, 368 hourly
+# decisions of gold's 23 hours a day (disjoint at the 45-minute limit).
+min_horizons = 100
+# LightGBM, its trees of up to 31 leaves weighing at least 20.0 horizons
+# (and the default 20 raw rows) over 100 rounds at a rate of 0.1: a fold's
+# 368 hourly horizons at the fewest are too few for the learner's default
+# min_sum_hessian_in_leaf of 200.0 to split.
+learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.1, num_leaves = 31, min_sum_hessian_in_leaf = 20.0 }

@@ -49,7 +49,7 @@
 //! There is no holdout and no gate. Out-of-sample evidence comes from a backtest
 //! (`walk::WalkForward::scores`). A train fails, and publishes nothing, when:
 //! - A fold's training set holds fewer independent horizons (`spans::Horizons`) than the level's
-//!   minimum (`LevelConfig::min_rows`).
+//!   minimum (`LevelConfig::min_horizons`).
 //! - A model predicts no finite number on a row of its window, or a calibration is no finite
 //!   number.
 //! - A model reloaded from what it saved does not predict its probes as fitted. A reader makes this
@@ -74,7 +74,7 @@
 //!
 //! The meta regresses the realized net R of the picked side's trade. It is calibrated out of fold
 //! over its picks as a level is, by its level line alone. It is held to its own minimum
-//! (`LevelConfig::min_rows`) and checked as a side is. Its manifest records the pair's time
+//! (`LevelConfig::min_horizons`) and checked as a side is. Its manifest records the pair's time
 //! (`store::ModelManifest::out_of_fold`). The pair is not published: the model set ships the
 //! primary fitted as of `t`. Every model set of a strategy with a meta holds a meta.
 //!
@@ -130,7 +130,7 @@ struct Fitting {
     /// The features the level reads.
     features: LevelFeatures,
     feature_names: Vec<String>,
-    min_rows: usize,
+    min_horizons: usize,
     learner: LearnerConfig,
 }
 
@@ -220,7 +220,7 @@ pub struct Slice {
 pub struct Rows {
     pub window: Slice,
     pub fold_training: Slice,
-    pub min_rows: usize,
+    pub min_horizons: usize,
 }
 
 /// Why a train failed.
@@ -482,7 +482,7 @@ impl Fitting {
             label: config.label,
             features: level.features().clone(),
             feature_names: level.feature_names().to_vec(),
-            min_rows: config.min_rows,
+            min_horizons: config.min_horizons,
             learner: config.learner.clone(),
         }
     }
@@ -610,7 +610,7 @@ impl Fitting {
         fold_weights: &[Vec<f64>],
         reached: &mut Option<Rows>,
     ) -> anyhow::Result<()> {
-        let min_rows = self.min_rows;
+        let min_horizons = self.min_horizons;
         let window = Slice {
             rows: window_weights.len(),
             horizons: Horizons::of(window_weights),
@@ -635,19 +635,19 @@ impl Fitting {
         *reached = Some(Rows {
             window,
             fold_training,
-            min_rows,
+            min_horizons,
         });
         anyhow::ensure!(
             !folds.is_empty(),
-            "no row in the window, fewer than min_rows {min_rows}"
+            "no row in the window, fewer than min_horizons {min_horizons}"
         );
 
         for (fold, slice) in folds.iter().zip(&fold_slices) {
             anyhow::ensure!(
-                slice.horizons.reach(min_rows),
+                slice.horizons.reach(min_horizons),
                 "{} rows to fit fold {} of {CALIBRATION_FOLDS} on, those of the window \
-                 settled by {} or decided from {}, hold {} horizons, fewer than min_rows \
-                 {min_rows}",
+                 settled by {} or decided from {}, hold {} horizons, fewer than min_horizons \
+                 {min_horizons}",
                 slice.rows,
                 fold.index + 1,
                 fold.spanned.start.to_rfc3339(),
@@ -941,7 +941,7 @@ mod tests {
         LevelConfig::builder()
             .label(Label::NetR(rule))
             .window(SignedDuration::from_hours(window))
-            .min_rows(1)
+            .min_horizons(1)
             .learner(LearnerConfig::Fake {})
             .build()
     }
@@ -1012,7 +1012,7 @@ mod tests {
         }
     }
 
-    fn counted(window: usize, fold_training: usize, min_rows: usize) -> Rows {
+    fn counted(window: usize, fold_training: usize, min_horizons: usize) -> Rows {
         let disjoint = |rows| Slice {
             rows,
             horizons: Horizons::of(&vec![1.0; rows]),
@@ -1020,7 +1020,7 @@ mod tests {
         Rows {
             window: disjoint(window),
             fold_training: disjoint(fold_training),
-            min_rows,
+            min_horizons,
         }
     }
 
@@ -1651,7 +1651,7 @@ mod tests {
     fn a_fold_fitted_on_fewer_rows_than_the_minimum_once_purged_fails_naming_it() {
         let dir = tempfile::tempdir().unwrap();
         let mut three = config();
-        three.levels.primary.min_rows = 3;
+        three.levels.primary.min_horizons = 3;
         let mut rows = rows();
         rows[3].settled_at = UnixNanos::from(at("2026-01-06T15:30:00Z"));
         let window_horizons = Spans::new(rows[1..6].iter().map(|row| Span {
@@ -1673,7 +1673,7 @@ mod tests {
             "2026-01-06T11:30:00",
             "2026-01-06T15:30:00",
             "2.00 horizons",
-            "min_rows 3",
+            "min_horizons 3",
         ] {
             assert!(why.contains(fact), "{fact}: {why}");
         }
@@ -1690,7 +1690,7 @@ mod tests {
                         rows: 2,
                         horizons: Horizons::of(&[1.0; 2]),
                     },
-                    min_rows: 3,
+                    min_horizons: 3,
                 }),
                 ..Reached::default()
             }
@@ -1705,7 +1705,7 @@ mod tests {
     fn a_fold_holding_fewer_horizons_than_the_minimum_fails_naming_it() {
         let dir = tempfile::tempdir().unwrap();
         let mut four = config();
-        four.levels.primary.min_rows = 4;
+        four.levels.primary.min_horizons = 4;
         let both = |time, wins| row_of(time, vec![0.5], (wins, wins), hour());
         let overlapping = vec![
             both("2026-01-06T08:00:00Z", true),
@@ -1729,7 +1729,7 @@ mod tests {
             "2026-01-06T08:00:00",
             "2026-01-06T09:00:00",
             "3.00 horizons",
-            "min_rows 4",
+            "min_horizons 4",
         ] {
             assert!(why.contains(fact), "{fact}: {why}");
         }
@@ -1738,7 +1738,7 @@ mod tests {
         close(primary.window.horizons.as_f64(), 4.0);
         assert_eq!(primary.fold_training.rows, 4);
         close(primary.fold_training.horizons.as_f64(), 2.0);
-        assert_eq!(primary.min_rows, 4);
+        assert_eq!(primary.min_horizons, 4);
         assert_eq!(model_sets(dir.path(), &four), []);
     }
 
@@ -1755,7 +1755,7 @@ mod tests {
             panic!("{trained:?}");
         };
         assert!(
-            why.contains("no row") && why.contains("min_rows 1"),
+            why.contains("no row") && why.contains("min_horizons 1"),
             "{why}"
         );
         assert_eq!(trained.reached.primary, Some(counted(0, 0, 1)));
@@ -2385,7 +2385,7 @@ mod tests {
     fn an_out_of_fold_pairs_fold_of_fewer_rows_than_the_sides_minimum_fails_the_train_naming_it() {
         let dir = tempfile::tempdir().unwrap();
         let mut five = day_meta();
-        five.levels.primary.min_rows = 5;
+        five.levels.primary.min_horizons = 5;
         let short = |time, wins| row_of(time, vec![0.6], (wins, wins), hour());
         let mut rows = two_days();
         rows.extend([
@@ -2404,7 +2404,7 @@ mod tests {
             "2026-01-07T00:00:00Z",
             "fold 1 of 5",
             "4 rows",
-            "min_rows 5",
+            "min_horizons 5",
         ] {
             assert!(why.contains(fact), "{fact}: {why}");
         }
@@ -2511,7 +2511,7 @@ mod tests {
             feature_names: features()
                 .level(Level::Meta)
                 .meta_names(&config().target.payoff_names()),
-            min_rows: 1,
+            min_horizons: 1,
             learner: LearnerConfig::Fake {},
         };
         let example = |time, p| {

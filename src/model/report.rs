@@ -9,7 +9,7 @@
 //! - The dataset days read, built or cached.
 //! - The rows and independent horizons (`spans::Horizons`) of the windows of the primary, the
 //!   out-of-fold pair and the meta, and of each level's smallest fold training set (by horizons),
-//!   beside each level's `min_rows`.
+//!   beside each level's `min_horizons`.
 //!
 //! The process figures are read once at the end of a train (`Meter::lap`). Wall time comes from
 //! Nautilus' real-time clock. CPU time and peak memory come from `getrusage` (`RUSAGE_SELF`),
@@ -174,7 +174,7 @@ impl Display for Report<'_> {
             if let Some(Rows {
                 window,
                 fold_training,
-                min_rows,
+                min_horizons,
             }) = rows
             {
                 let Slice { rows, horizons } = window;
@@ -185,7 +185,8 @@ impl Display for Report<'_> {
                 let Slice { rows, horizons } = fold_training;
                 writeln!(
                     f,
-                    "{rows} fitting the smallest fold ({horizons} horizons), min_rows {min_rows}"
+                    "{rows} fitting the smallest fold ({horizons} horizons), min_horizons \
+                     {min_horizons}"
                 )?;
             }
         }
@@ -228,7 +229,7 @@ mod tests {
     }
 
     /// The window and smallest-fold slices of rows of uniqueness `weight` each.
-    fn rows(window: usize, fold_training: usize, weight: f64, min_rows: usize) -> Rows {
+    fn rows(window: usize, fold_training: usize, weight: f64, min_horizons: usize) -> Rows {
         let slice = |rows| Slice {
             rows,
             horizons: Horizons::of(&vec![weight; rows]),
@@ -236,7 +237,7 @@ mod tests {
         Rows {
             window: slice(window),
             fold_training: slice(fold_training),
-            min_rows,
+            min_horizons,
         }
     }
 
@@ -275,11 +276,11 @@ mod tests {
              \x20 Peak memory: 150.0 MiB\n\
              \x20 Dataset days: 1 built, 2 cached\n\
              \x20 Rows of the primary: 46 in the window (11.50 horizons), 34 fitting the smallest \
-             fold (8.50 horizons), min_rows 1\n\
+             fold (8.50 horizons), min_horizons 1\n\
              \x20 Rows of the out-of-fold pair: 44 in the window (44.00 horizons), 33 fitting the \
-             smallest fold (33.00 horizons), min_rows 1\n\
+             smallest fold (33.00 horizons), min_horizons 1\n\
              \x20 Rows of the meta: 24 in the window (12.00 horizons), 18 fitting the smallest \
-             fold (9.00 horizons), min_rows 2\n"
+             fold (9.00 horizons), min_horizons 2\n"
         );
     }
 
@@ -305,7 +306,7 @@ mod tests {
              \x20 Peak memory: 150.0 MiB\n\
              \x20 Dataset days: 3 built, 0 cached\n\
              \x20 Rows of the out-of-fold pair: 12 in the window (12.00 horizons), 0 fitting the \
-             smallest fold (0.00 horizons), min_rows 1\n"
+             smallest fold (0.00 horizons), min_horizons 1\n"
         );
     }
 

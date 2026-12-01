@@ -425,7 +425,7 @@ dataset = {{ commission = {{ rate = "0.00003" }}, balance = "100000 USD" }}
 [model.primary]
 window = "48h"
 label = {{ net_r = {{ margin = {{ long = "0.03R" }} }} }}
-min_rows = 1
+min_horizons = 1
 learner = {{ kind = "fake" }}
 "#
     )

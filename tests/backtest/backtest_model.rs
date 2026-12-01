@@ -131,7 +131,7 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
     let learner = LearnerConfig::LightGbm(
         LightGbmConfig::builder()
             .num_iterations(20)
-            .min_data_in_leaf(20)
+            .min_sum_hessian_in_leaf(20.0)
             .build(),
     );
     let mut config = with_margins(
@@ -222,7 +222,7 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     let learner = LearnerConfig::LightGbm(
         LightGbmConfig::builder()
             .num_iterations(20)
-            .min_data_in_leaf(20)
+            .min_sum_hessian_in_leaf(20.0)
             .build(),
     );
     // Every decision a long, to record its prediction

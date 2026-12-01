@@ -557,14 +557,14 @@ mod tests {
     fn a_failing_child_fails_with_the_error_it_printed_last() {
         let launcher = shell(
             "echo 'ERROR a log line of the replay' >&2; \
-             echo 'Error: failed: 36 rows to fit fold 5 of 5 on, fewer than min_rows 37' >&2; \
+             echo 'Error: failed: 36 rows to fit fold 5 of 5 on, fewer than min_horizons 37' >&2; \
              exit 1",
         );
 
         assert_eq!(
             launcher.launch(at("2026-10-22T00:00:00Z")).wait(),
             Retrained::Failed(
-                "failed: 36 rows to fit fold 5 of 5 on, fewer than min_rows 37".to_string()
+                "failed: 36 rows to fit fold 5 of 5 on, fewer than min_horizons 37".to_string()
             )
         );
     }
@@ -683,7 +683,7 @@ mod tests {
         Launcher::in_process(move |at| {
             finish.send(at).unwrap();
             Outcome::Failed(Failure::Error(
-                "36 rows to fit fold 5 of 5 on, fewer than min_rows 37".to_string(),
+                "36 rows to fit fold 5 of 5 on, fewer than min_horizons 37".to_string(),
             ))
             .into()
         })
@@ -965,7 +965,7 @@ mod tests {
         let mut refused = daily_on(
             dir.path(),
             shell(
-                "echo 'Error: failed: 36 rows to fit fold 5 of 5 on, fewer than min_rows 37' >&2; \
+                "echo 'Error: failed: 36 rows to fit fold 5 of 5 on, fewer than min_horizons 37' >&2; \
                  exit 1",
             ),
         );
@@ -993,7 +993,7 @@ mod tests {
                 &[
                     "2026-10-22T00:00:00Z",
                     "failed: 36 rows to fit fold 5 of 5 on, fewer than \
-                     min_rows 37",
+                     min_horizons 37",
                 ]
             ),
             "{lines:#?}"

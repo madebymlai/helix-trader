@@ -2430,7 +2430,7 @@ mod tests {
             [model.primary]
             window = "48h"
             label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
-            min_rows = 30
+            min_horizons = 30
             learner = { kind = "baseline" }
         "#;
 

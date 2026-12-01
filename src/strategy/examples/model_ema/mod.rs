@@ -258,7 +258,7 @@ mod tests {
         [model.primary]
         window = "48h"
         label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
-        min_rows = 30
+        min_horizons = 30
         learner = { kind = "baseline" }
     "#;
 
@@ -268,8 +268,9 @@ mod tests {
     }
 
     /// A fold's models are fitted on four fifths of the window, 576 hours, which is 24 days and at
-    /// least 16 weekdays of 23 trading hours. That makes 368 hourly decisions. A split leaves
-    /// `min_data_in_leaf` rows on each side.
+    /// least 16 weekdays of 23 trading hours. That makes 368 hourly decisions (disjoint horizons,
+    /// as the 45-minute limit is shorter than the hourly cadence). A split leaves at least
+    /// `min_data_in_leaf` raw rows and `min_sum_hessian_in_leaf` horizons on each side.
     #[rstest]
     fn the_example_configs_leaves_split_on_the_rows_its_window_fits_on() {
         let model = ModelEmaConfig::load(include_str!("../../../../config/model_ema.toml"))
@@ -289,6 +290,13 @@ mod tests {
             2 * i64::from(learner.min_data_in_leaf) <= rows,
             "leaves of {} rows on {rows} rows",
             learner.min_data_in_leaf
+        );
+        #[allow(clippy::cast_precision_loss, reason = "a count of fold rows")]
+        let horizons = rows as f64;
+        assert!(
+            2.0 * learner.min_sum_hessian_in_leaf <= horizons,
+            "leaves of {} horizons on {horizons} horizons",
+            learner.min_sum_hessian_in_leaf
         );
     }
 

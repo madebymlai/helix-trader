@@ -98,7 +98,7 @@ fn features() -> Rc<FeatureSet> {
         .unwrap()
 }
 
-/// Builds the LightGBM config: leaves of 20 rows and a window of 70 hours.
+/// Builds the LightGBM config: leaves of 20.0 horizons and a window of 70 hours.
 fn config() -> ModelConfig {
     ModelConfig::builder()
         .decision(rule())
@@ -114,9 +114,11 @@ fn config() -> ModelConfig {
                     }),
                 }))
                 .window(SignedDuration::from_hours(70))
-                .min_rows(5)
+                .min_horizons(5)
                 .learner(LearnerConfig::LightGbm(
-                    LightGbmConfig::builder().min_data_in_leaf(20).build(),
+                    LightGbmConfig::builder()
+                        .min_sum_hessian_in_leaf(20.0)
+                        .build(),
                 ))
                 .build(),
             meta: None,

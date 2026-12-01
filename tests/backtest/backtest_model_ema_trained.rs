@@ -48,7 +48,7 @@ const CONFIG: &str = r#"
     [model.primary]
     window = "46h"
     label = { net_r = { margin = { short = "0R" } } }
-    min_rows = 2
+    min_horizons = 2
     learner = { kind = "fake" }
 "#;
 
@@ -248,7 +248,7 @@ fn a_train_over_a_span_goes_on_past_a_failed_retrain_time_and_fails_listing_it()
     for line in [
         "  Dataset days: 2 built, 0 cached",
         "  Rows of the primary: 2 in the window (2.00 horizons), 1 fitting the smallest fold \
-         (1.00 horizons), min_rows 2",
+         (1.00 horizons), min_horizons 2",
     ] {
         assert!(report.contains(&line), "{line}: {report:#?}");
     }
@@ -426,7 +426,7 @@ fn with_meta() -> String {
     [model.meta]
     window = \"24h\"
     label = {{ net_r = {{ margin = \"-1000R\" }} }}
-    min_rows = 1
+    min_horizons = 1
     learner = {{ kind = \"fake\" }}
 "
     )

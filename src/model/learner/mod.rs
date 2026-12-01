@@ -148,8 +148,8 @@ impl TrainingSet {
     /// Returns the set of `new`, each row's squared error weighted by its one of `weights`.
     ///
     /// A weight is not rescaled: a row of weight `w` counts as `w` rows wherever a learner sums
-    /// them, such as the leaf mass LightGBM holds to `min_sum_hessian_in_leaf`, which its adapter
-    /// sets to `min_data_in_leaf`. LightGBM's `min_data_in_leaf` itself counts raw rows.
+    /// them, such as the leaf mass LightGBM holds to `min_sum_hessian_in_leaf`. LightGBM's
+    /// `min_data_in_leaf` counts raw rows.
     ///
     /// # Errors
     ///
@@ -530,18 +530,20 @@ mod tests {
             num_iterations: 100,
             learning_rate: 0.05,
             num_leaves: 7,
-            min_data_in_leaf: 200,
+            min_data_in_leaf: 20,
+            min_sum_hessian_in_leaf: 200.0,
             feature_fraction: 0.5,
             seed: 1,
         })
     )]
     #[case::lightgbm_setting_each_of_its_settings(
-        r#"learner = { kind = "lightgbm", num_iterations = 300, learning_rate = 0.02, num_leaves = 15, min_data_in_leaf = 50 }"#,
+        r#"learner = { kind = "lightgbm", num_iterations = 300, learning_rate = 0.02, num_leaves = 15, min_data_in_leaf = 50, min_sum_hessian_in_leaf = 40.0 }"#,
         LearnerConfig::LightGbm(LightGbmConfig {
             num_iterations: 300,
             learning_rate: 0.02,
             num_leaves: 15,
             min_data_in_leaf: 50,
+            min_sum_hessian_in_leaf: 40.0,
             feature_fraction: 1.0,
             seed: 1,
         })

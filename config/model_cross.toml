@@ -73,10 +73,10 @@ dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
 label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
 window = "4320h"
 # A train fails, publishing nothing, if a fold's models are fitted on fewer
-# than 20 rows.
-min_rows = 20
-# LightGBM's trees of up to 4 leaves of 20 rows at least, the fewest this
-# build allows, over 100 rounds at a rate of 0.05: a fold's 84 rows or so
-# split into up to four leaves, too few for the learner's default leaves of
-# 200 rows.
-learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.05, num_leaves = 4, min_data_in_leaf = 20 }
+# than 20 independent horizons.
+min_horizons = 20
+# LightGBM's trees of up to 4 leaves weighing at least 20.0 horizons (and
+# the default 20 raw rows) over 100 rounds at a rate of 0.05: a fold's 84
+# horizons or so split into up to four leaves, too few for the learner's
+# default min_sum_hessian_in_leaf of 200.0.
+learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.05, num_leaves = 4, min_sum_hessian_in_leaf = 20.0 }

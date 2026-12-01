@@ -104,7 +104,7 @@ pub(crate) fn net_r(rule: NetR) -> LevelConfig {
     LevelConfig::builder()
         .label(Label::NetR(rule))
         .window(SignedDuration::from_hours(48))
-        .min_rows(1)
+        .min_horizons(1)
         .learner(LearnerConfig::Baseline {})
         .build()
 }

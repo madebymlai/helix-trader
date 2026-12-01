@@ -8,12 +8,14 @@
 //! steps of the decisions it spans, as Brownian increments over shared time are. The drift moves
 //! every row of the windows before the scored span by `before` and those of the span by `after`.
 //!
-//! The learner is LightGBM at its defaults, with `min_data_in_leaf` scaled by `1 / spans` (200
-//! for disjoint spans, 20 for 10-span overlapping ones, keeping the same ~13% share of each
-//! fold's independent horizons per leaf), trained daily on a window of 20 days, 1920 rows, each
-//! side trading from 0.05R. Each scenario scores 20 days, 1920 rows, on each of four seeds, and
-//! pools them. The oracle trades the side whose `ic x - 0.05` clears 0.05R, the ranking's whole
-//! worth, which no drift moves. A pick's bias is its realized R less its expected R.
+//! The learner is LightGBM at its defaults (`min_data_in_leaf = 20`), with
+//! `min_sum_hessian_in_leaf` scaled by `1 / spans` (200.0 for disjoint spans, 20.0 for 10-span
+//! overlapping ones: a 20-day window of 10-span trades holds ~153 fold horizons, so
+//! `min_sum_hessian_in_leaf = 20.0` sizes leaves to ~13% of fold horizons), trained daily on a
+//! window of 20 days, 1920 rows, each side trading from 0.05R. Each scenario scores 20 days, 1920
+//! rows, on each of four seeds, and pools them. The oracle trades the side whose `ic x - 0.05`
+//! clears 0.05R, the ranking's whole worth, which no drift moves. A pick's bias is its realized R
+//! less its expected R.
 //!
 //! The scenarios take about 40 s, so a plain `cargo test` and CI skip them: run them with
 //! `cargo test calibrated -- --ignored` when the calibration or the train changes.
@@ -126,10 +128,13 @@ fn scored() -> (Timestamp, Timestamp) {
 }
 
 fn config(stream: Stream) -> ModelConfig {
-    let min_data_in_leaf = 200 / u32::try_from(stream.spans).unwrap();
+    // A 20-day window of 10-span trades holds ~153 fold horizons, so min_sum_hessian_in_leaf =
+    // 20.0 (200.0 / 10) sizes leaves to ~13% of fold horizons, matching 200.0 on disjoint spans.
+    #[allow(clippy::cast_precision_loss, reason = "a few decisions")]
+    let min_sum_hessian_in_leaf = 200.0 / stream.spans as f64;
     let learner = LearnerConfig::LightGbm(
         LightGbmConfig::builder()
-            .min_data_in_leaf(min_data_in_leaf)
+            .min_sum_hessian_in_leaf(min_sum_hessian_in_leaf)
             .build(),
     );
     ModelConfig::builder()
@@ -161,7 +166,7 @@ fn config(stream: Stream) -> ModelConfig {
                     }),
                 }))
                 .window(SignedDuration::from_hours(24 * WINDOW_DAYS))
-                .min_rows(100)
+                .min_horizons(100)
                 .learner(learner)
                 .build(),
             meta: None,

@@ -23,15 +23,17 @@ Released on TBD (UTC).
 - Added a warning on a live or backtest decision not made for a reference size of none, naming the reference stake, the dataset balance and the one R
 - Added the picked side's payoff features to a filtering meta's row, after its features and before `PICKED_FEATURES`
 - Added `TrainingSet::weighted`, a weight per row that every learner fits by, and `model::spans`, each row's uniqueness and overlap kernel
-- Added out-of-fold calibration: a level is calibrated over its whole window in 5 purged folds, and its published models are fitted on all of it
+- Added out-of-fold calibration: 5 purged, re-based folds over the whole window, with published models fitted on all of it
 - Added shrinkage of each calibration slope by its t-statistic under a Horseshoe prior, its variance over the overlap of the rows' trades (`Spans`)
+- Added LightGBM `min_sum_hessian_in_leaf` (default `200.0`, counting leaf horizons) and restored `min_data_in_leaf` default to `20` (raw rows)
+- Added load-time and fit-time warnings when a LightGBM level cannot form two leaves and will fit a constant model
 
 ### Breaking Changes
 
-- Changed `[model]` to share `decision`, `target`, `retrain` and `dataset`; move `window`, `min_rows` and `learner` to `[model.primary]`
+- Changed `[model]` to share `decision`, `target`, `retrain` and `dataset`; move `window`, `min_horizons` (was `min_rows`) and `learner` to `[model.primary]`
 - Changed `[model.meta]` to take a `label`; write `margin = "0.2R"` as `label = { net_r = { margin = "0.2R" } }`
 - Changed `[model] margins` to the primary's label's `margin`; write `label = { net_r = { margin = { long = "0.5R" } } }` in `[model.primary]`
-- Changed the store version to 16 and a model set to a directory per level, `primary/` and `meta/`; train again
+- Changed the store version to 15 and a model set to a directory per level, `primary/` and `meta/`; train again
 - Changed `ModelConfig`, `StoredModelSet` and `ModelSet` to hold their levels in `Levels`, and replaced `MetaConfig` with `LevelConfig`; read each level there
 - Removed `MetaMargin`; a meta's margin is the `R` of its `label`'s `Margin::Single`, taken at `R::reached_by`
 - Renamed `Fits::sides`, `Reached::sides` and train's `Rows of the sides` to `primary`; match `Rows of the primary`
@@ -51,11 +53,12 @@ Released on TBD (UTC).
 - Changed `Targets::open` to take the run's `SettledRows`, which a size of none fails; pass the rows `on_order_denied` takes
 - Changed the dataset balance of `model_ema`, `model_cross` and `model_option_flow` to 100,000 USD; build their datasets and train again
 - Removed `calibration` from `[model.primary]` and `[model.meta]`, refused at load; remove the key, as a level is calibrated out of fold
-- Changed `min_rows` to the fewest independent horizons (`Horizons`) each fold's models are fitted on; size it against those
+- Renamed `min_rows` to `min_horizons` (refused at load), counting each fold's independent horizons (`Horizons`); rename and size against those
+- Changed LightGBM's `min_data_in_leaf` default to `20` (raw rows) and moved the `200.0` floor to `min_sum_hessian_in_leaf` (horizons); set it for short windows
 - Changed `PICKED_FEATURES` to `picked_side`, `expected_r`, `signed_side_call` and `level`; train again
 - Replaced the payoff feature `entry_cost` with `spread_r` and `commission_r`, the round trip's spread and commission; build the datasets and train again
 - Changed a pair's side call to a `CenteredSlope` and `Ksplit::fit` to take the rows' `Spans`; read `beta` and `center`, pass `Spans::new`
-- Changed `Reached` to hold `Rows` with `Slice` (rows and `Horizons`) for the window and smallest fold, and `train` to report both; match the new lines
+- Changed `Reached` to hold `Rows` with `Slice` (rows and `Horizons`) and `min_horizons`, and `train` to report them; match the new lines
 
 ### Fixes
 

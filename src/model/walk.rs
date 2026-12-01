@@ -436,7 +436,7 @@ mod tests {
         LevelConfig::builder()
             .label(Label::NetR(rule))
             .window(SignedDuration::from_hours(window))
-            .min_rows(1)
+            .min_horizons(1)
             .learner(LearnerConfig::Fake {})
             .build()
     }

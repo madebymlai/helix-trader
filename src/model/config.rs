@@ -2,7 +2,7 @@
 //!
 //! `[model]` holds what a strategy's two levels of models share: the decision rule, the target, the
 //! retrain and the dataset venue. Each level has a table of its own, `[model.primary]` (required)
-//! and `[model.meta]` (optional), with its label, learner, window and fewest rows (`LevelConfig`).
+//! and `[model.meta]` (optional), with its label, learner, window and fewest horizons (`LevelConfig`).
 //! The two are one value, `Levels`.
 //!
 //! A level's label is what it learns, and carries the level's decision rule (`Label`). A `net_r`
@@ -32,6 +32,7 @@ use super::{
     learner::LearnerConfig,
     schedule::Retrain,
     targets::{Side, Target, TargetConfig},
+    train::CALIBRATION_FOLDS,
 };
 use crate::strategy::{
     TradedInstrument,
@@ -55,7 +56,7 @@ use crate::strategy::{
 /// label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
 /// learner = { kind = "lightgbm" }
 /// window = "720h"
-/// min_rows = 300
+/// min_horizons = 300
 /// ```
 ///
 /// The target `T` is a `Target` until `ModelSection::trading`.
@@ -96,6 +97,7 @@ struct ModelFields<T> {
     dataset: DatasetVenue,
     window: Option<IgnoredAny>,
     calibration: Option<IgnoredAny>,
+    min_horizons: Option<IgnoredAny>,
     min_rows: Option<IgnoredAny>,
     learner: Option<IgnoredAny>,
     margins: Option<IgnoredAny>,
@@ -114,6 +116,7 @@ impl<T> TryFrom<ModelFields<T>> for ModelConfig<T> {
             dataset,
             window,
             calibration,
+            min_horizons,
             min_rows,
             learner,
             margins,
@@ -123,9 +126,18 @@ impl<T> TryFrom<ModelFields<T>> for ModelConfig<T> {
             return Err(NO_CALIBRATION.to_string());
         }
 
+        if min_rows.is_some() {
+            return Err(
+                "`min_rows` is no key of [model]: it is now `min_horizons` of [model.primary], \
+                 and of [model.meta] for a meta; it counts a fold's independent trade horizons, \
+                 the sum of its rows' uniqueness"
+                    .to_string(),
+            );
+        }
+
         for (key, set) in [
             ("window", window.is_some()),
-            ("min_rows", min_rows.is_some()),
+            ("min_horizons", min_horizons.is_some()),
             ("learner", learner.is_some()),
         ] {
             if set {
@@ -181,8 +193,8 @@ const NO_CALIBRATION: &str = "`calibration` is no key: a level is calibrated out
 
 /// A level's settings, the table `[model.primary]` or `[model.meta]`.
 ///
-/// A probability `threshold`, a `size`, a bare `margin` or a `calibration` is refused at parsing
-/// (`LevelFields`).
+/// A probability `threshold`, a `size`, a bare `margin`, a `calibration` or a `min_rows` is
+/// refused at parsing (`LevelFields`).
 #[derive(Debug, Clone, PartialEq, Deserialize, bon::Builder)]
 #[serde(try_from = "LevelFields")]
 pub struct LevelConfig {
@@ -193,21 +205,23 @@ pub struct LevelConfig {
     /// How far back from a retrain its rows go. A meta's train fits an out-of-fold primary as of
     /// this much before. The out-of-sample picks of that primary over the window are its rows.
     pub window: SignedDuration,
-    /// The fewest rows each fold's models are fitted on, at least one (`train`). A train with
-    /// fewer fails.
-    pub min_rows: usize,
+    /// The fewest independent trade horizons each fold's models are fitted on, at least one
+    /// (`train`). A train with fewer fails.
+    pub min_horizons: usize,
 }
 
-/// The keys of a `LevelConfig`, plus `margin`, `threshold`, `size` and `calibration`.
+/// The keys of a `LevelConfig`, plus `margin`, `threshold`, `size`, `calibration` and `min_rows`.
 ///
-/// Parsing refuses each of the four, naming what takes its place, before it looks for a label.
+/// Parsing refuses each of the five, naming what takes its place, before it looks for a label or
+/// `min_horizons`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LevelFields {
     label: Option<Label>,
     learner: LearnerConfig,
     window: SignedDuration,
-    min_rows: usize,
+    min_horizons: Option<usize>,
+    min_rows: Option<IgnoredAny>,
     margin: Option<IgnoredAny>,
     threshold: Option<IgnoredAny>,
     size: Option<IgnoredAny>,
@@ -222,6 +236,7 @@ impl TryFrom<LevelFields> for LevelConfig {
             label,
             learner,
             window,
+            min_horizons,
             min_rows,
             margin,
             threshold,
@@ -231,6 +246,14 @@ impl TryFrom<LevelFields> for LevelConfig {
 
         if calibration.is_some() {
             return Err(NO_CALIBRATION.to_string());
+        }
+
+        if min_rows.is_some() {
+            return Err(
+                "`min_rows` is now `min_horizons`: it counts a fold's independent trade horizons, \
+                 the sum of its rows' uniqueness; rename the key"
+                    .to_string(),
+            );
         }
 
         if threshold.is_some() {
@@ -261,7 +284,7 @@ impl TryFrom<LevelFields> for LevelConfig {
             label: label.ok_or("missing field `label`")?,
             learner,
             window,
-            min_rows,
+            min_horizons: min_horizons.ok_or("missing field `min_horizons`")?,
         })
     }
 }
@@ -499,7 +522,90 @@ impl ModelConfig {
             config.validate(level, &self.target, &mut errors);
         }
         validate_latency(&self.target, &self.dataset, &mut errors);
-        errors.into_result()
+        errors.into_result()?;
+        warn_unsplittable_leaves(self.decision, &self.target, &self.levels);
+        Ok(())
+    }
+}
+
+/// Warns when a LightGBM level's window cannot hold enough rows or (for a time-only target)
+/// enough independent horizons for two leaves even at full density.
+///
+/// Only exact mathematical upper bounds trigger a warning:
+/// - A window of length `W` on a grid of spacing `every` holds at most `ceil(W / every)`
+///   decisions, so the smallest of `CALIBRATION_FOLDS` contiguous folds trains on at most
+///   `max_window_rows - ceil(max_window_rows / CALIBRATION_FOLDS)` rows, and (since every
+///   uniqueness weight is at most 1) at most that many horizons.
+/// - For a time-only target (`bracket.is_none()`), every settled trade lasts at least `limit`, so
+///   by Lebesgue measure the window holds at most `W / limit` independent horizons. Bracket
+///   targets are excluded from the `limit` bound because stops or take profits can settle sooner.
+fn warn_unsplittable_leaves(rule: DecisionRule, target: &TargetConfig, levels: &Levels) {
+    let DecisionRule::Every(every) = rule;
+    let Ok(every_ns) = u128::try_from(every.as_nanos()) else {
+        return;
+    };
+
+    if every_ns == 0 {
+        return;
+    }
+    let limit_ns = u128::try_from(target.settles_within().as_nanos()).ok();
+    let folds = CALIBRATION_FOLDS as u128;
+
+    for (level, config) in levels.iter() {
+        let LearnerConfig::LightGbm(lgb) = &config.learner else {
+            continue;
+        };
+        let Ok(window_ns) = u128::try_from(config.window.as_nanos()) else {
+            continue;
+        };
+        let section = format!("model.{}", level.name());
+        let max_window_rows = window_ns.div_ceil(every_ns);
+        let max_fold_rows = max_window_rows - max_window_rows.div_ceil(folds);
+        let min_rows = 2 * u128::from(lgb.min_data_in_leaf);
+
+        if max_fold_rows < min_rows {
+            log::warn!(
+                "{section}: a fold can hold at most {max_fold_rows} rows (fewer than 2 * \
+                 min_data_in_leaf = {min_rows}), so LightGBM cannot split any leaf and will fit \
+                 a constant model; lower min_data_in_leaf or lengthen window"
+            );
+        }
+
+        let min_horizons = 2.0 * lgb.min_sum_hessian_in_leaf;
+        let threshold = min_horizons * (1.0 - 1e-9);
+        #[allow(clippy::cast_precision_loss, reason = "an upper bound of fold rows")]
+        let fold_row_horizons = max_fold_rows as f64;
+        let time_only_horizons = target
+            .spec
+            .bracket
+            .is_none()
+            .then(|| {
+                limit_ns.filter(|&ns| ns > 0).map(|ns| {
+                    #[allow(clippy::cast_precision_loss, reason = "duration ratio")]
+                    {
+                        window_ns as f64 / ns as f64
+                    }
+                })
+            })
+            .flatten();
+
+        if let Some(max_window_horizons) =
+            time_only_horizons.filter(|&h| h < threshold && h <= fold_row_horizons)
+        {
+            log::warn!(
+                "{section}: a time-only window can hold at most {max_window_horizons:.2} \
+                 independent horizons (fewer than 2 * min_sum_hessian_in_leaf = \
+                 {min_horizons:.2}), so LightGBM cannot split any leaf and will fit a constant \
+                 model; lower min_sum_hessian_in_leaf or lengthen window"
+            );
+        } else if fold_row_horizons < threshold {
+            log::warn!(
+                "{section}: a fold can hold at most {max_fold_rows} rows and therefore at most \
+                 {max_fold_rows} independent horizons (fewer than 2 * min_sum_hessian_in_leaf = \
+                 {min_horizons:.2}), so LightGBM cannot split any leaf and will fit a constant \
+                 model; lower min_sum_hessian_in_leaf or lengthen window"
+            );
+        }
     }
 }
 
@@ -539,7 +645,7 @@ impl LevelConfig {
     /// The violations are:
     /// - An invalid learner (`LearnerConfig::validate`).
     /// - A target's limit not shorter than the window.
-    /// - A minimum number of rows below one.
+    /// - A minimum number of horizons below one.
     /// - A per-side margin naming no side.
     pub fn validate(&self, level: Level, target: &TargetConfig, errors: &mut ConfigErrorCollector) {
         let section = format!("model.{}", level.name());
@@ -547,7 +653,7 @@ impl LevelConfig {
             ConfigError::invalid_value(format!("{section}.learner"), format!("{e:#}"))
         }));
         validate_window(self.window, target, &section, errors);
-        validate_min_rows(self.min_rows, &section, errors);
+        validate_min_horizons(self.min_horizons, &section, errors);
 
         if let Label::NetR(NetR {
             margin: Margin::PerSide(margins),
@@ -615,12 +721,12 @@ fn validate_window(
     );
 }
 
-fn validate_min_rows(min_rows: usize, section: &str, errors: &mut ConfigErrorCollector) {
+fn validate_min_horizons(min_horizons: usize, section: &str, errors: &mut ConfigErrorCollector) {
     errors.check(
-        min_rows >= 1,
+        min_horizons >= 1,
         ConfigError::invalid_value(
-            format!("{section}.min_rows"),
-            format!("the minimum of rows is {min_rows}, not at least one"),
+            format!("{section}.min_horizons"),
+            format!("the minimum of horizons is {min_horizons}, not at least one"),
         ),
     );
 }
@@ -658,7 +764,7 @@ mod tests {
         [primary]
         label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
         window = "48h"
-        min_rows = 30
+        min_horizons = 30
         learner = { kind = "fake" }
     "#;
 
@@ -782,7 +888,7 @@ mod tests {
                     }),
                     learner: LearnerConfig::Fake {},
                     window: SignedDuration::from_hours(48),
-                    min_rows: 30,
+                    min_horizons: 30,
                 },
                 meta: None,
             }
@@ -800,12 +906,12 @@ mod tests {
     fn a_retrain_interval_not_positive_is_refused_with_the_sections_other_violations(
         #[case] retrain: &str,
     ) {
-        let toml =
-            section(&format!(r#"retrain = "{retrain}""#)).replace("min_rows = 30", "min_rows = 0");
+        let toml = section(&format!(r#"retrain = "{retrain}""#))
+            .replace("min_horizons = 30", "min_horizons = 0");
 
         assert_eq!(
             refused_fields(&toml),
-            ["model.retrain", "model.primary.min_rows"]
+            ["model.retrain", "model.primary.min_horizons"]
         );
     }
 
@@ -870,12 +976,12 @@ mod tests {
         let toml = section(&format!(
             r#"target = {{ bracket = {{ {bracket} }}, limit = "45m" }}"#
         ))
-        .replace("min_rows = 30", "min_rows = 0");
+        .replace("min_horizons = 30", "min_horizons = 0");
 
         let err = refused_parsing(&toml);
 
         assert!(err.contains(&format!("missing field `{missing}`")), "{err}");
-        assert!(!err.contains("min_rows"), "{err}");
+        assert!(!err.contains("min_horizons"), "{err}");
     }
 
     #[rstest]
@@ -1114,7 +1220,8 @@ mod tests {
         assert!(err.contains("leverage"), "{err}");
     }
 
-    /// The floor is the 20 rows of the adapter's dataset, not the default 200 of a leaf.
+    /// The floor is the 20 rows of the adapter's dataset, which is also the default of
+    /// `min_data_in_leaf`.
     #[rstest]
     #[case::of_one_row(1, &["model.primary.learner"])]
     #[case::of_19_rows(19, &["model.primary.learner"])]
@@ -1199,12 +1306,12 @@ mod tests {
 
     #[rstest]
     fn a_time_only_target_without_an_atr_is_refused_under_its_atr() {
-        let toml =
-            section(r#"target = { limit = "30m" }"#).replace("min_rows = 30", "min_rows = 0");
+        let toml = section(r#"target = { limit = "30m" }"#)
+            .replace("min_horizons = 30", "min_horizons = 0");
 
         assert_eq!(
             refused_fields(&toml),
-            ["model.target.atr", "model.primary.min_rows"]
+            ["model.target.atr", "model.primary.min_horizons"]
         );
         let err = refused(&toml);
         assert!(err.contains("ATR") && err.contains("unit"), "{err}");
@@ -1401,11 +1508,11 @@ mod tests {
         let toml = section(
             r#"target = { bracket = { take_profit = { bps = 7.5 }, stop = { bps = 5 }, atr = { period = 3 } }, limit = "45m" }"#,
         )
-        .replace("min_rows = 30", "min_rows = 0");
+        .replace("min_horizons = 30", "min_horizons = 0");
 
         assert_eq!(
             refused_fields(&toml),
-            ["model.target.bracket.atr", "model.primary.min_rows"]
+            ["model.target.bracket.atr", "model.primary.min_horizons"]
         );
     }
 
@@ -1464,7 +1571,7 @@ mod tests {
         [meta]
         label = { net_r = { margin = "0.25R" } }
         window = "36h"
-        min_rows = 20
+        min_horizons = 20
         learner = { kind = "baseline" }
     "#;
 
@@ -1484,7 +1591,7 @@ mod tests {
                 }),
                 learner: LearnerConfig::Baseline {},
                 window: SignedDuration::from_hours(36),
-                min_rows: 20,
+                min_horizons: 20,
             })
         );
     }
@@ -1550,9 +1657,13 @@ mod tests {
 
     #[rstest]
     #[case::window(r#"window = "45m""#, &["model.meta.window"])]
-    #[case::min_rows("min_rows = 0", &["model.meta.min_rows"])]
+    #[case::min_horizons("min_horizons = 0", &["model.meta.min_horizons"])]
     #[case::learner(
         r#"learner = { kind = "lightgbm", min_data_in_leaf = 1 }"#,
+        &["model.meta.learner"]
+    )]
+    #[case::min_sum_hessian_in_leaf(
+        r#"learner = { kind = "lightgbm", min_sum_hessian_in_leaf = 0.0 }"#,
         &["model.meta.learner"]
     )]
     fn a_metas_violation_is_refused_under_its_table(#[case] line: &str, #[case] fields: &[&str]) {
@@ -1571,6 +1682,7 @@ mod tests {
     /// The flat layout's level settings sit at the top of `[model]`, beside a primary.
     #[rstest]
     #[case::window(r#"window = "48h""#, "window")]
+    #[case::min_horizons("min_horizons = 30", "min_horizons")]
     #[case::min_rows("min_rows = 30", "min_rows")]
     #[case::learner(r#"learner = { kind = "fake" }"#, "learner")]
     #[case::margins(r#"margins = { long = "0.5R", short = "0.5R" }"#, "margins")]
@@ -1585,6 +1697,44 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("unknown field"), "{err}");
+    }
+
+    #[rstest]
+    fn a_top_level_min_rows_is_refused_naming_min_horizons() {
+        let err = refused_parsing(&section("min_rows = 30"));
+
+        assert!(
+            err.contains("`min_rows`")
+                && err.contains("`min_horizons`")
+                && err.contains("[model.primary]"),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::primary_replacing(
+        format!("{SECTION}\n{}", PRIMARY.replace("min_horizons = 30", "min_rows = 30"))
+    )]
+    #[case::primary_beside(primary("min_rows = 30"))]
+    #[case::meta_replacing(with_meta(&META.replace("min_horizons = 20", "min_rows = 20")))]
+    #[case::meta_beside(with_meta(&format!("{META}\nmin_rows = 20")))]
+    fn min_rows_in_a_level_is_refused_at_parsing_naming_min_horizons(#[case] toml: String) {
+        let err = refused_parsing(&toml);
+
+        assert!(
+            err.contains("`min_rows`") && err.contains("`min_horizons`"),
+            "{err}"
+        );
+        assert!(!err.contains("unknown field"), "{err}");
+    }
+
+    #[rstest]
+    fn a_level_without_min_horizons_is_refused_at_parsing() {
+        let toml = format!("{SECTION}\n{}", PRIMARY.replace("min_horizons = 30", ""));
+
+        let err = refused_parsing(&toml);
+
+        assert!(err.contains("missing field `min_horizons`"), "{err}");
     }
 
     #[rstest]
@@ -1680,5 +1830,93 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("margins"), "{err}");
+    }
+
+    #[rstest]
+    fn lightgbm_validation_warns_on_provably_unsplittable_leaves_and_never_on_bracket_limit() {
+        let name =
+            "lightgbm_validation_warns_on_provably_unsplittable_leaves_and_never_on_bracket_limit";
+
+        if !crate::log_capture::alone(module_path!(), name) {
+            return;
+        }
+        crate::log_capture::capture(log::LevelFilter::Warn);
+
+        // 1. Bracket target with long limit (24h) on a 720h window (576 max fold rows >= 400):
+        //    must NOT warn even though W / limit = 30 < 400, because bracket stops/TPs can settle
+        //    faster than limit.
+        let bracket_long_limit = format!(
+            "{}\n{}",
+            replaced(
+                SECTION,
+                r#"target = { bracket = { take_profit = { bps = 7.5 }, stop = { bps = 5 } }, limit = "24h" }"#
+            ),
+            replaced(
+                &replaced(PRIMARY, r#"window = "720h""#),
+                r#"learner = { kind = "lightgbm" }"#
+            )
+        );
+        load(&bracket_long_limit).unwrap();
+        assert!(
+            crate::log_capture::lines().is_empty(),
+            "{:?}",
+            crate::log_capture::lines()
+        );
+
+        // 2. Time-only target with long limit (24h) on a 720h window (576 max fold rows, but
+        //    W / limit = 30 horizons < 400): MUST warn naming model.primary and
+        //    min_sum_hessian_in_leaf.
+        let time_only_long_limit = format!(
+            "{}\n{}",
+            replaced(
+                SECTION,
+                r#"target = { limit = "24h", atr = { period = 1 } }"#
+            ),
+            replaced(
+                &replaced(PRIMARY, r#"window = "720h""#),
+                r#"learner = { kind = "lightgbm" }"#
+            )
+        );
+        load_warming(&time_only_long_limit, SignedDuration::from_hours(1)).unwrap();
+        let lines = crate::log_capture::lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("WARN")
+                && lines[0].contains("model.primary")
+                && lines[0].contains("min_sum_hessian_in_leaf")
+                && lines[0].contains("30.00"),
+            "{lines:?}"
+        );
+
+        // 3. Short window (48h, 38 max fold rows < 2 * 20 = 40) with low min_sum_hessian_in_leaf:
+        //    MUST warn naming model.primary and min_data_in_leaf.
+        let too_few_rows = primary(
+            r#"learner = { kind = "lightgbm", min_data_in_leaf = 20, min_sum_hessian_in_leaf = 5.0 }"#,
+        );
+        load(&too_few_rows).unwrap();
+        let lines = crate::log_capture::lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[1].contains("WARN")
+                && lines[1].contains("model.primary")
+                && lines[1].contains("min_data_in_leaf")
+                && lines[1].contains("38"),
+            "{lines:?}"
+        );
+
+        // 4. Meta level with short window (36h, 28 max fold rows) warns naming model.meta.
+        let meta_short = with_meta(&replaced(
+            META,
+            r#"learner = { kind = "lightgbm", min_data_in_leaf = 20, min_sum_hessian_in_leaf = 5.0 }"#,
+        ));
+        load(&meta_short).unwrap();
+        let lines = crate::log_capture::lines();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[2].contains("WARN")
+                && lines[2].contains("model.meta")
+                && lines[2].contains("min_data_in_leaf"),
+            "{lines:?}"
+        );
     }
 }

@@ -223,7 +223,7 @@ pub(crate) fn level(window: SignedDuration, rule: NetR) -> LevelConfig {
     LevelConfig::builder()
         .label(Label::NetR(rule))
         .window(window)
-        .min_rows(1)
+        .min_horizons(1)
         .learner(LearnerConfig::Fake {})
         .build()
 }
