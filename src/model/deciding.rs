@@ -30,12 +30,14 @@
 //! - The primary's pair picks among the sides with the evaluation in `pick_among`. A train's meta
 //!   also learns from that evaluation, and its out-of-fold primary is in no store. Each side's `E'`
 //!   (`store::Pair::expect`) is held to its margin (`config::SideMargin`). `payoff::pick` picks
-//!   among the sides by `E'`.
+//!   among the sides by `E'` (`Picked::among`).
 //! - The side picked is taken if the filtering meta expects a net R of at least its margin
-//!   (`R::reached_by`). The meta model reads its features with that side's payoff, that side, its
-//!   `E'`, the side call signed by it and the decision's `C'` (`features::LevelFeatures::meta_row`).
-//!   It expects the pick's `E'` plus its calibrated residual over it
-//!   (`store::LoadedMeta::predict_delta`), so a meta of slope nought expects that `E'` to the bit.
+//!   (`MetaVerdict::of`, `R::reached_by`). The meta model reads its features with that side's
+//!   payoff, that side, its `E'`, the side call signed by it and the decision's `C'`
+//!   (`features::LevelFeatures::meta_row`). It expects the pick's `E'` plus its calibrated residual
+//!   over it (`store::LoadedMeta::predict_delta`), so a meta of slope nought expects that `E'` to
+//!   the bit.
+//! - A train counts each level's picks by the same two rules (`train::Rows::picked`).
 //! - A model set of a strategy with a meta holds a meta model (`store::ModelStore::load`).
 //! - An expected R that is not finite clears no margin, `any` included.
 
@@ -92,6 +94,39 @@ pub(super) struct EvaluatedPick {
 pub(super) enum MetaVerdict {
     Accepted(R),
     Declined(f64),
+}
+
+impl Picked {
+    /// Returns the side of the greatest finite `E'` of `expected` that clears its margin in
+    /// `margins`, or `None` if no side clears or two tie (`payoff::pick`).
+    #[must_use]
+    pub fn among(expected: Expected, margins: Margins) -> Option<Self> {
+        payoff::pick(margins.sides().filter_map(|(side, margin)| {
+            let expected_r = R::finite(expected.of(side))?;
+            let picked = Self {
+                side,
+                expected_r,
+                expected,
+            };
+            Some((picked, expected_r, margin))
+        }))
+    }
+}
+
+impl MetaVerdict {
+    /// The meta's verdict on its expected R `estimate`, the pick's `E'` plus the meta's calibrated
+    /// residual: accepted if it is finite and reaches `margin` (`R::reached_by`).
+    pub(super) fn of(estimate: f64, margin: R) -> Self {
+        match R::finite(estimate).filter(|r| margin.reached_by(r.as_f64())) {
+            Some(r) => Self::Accepted(r),
+            None => Self::Declined(estimate),
+        }
+    }
+
+    /// Returns whether the meta takes the trade.
+    pub(super) const fn accepted(self) -> bool {
+        matches!(self, Self::Accepted(_))
+    }
 }
 
 impl EvaluatedPick {
@@ -212,13 +247,7 @@ impl DecidingModels {
                 features: reads,
             }) => {
                 let delta = model.predict_delta(&reads.meta_row(features, payoffs, picked))?;
-                let estimate = picked.expected_r.as_f64() + delta;
-                Some(
-                    match R::finite(estimate).filter(|r| margin.reached_by(r.as_f64())) {
-                        Some(r) => MetaVerdict::Accepted(r),
-                        None => MetaVerdict::Declined(estimate),
-                    },
-                )
+                Some(MetaVerdict::of(picked.expected_r.as_f64() + delta, *margin))
             }
             Some(LoadedLevel::Pair { .. }) => {
                 unreachable!("a meta with a per-side `margin` behind a primary is refused at load")
@@ -256,16 +285,10 @@ impl DecidingModels {
         payoffs: PerSide<&[f64]>,
     ) -> anyhow::Result<SideEvaluation> {
         let expected = pair.expect(reads, features, payoffs)?;
-        let picked = payoff::pick(margins.sides().filter_map(|(side, margin)| {
-            let expected_r = R::finite(expected.of(side))?;
-            let picked = Picked {
-                side,
-                expected_r,
-                expected,
-            };
-            Some((picked, expected_r, margin))
-        }));
-        Ok(SideEvaluation { expected, picked })
+        Ok(SideEvaluation {
+            expected,
+            picked: Picked::among(expected, margins),
+        })
     }
 }
 

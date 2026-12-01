@@ -34,6 +34,7 @@ Released on TBD (UTC).
 - Added load-time checks of PerpetualBooster's `memory_limit`, `budget`, `iteration_limit` and `objective`, and of any learner's at `LearnerConfig::fit`
 - Added an average bag's rows and horizons to the LightGBM warnings of a level that cannot split, while it bags
 - Added the `ridge` learner, `learner = { kind = "ridge", lambda = 1.0 }`: a penalized line on standardized features, on squared error or Huber's loss
+- Added each calibrated level's picks to `train`'s report: the rows of its window its rule picks on its out-of-fold predictions
 
 ### Breaking Changes
 
