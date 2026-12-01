@@ -1,5 +1,5 @@
-//! PerpetualBooster trains gradient-boosted trees on squared loss. It stops at a budget, not at
-//! tuned settings. The budget stands in for LightGBM's settings, which PerpetualBooster has no
+//! PerpetualBooster trains gradient-boosted trees on squared loss, or on a Huber loss where set. It
+//! stops at a budget, not at tuned settings. The budget stands in for LightGBM's settings, which PerpetualBooster has no
 //! equivalent of.
 
 use anyhow::Context;
@@ -14,19 +14,71 @@ use super::{Learner, Predictor, SavedModel, TrainingSet};
 pub struct PerpetualConfig {
     /// The memory a fit may take, in GB.
     ///
-    /// Required, because unbounded a fit grows past 8 GB on a modest set. A fit refuses zero or
-    /// less, which makes the library panic.
+    /// Required, because unbounded a fit grows past 8 GB on a modest set. Zero or less makes the
+    /// library panic, so it is refused.
     pub memory_limit: f32,
-    /// How far boosting goes. A higher budget fits more and finer trees.
+    /// How far boosting goes, above nought. A higher budget fits more and finer trees.
     #[serde(default = "default_budget")]
     #[builder(default = default_budget())]
     pub budget: f32,
-    /// The most boosting rounds, applied below the budget's own stop. No limit if unset.
+    /// The most boosting rounds, applied below the budget's own stop, above nought. No limit if
+    /// unset.
     pub iteration_limit: Option<usize>,
     /// The seed for every draw.
     #[serde(default = "default_seed")]
     #[builder(default = default_seed())]
     pub seed: u64,
+    /// The loss the trees are grown on.
+    ///
+    /// Left at its default it is out of the learner's JSON, so the model set key
+    /// (`store::level_settings`) of a config that does not set it stays as it was.
+    #[serde(default, skip_serializing_if = "PerpetualObjective::is_squared_loss")]
+    #[builder(default)]
+    pub objective: PerpetualObjective,
+}
+
+/// The loss PerpetualBooster's trees are grown on, named as perpetual's `Objective` names it and
+/// set as `objective = "squared_loss"` or `objective = { huber_loss = { delta = 2.0 } }`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PerpetualObjective {
+    /// Squared error: the trees fit each row's expected label.
+    #[default]
+    SquaredLoss,
+    /// Huber's loss: squared within `delta` of the label and linear beyond, boosted from the
+    /// labels' weighted median.
+    ///
+    /// The trees no longer fit the expected label where the labels' tails are skewed: a fat tail
+    /// on one side is clipped and its mean lost.
+    HuberLoss {
+        /// The distance from the label, in the label's units, beyond which the loss is linear,
+        /// above nought and within an `f32`'s range, as perpetual takes it.
+        delta: f64,
+    },
+}
+
+impl PerpetualObjective {
+    const fn is_squared_loss(&self) -> bool {
+        matches!(self, Self::SquaredLoss)
+    }
+
+    const fn objective(self) -> Objective {
+        match self {
+            Self::SquaredLoss => Objective::SquaredLoss,
+            Self::HuberLoss { delta } => Objective::HuberLoss { delta: Some(delta) },
+        }
+    }
+
+    /// Whether a booster's `objective` is this loss, its parameter to the bit.
+    fn is(self, objective: &Objective) -> bool {
+        match (self, objective) {
+            (Self::SquaredLoss, Objective::SquaredLoss) => true,
+            (Self::HuberLoss { delta }, Objective::HuberLoss { delta: Some(saved) }) => {
+                delta.to_bits() == saved.to_bits()
+            }
+            _ => false,
+        }
+    }
 }
 
 const fn default_budget() -> f32 {
@@ -41,13 +93,58 @@ const fn default_seed() -> u64 {
 const WIDTH: &str = "width";
 
 impl PerpetualConfig {
-    /// Builds a booster of squared loss.
+    /// Checks the settings PerpetualBooster would panic on or not honor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `memory_limit` or `budget` is not a positive finite number.
+    /// - `iteration_limit` is nought, which fits no tree.
+    /// - A Huber `delta` is not a positive finite number as an `f32`, the precision perpetual
+    ///   takes it in: one under about `1.4e-45` becomes nought, one over about `3.4e38` infinite.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.memory_limit.is_finite() && self.memory_limit > 0.0,
+            "a memory limit of {} GB leaves PerpetualBooster nothing to fit in",
+            self.memory_limit
+        );
+        anyhow::ensure!(
+            self.budget.is_finite() && self.budget > 0.0,
+            "budget {} is not a positive finite number",
+            self.budget
+        );
+        anyhow::ensure!(
+            self.iteration_limit != Some(0),
+            "an iteration_limit of 0 fits no tree"
+        );
+
+        match self.objective {
+            PerpetualObjective::SquaredLoss => {}
+            PerpetualObjective::HuberLoss { delta } => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "perpetual casts delta to f32 itself; the cast is what is checked"
+                )]
+                let taken = delta as f32;
+                anyhow::ensure!(
+                    taken.is_finite() && taken > 0.0,
+                    "the huber_loss objective's delta {delta} is not a positive finite number in \
+                     f32's range, {:.1e} to {:.1e}, which perpetual takes it in",
+                    f32::from_bits(1),
+                    f32::MAX
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds a booster of the objective's loss.
     ///
     /// It fits on one thread, as LightGBM does, so results do not depend on the cores. Its splits
     /// give missing values a branch of their own.
     fn booster(&self) -> PerpetualBooster {
         PerpetualBooster::default()
-            .set_objective(Objective::SquaredLoss)
+            .set_objective(self.objective.objective())
             .set_budget(self.budget)
             .set_memory_limit(Some(self.memory_limit))
             .set_iteration_limit(self.iteration_limit)
@@ -59,11 +156,6 @@ impl PerpetualConfig {
 
 impl Learner for PerpetualConfig {
     fn fit(&self, set: &TrainingSet) -> anyhow::Result<Box<dyn Predictor>> {
-        anyhow::ensure!(
-            self.memory_limit > 0.0,
-            "a memory limit of {} GB leaves PerpetualBooster nothing to fit in",
-            self.memory_limit
-        );
         let width = set.width();
         let rows: Vec<&[f64]> = set.rows().collect();
 
@@ -79,13 +171,13 @@ impl Learner for PerpetualConfig {
             None,
         )?;
         booster.insert_metadata(WIDTH.to_string(), width.to_string());
-        Ok(Box::new(Perpetual::new(booster)?))
+        Ok(Box::new(Perpetual::new(booster, self.objective)?))
     }
 
     fn load(&self, saved: &SavedModel) -> anyhow::Result<Box<dyn Predictor>> {
         let booster = PerpetualBooster::from_json(saved.as_str())
             .context("not a saved PerpetualBooster model")?;
-        Ok(Box::new(Perpetual::new(booster)?))
+        Ok(Box::new(Perpetual::new(booster, self.objective)?))
     }
 }
 
@@ -95,7 +187,8 @@ struct Perpetual {
 }
 
 impl Perpetual {
-    fn new(booster: PerpetualBooster) -> anyhow::Result<Self> {
+    /// Wraps `booster`, refusing one of another loss than `objective`.
+    fn new(booster: PerpetualBooster, objective: PerpetualObjective) -> anyhow::Result<Self> {
         let width = booster
             .metadata
             .get(WIDTH)
@@ -104,8 +197,8 @@ impl Perpetual {
             .context("the width of a PerpetualBooster model")?;
         anyhow::ensure!(width > 0, "a PerpetualBooster model without features");
         anyhow::ensure!(
-            matches!(booster.cfg.objective, Objective::SquaredLoss),
-            "a PerpetualBooster model of a loss other than squared loss"
+            objective.is(&booster.cfg.objective),
+            "a PerpetualBooster model of a loss other than the learner's {objective:?}"
         );
         Ok(Self { booster, width })
     }
@@ -254,20 +347,112 @@ mod tests {
         assert!(high > 0.25 && low < -1.25, "{high}, {low}");
     }
 
-    #[rstest]
-    #[case::of_nought(0.0, "0 GB")]
-    #[case::below_nought(-1.0, "-1 GB")]
-    fn a_memory_limit_of_nothing_is_refused_at_fit(#[case] memory_limit: f32, #[case] limit: &str) {
-        let config = PerpetualConfig::builder()
-            .memory_limit(memory_limit)
-            .build();
+    fn at(objective: PerpetualObjective) -> PerpetualConfig {
+        PerpetualConfig::builder()
+            .memory_limit(1.0)
+            .objective(objective)
+            .build()
+    }
 
+    /// A config is checked as it loads, before any fit.
+    #[rstest]
+    #[case::a_memory_limit_of_nought(PerpetualConfig::builder().memory_limit(0.0).build(), "0 GB")]
+    #[case::a_memory_limit_below_nought(PerpetualConfig::builder().memory_limit(-1.0).build(), "-1 GB")]
+    #[case::a_memory_limit_not_a_number(
+        PerpetualConfig::builder().memory_limit(f32::NAN).build(),
+        "NaN GB"
+    )]
+    #[case::a_memory_limit_infinite(
+        PerpetualConfig::builder().memory_limit(f32::INFINITY).build(),
+        "inf GB"
+    )]
+    #[case::a_budget_of_nought(PerpetualConfig::builder().memory_limit(1.0).budget(0.0).build(), "budget")]
+    #[case::a_budget_below_nought(
+        PerpetualConfig::builder().memory_limit(1.0).budget(-0.5).build(),
+        "budget"
+    )]
+    #[case::a_budget_not_a_number(
+        PerpetualConfig::builder().memory_limit(1.0).budget(f32::NAN).build(),
+        "budget"
+    )]
+    #[case::an_iteration_limit_of_nought(
+        PerpetualConfig::builder().memory_limit(1.0).iteration_limit(0).build(),
+        "iteration_limit"
+    )]
+    #[case::a_huber_delta_of_nought(at(PerpetualObjective::HuberLoss { delta: 0.0 }), "delta")]
+    #[case::a_huber_delta_below_nought(at(PerpetualObjective::HuberLoss { delta: -1.0 }), "delta")]
+    #[case::a_huber_delta_not_a_number(at(PerpetualObjective::HuberLoss { delta: f64::NAN }), "delta")]
+    #[case::a_huber_delta_infinite(
+        at(PerpetualObjective::HuberLoss { delta: f64::INFINITY }),
+        "delta"
+    )]
+    #[case::a_huber_delta_nought_as_f32(at(PerpetualObjective::HuberLoss { delta: 1e-50 }), "f32")]
+    #[case::a_huber_delta_infinite_as_f32(at(PerpetualObjective::HuberLoss { delta: 1e40 }), "f32")]
+    fn a_setting_perpetual_would_not_honor_is_refused_at_load(
+        #[case] config: PerpetualConfig,
+        #[case] setting: &str,
+    ) {
         let err = LearnerConfig::Perpetual(config)
-            .fit(&missing_is_one())
+            .validate()
             .unwrap_err()
             .to_string();
 
-        assert!(err.contains(limit), "{err}");
+        assert!(err.contains(setting), "{err}");
+    }
+
+    #[rstest]
+    #[case::defaults(config())]
+    #[case::huber(at(PerpetualObjective::HuberLoss { delta: 2.0 }))]
+    fn a_setting_perpetual_honors_is_taken(#[case] config: PerpetualConfig) {
+        LearnerConfig::Perpetual(config).validate().unwrap();
+    }
+
+    /// One feature of one value leaves nothing to split on. 597 labels of 0 and 3 of 50R have a
+    /// mean of 0.25R, which squared loss predicts; Huber's loss boosts from their median, 0, and
+    /// its M-estimate at a `delta` of 1, `3 / 597`, stays within 0.01R of it.
+    #[rstest]
+    #[case::squared_loss(PerpetualObjective::SquaredLoss, 0.25, 1e-6)]
+    #[case::huber_loss(PerpetualObjective::HuberLoss { delta: 1.0 }, 0.0, 0.01)]
+    fn huber_loss_holds_outliers_off_where_squared_loss_follows_them(
+        #[case] objective: PerpetualObjective,
+        #[case] expected: f64,
+        #[case] tolerance: f64,
+    ) {
+        let labels: Vec<f64> = (0..600)
+            .map(|i| if i % 200 == 0 { 50.0 } else { 0.0 })
+            .collect();
+        let set = TrainingSet::new(1, vec![0.5; 600], labels).unwrap();
+
+        let model = LearnerConfig::Perpetual(at(objective)).fit(&set).unwrap();
+
+        let predicted = model.predict(&[0.5]).unwrap();
+        assert!((predicted - expected).abs() < tolerance, "{predicted}");
+    }
+
+    /// A model loads only by a learner of its loss, its parameter included.
+    #[rstest]
+    #[case::huber_by_squared_loss(PerpetualObjective::HuberLoss { delta: 2.0 }, PerpetualObjective::SquaredLoss)]
+    #[case::squared_by_huber_loss(PerpetualObjective::SquaredLoss, PerpetualObjective::HuberLoss { delta: 2.0 })]
+    #[case::huber_by_another_delta(
+        PerpetualObjective::HuberLoss { delta: 2.0 },
+        PerpetualObjective::HuberLoss { delta: 1.0 }
+    )]
+    fn a_model_of_another_loss_is_refused_at_load(
+        #[case] fitted: PerpetualObjective,
+        #[case] loading: PerpetualObjective,
+    ) {
+        let saved = LearnerConfig::Perpetual(at(fitted))
+            .fit(&step())
+            .unwrap()
+            .save()
+            .unwrap();
+
+        let err = LearnerConfig::Perpetual(at(loading))
+            .load(&saved)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains(&format!("{loading:?}")), "{err}");
     }
 
     // PerpetualBooster draws only on a large set, where each tree fits a sample of the rows, and

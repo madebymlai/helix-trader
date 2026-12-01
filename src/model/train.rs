@@ -1031,7 +1031,10 @@ mod tests {
             decide::{DecisionRule, FeatureRow},
             deciding::testing::UNCHANGED,
             features::FeatureSet,
-            learner::{LearnerConfig, LightGbmConfig, PerpetualConfig},
+            learner::{
+                LearnerConfig, LightGbmConfig, LightGbmObjective, PerpetualConfig,
+                PerpetualObjective,
+            },
             schedule::Retrain,
             store::{LoadedLevel, ModelStore},
             targets::{
@@ -1820,11 +1823,23 @@ mod tests {
     }
 
     /// Every row's long realizes `m - 0.25` and its short `-m - 0.25`, `m` a quarter of `mid_0`,
-    /// so their mean is -0.25 to the bit: each learner fits it with no slope.
+    /// so their mean is -0.25 to the bit: each learner fits it with no slope, under each of its
+    /// losses, Huber's included, as every residual is nought.
     #[rstest]
     #[case::lightgbm(LearnerConfig::LightGbm(LightGbmConfig::builder().build()))]
+    #[case::lightgbm_huber(LearnerConfig::LightGbm(
+        LightGbmConfig::builder()
+            .objective(LightGbmObjective::Huber { alpha: 2.0 })
+            .build()
+    ))]
     #[case::perpetual(LearnerConfig::Perpetual(
         PerpetualConfig::builder().memory_limit(1.0).build()
+    ))]
+    #[case::perpetual_huber_loss(LearnerConfig::Perpetual(
+        PerpetualConfig::builder()
+            .memory_limit(1.0)
+            .objective(PerpetualObjective::HuberLoss { delta: 2.0 })
+            .build()
     ))]
     #[case::baseline(LearnerConfig::Baseline {})]
     fn a_constant_mean_r_trains_each_learners_level_model_to_it_with_no_slope(

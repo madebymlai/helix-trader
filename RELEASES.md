@@ -29,6 +29,10 @@ Released on TBD (UTC).
 - Added load-time and fit-time warnings when a LightGBM level cannot form two leaves and will fit a constant model
 - Added `LevelFeatures::pair_names` and `pair_row`: a two-sided primary's row of its features, then `mean_<p>` and `diff_<p>` of the sides' payoffs
 - Added `"any"` as a side's margin in `[model.primary]`'s per-side `margin` (`SideMargin::Any`), which any finite expected R clears
+- Added LightGBM's `lambda_l2`, `bagging_fraction`, `bagging_freq`, `extra_trees`, `min_gain_to_split` and `max_depth`, each off by default
+- Added an opt-in Huber `objective` to LightGBM (`huber`) and PerpetualBooster (`huber_loss`); squared loss stays the default
+- Added load-time checks of PerpetualBooster's `memory_limit`, `budget`, `iteration_limit` and `objective`, and of any learner's at `LearnerConfig::fit`
+- Added an average bag's rows and horizons to the LightGBM warnings of a level that cannot split, while it bags
 
 ### Breaking Changes
 
@@ -67,6 +71,7 @@ Released on TBD (UTC).
 - Renamed `SideModel` to `ComponentModel`, removed `Pair::new` and `Pair::side`, and changed `StoredModel::load` to take its `ModelRole`; build a `Pair` variant
 - Changed `DecidingModels::pick_among` to take the primary's features and each side's payoffs; pass `DatasetRow::payoffs`
 - Changed `Margins` and `payoff::pick` to hold each side's margin as a `SideMargin`; write a margin `r` as `SideMargin::AtLeast(r)`
+- Changed `LightGbmConfig` and `PerpetualConfig` to hold their regularization and `objective`; build them by `builder()` or add the fields to literals
 
 ### Fixes
 
@@ -93,6 +98,7 @@ Released on TBD (UTC).
 - Changed the gated option series fill test to count each contract once, beside the definition recording its window's day as asked
 - Added synthetic calibration scenarios at a cost drawn per decision and on 1R and 2R brackets, and the calibrated level's error against the true level
 - Added synthetic calibration scenarios of a regularized LightGBM of 30 rounds, at a learning rate of 0.01 on an edge and of 0.001 on none
+- Added synthetic calibration scenarios of a weak edge over 10 features, a small window, tail and fat-tailed edges, a tight margin, Huber and PerpetualBooster
 
 ### Documentation Updates
 

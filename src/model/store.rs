@@ -1299,7 +1299,10 @@ mod tests {
             dataset::DatasetVenue,
             decide::DecisionRule,
             features::{FeatureSet, testing::last_mid},
-            learner::{LearnerConfig, TrainingSet},
+            learner::{
+                LearnerConfig, LightGbmConfig, LightGbmObjective, PerpetualConfig,
+                PerpetualObjective, TrainingSet,
+            },
             targets::Target,
         },
         strategy::requirements::DataRequirements,
@@ -1839,6 +1842,108 @@ mod tests {
             )
             .join(key)
         );
+    }
+
+    fn learned_by(learner: LearnerConfig) -> ModelConfig {
+        let mut config = config();
+        config.levels.primary.learner = learner;
+        config
+    }
+
+    /// The key of a learner whose settings are all at their defaults, as a literal pinned before
+    /// LightGBM's regularization and the learners' objectives could be set: a config setting none
+    /// of them keeps its model sets.
+    #[rstest]
+    #[case::lightgbm(
+        LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
+        "49a514e3f9b7984db18e3d69d1e97b9ef25f68ab6368893169360e0df711b0b3"
+    )]
+    #[case::lightgbm_at_a_negative_nought(
+        LearnerConfig::LightGbm(
+            LightGbmConfig::builder()
+                .lambda_l2(-0.0)
+                .min_gain_to_split(-0.0)
+                .build()
+        ),
+        "49a514e3f9b7984db18e3d69d1e97b9ef25f68ab6368893169360e0df711b0b3"
+    )]
+    #[case::perpetual(
+        LearnerConfig::Perpetual(PerpetualConfig::builder().memory_limit(1.0).build()),
+        "744dd04644506ea7c962be4d310ea45b40e16ce92c90d36e03f07376678f884d"
+    )]
+    fn a_learner_at_its_defaults_keeps_its_model_set_key(
+        #[case] learner: LearnerConfig,
+        #[case] key: &str,
+    ) {
+        assert_eq!(
+            models(Path::new("models"), &learned_by(learner)).directory(),
+            Path::new(
+                "models/STORE-001/\
+                 2ad911630951b06e2d09fceec24280f2907e0f247661e0ce12582e39d7b2f460"
+            )
+            .join(key)
+        );
+    }
+
+    fn lightgbm(builder: fn(LightGbmConfig) -> LightGbmConfig) -> LearnerConfig {
+        LearnerConfig::LightGbm(builder(LightGbmConfig::builder().build()))
+    }
+
+    fn perpetual(objective: PerpetualObjective) -> LearnerConfig {
+        LearnerConfig::Perpetual(
+            PerpetualConfig::builder()
+                .memory_limit(1.0)
+                .objective(objective)
+                .build(),
+        )
+    }
+
+    /// Setting any of them keys a store of its own.
+    #[rstest]
+    #[case::lambda_l2(LearnerConfig::LightGbm(LightGbmConfig::builder().build()), lightgbm(|c| LightGbmConfig { lambda_l2: 200.0, ..c }))]
+    #[case::bagging(
+        LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
+        lightgbm(|c| LightGbmConfig { bagging_fraction: 0.8, bagging_freq: 1, ..c })
+    )]
+    #[case::bagging_freq_alone(
+        LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
+        lightgbm(|c| LightGbmConfig { bagging_freq: 1, ..c })
+    )]
+    #[case::extra_trees(
+        LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
+        lightgbm(|c| LightGbmConfig { extra_trees: true, ..c })
+    )]
+    #[case::min_gain_to_split(
+        LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
+        lightgbm(|c| LightGbmConfig { min_gain_to_split: 0.5, ..c })
+    )]
+    #[case::max_depth(
+        LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
+        lightgbm(|c| LightGbmConfig { max_depth: Some(3), ..c })
+    )]
+    #[case::huber(
+        LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
+        lightgbm(|c| LightGbmConfig { objective: LightGbmObjective::Huber { alpha: 2.0 }, ..c })
+    )]
+    #[case::huber_of_another_alpha(
+        lightgbm(|c| LightGbmConfig { objective: LightGbmObjective::Huber { alpha: 2.0 }, ..c }),
+        lightgbm(|c| LightGbmConfig { objective: LightGbmObjective::Huber { alpha: 4.0 }, ..c })
+    )]
+    #[case::perpetual_huber_loss(
+        perpetual(PerpetualObjective::SquaredLoss),
+        perpetual(PerpetualObjective::HuberLoss { delta: 2.0 })
+    )]
+    fn a_learner_setting_its_regularization_or_objective_keys_another_store(
+        #[case] learner: LearnerConfig,
+        #[case] other: LearnerConfig,
+    ) {
+        let directory = |learner| {
+            models(Path::new("models"), &learned_by(learner))
+                .directory()
+                .to_path_buf()
+        };
+
+        assert_ne!(directory(learner), directory(other));
     }
 
     #[rstest]

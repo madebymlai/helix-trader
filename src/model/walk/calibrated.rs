@@ -2,14 +2,21 @@
 //! `Training::train_at` on each day of a span and judged out of sample by `WalkForward` on
 //! synthetic rows of a known edge.
 //!
-//! A decision every 15 minutes reads one feature, `x`, drawn standard normal, and opens one of
-//! three kinds of target (`Trades`):
+//! A decision every 15 minutes reads one feature, or 8 or 10, each drawn standard normal, and
+//! ranks its trades by `x`, of unit variance (`Edge`): the one feature, the mean of the first
+//! three over its standard deviation, or the one feature beyond 1.645 on either side, its 10% of
+//! tails, and nought between. It opens one of three kinds of target (`Trades`):
 //! - Time-only at one cost. Its trade moves by `m = ic x + sqrt(1 - ic^2) e + drift`, in R: the
-//!   long realizes `m - 0.05` and the short `-m - 0.05`, the 0.05 its commission, so the feature's
-//!   correlation with each side's R is `ic`. The noise `e` is standard normal, over a span of one
-//!   decision or, overlapping, of the sum of the steps of the decisions it spans, as Brownian
+//!   long realizes `m - 0.05` and the short `-m - 0.05`, the 0.05 its commission, so the ranking's
+//!   correlation with each side's R is `ic`. The noise `e` is standard normal, or of fat tails on
+//!   both sides (`Noise`): Student's t of 3 degrees of freedom over its standard deviation, or a
+//!   standard normal with a jump of 8R, up or down, on 1% of the decisions. The jumps raise the
+//!   noise's variance to 1.64, so under them the correlation is
+//!   `ic / sqrt(ic^2 + 1.64 (1 - ic^2))`, about 0.11 at an `ic` of 0.14. It is over a span of
+//!   one decision or, overlapping, the sum of the steps of the decisions it spans, as Brownian
 //!   increments over shared time are. The drift moves every row of the windows before the scored
-//!   span by `before` and those of the span by `after`.
+//!   span by `before` and those of the span by `after`. A tight stream costs, and trades from,
+//!   0.01R rather than 0.05R.
 //! - Time-only at a cost of its own: as above, with no drift, at a round trip's spread drawn
 //!   uniform in `[0, 0.25]` R and a commission in `[0.02, 0.05]` R at each decision, so that the
 //!   cost of each side spans 0.02R to 0.30R.
@@ -40,18 +47,27 @@
 //! predictions sit well under the R they rank. On an edge, at 30 rounds and a learning rate of
 //! 0.01, its trees take up about a quarter of what they foresee, and the side call's slope comes
 //! out far steeper than one. On no edge, at a learning rate of 0.001, the side call's slope, fitted
-//! on noise, comes out above 1.5 on about a third of the trains. Each scenario scores 20 days, 1920
-//! rows, on each of four seeds, and pools them. The oracle trades the side of the higher expected
-//! R where it clears 0.05R, the ranking's whole worth, which no drift moves. A pick's bias is its
-//! realized R less its expected R.
+//! on noise, comes out above 1.5 on about a third of the trains. A small window is 112 hours, 448
+//! rows, about a meta's: its folds of about 358 rows cannot hold the default's two leaves of 200
+//! horizons, so a bagged learner (`Learner::Bagged`) lowers that floor to 50 and regularizes by
+//! `lambda_l2` and bags instead. A Huber learner (`Learner::Huber`) is the default under Huber's
+//! loss, and PerpetualBooster (`Learner::Perpetual`) is fitted at its default budget. Each
+//! scenario scores 20 days, 1920 rows, on each of four seeds, `SEEDS`, and pools them; a figure a
+//! scenario's doc quotes is that pooled figure, as `--nocapture` prints it, unless it says it is
+//! of 16 seeds. The bounds of the scenarios added with the bagged, Huber and PerpetualBooster
+//! learners are set to hold on each of 16 seeds alone, `SEEDS` and 4 to 15, so that the four
+//! pooled pass by a margin; their docs give the worst seed of those 16 where it sets a bound. The oracle trades
+//! the side of the higher expected R where it clears the margin, the ranking's whole worth, which
+//! no drift moves. A pick's bias is its realized R less its expected R.
 //!
 //! A scenario's level error is the root mean square of its calibrated level `C'`, the mean of the
 //! sides' expected R, less the true level over the rows scored. It prints that error beside its
 //! figures, with the mean slopes of the level and the side call of its trains
 //! (`calibration::Ksplit`).
 //!
-//! The scenarios take about 2 minutes, so a plain `cargo test` and CI skip them: run them with
-//! `cargo test calibrated -- --ignored` when the calibration or the train changes.
+//! The scenarios take up to an hour, most of it PerpetualBooster's, so a plain `cargo test`
+//! and CI skip them: run them with `cargo test calibrated -- --ignored` when the calibration, the
+//! train or a learner's defaults change.
 
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -74,8 +90,8 @@ use crate::{
         config::{Label, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin},
         dataset::DatasetVenue,
         decide::{DecisionRule, FeatureRow},
-        features::{FeatureSet, testing::last_mid},
-        learner::{LearnerConfig, LightGbmConfig},
+        features::FeatureSet,
+        learner::{LearnerConfig, LightGbmConfig, LightGbmObjective, PerpetualConfig},
         store::StoredLevel,
         targets::{
             BracketSpec, Distance, Exit, Outcome, Outcomes, PerSide, Target, TargetConfig,
@@ -83,15 +99,17 @@ use crate::{
         },
         train::Training,
     },
-    strategy::{requirements::DataRequirements, risk::R},
+    strategy::{
+        Declared, EmaArgs, IndicatorsConfig, Series, requirements::DataRequirements, risk::R,
+    },
 };
 
 const GOLD: &str = "XAUUSD.ICMARKETS";
 const STRATEGY: &str = "CALIBRATED-001";
 
-/// Each side's cost on a time-only target at one cost, and each side's margin, in R.
+/// Each side's cost on a time-only target at one cost, and each side's margin, in R, unless a
+/// stream's `cost` is tighter.
 const COST: f64 = 0.05;
-const MARGIN: f64 = 0.05;
 
 /// The widest spread drawn, and the range of the commissions drawn, in R.
 const WIDEST_SPREAD: f64 = 0.25;
@@ -101,11 +119,30 @@ const COMMISSIONS: (f64, f64) = (0.02, 0.05);
 const TICKS_A_R: i64 = 40;
 
 const WINDOW_DAYS: i64 = 20;
+/// A small window, of 448 decisions, about a meta level's.
+const SMALL_WINDOW_HOURS: i64 = 112;
 const SCORED_DAYS: i64 = 20;
 const DECISIONS_A_DAY: i64 = 96;
 
 /// The seeds each scenario is drawn on.
 const SEEDS: [u64; 4] = [1, 2, 3, 108];
+
+/// The features a decision reads, of which a stream reads its `features` first.
+const FEATURES: [&str; 10] = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9"];
+
+/// The features a linear edge is spread over, equally.
+const INFORMATIVE: usize = 3;
+
+/// The quantile of the standard normal beyond which a tail edge pays, on either side: 10% of the
+/// decisions.
+const TAIL: f64 = 1.645;
+
+/// The standard deviation of `x` where `|x| > TAIL` and of nought elsewhere, for a standard normal
+/// `x`: `sqrt(2 (TAIL phi(TAIL) + 1 - Phi(TAIL)))`, `phi(1.645) = 0.10314`.
+const TAIL_SD: f64 = 0.662_8;
+
+/// The chance of a jump on a decision of `Noise::Jumps`, and its size in R.
+const JUMPS: (f64, f64) = (0.01, 8.0);
 
 /// A synthetic stream of rows.
 #[derive(Debug, Clone, Copy)]
@@ -117,6 +154,14 @@ struct Stream {
     /// The decisions each trade spans, one for trades that share no time.
     spans: i64,
     trades: Trades,
+    /// The features each decision reads, the first of them ranked by the edge.
+    features: usize,
+    edge: Edge,
+    noise: Noise,
+    /// The hours of each train's window.
+    window_hours: i64,
+    /// Each side's cost on a time-only target at one cost, and each side's margin, in R.
+    cost: f64,
     seed: u64,
 }
 
@@ -127,6 +172,41 @@ enum Learner {
     Default,
     /// LightGBM boosting `rounds` rounds at `learning_rate`.
     Regularized { rounds: u32, learning_rate: f64 },
+    /// LightGBM at its defaults under Huber's loss of `alpha`.
+    Huber { alpha: f64 },
+    /// LightGBM at a leaf floor of `min_sum_hessian_in_leaf`, penalized by `lambda_l2` and
+    /// growing each tree on a bag of `bagging_fraction`, drawn every round.
+    Bagged {
+        min_sum_hessian_in_leaf: f64,
+        lambda_l2: f64,
+        bagging_fraction: f64,
+    },
+    /// PerpetualBooster at `budget`.
+    Perpetual { budget: f32 },
+}
+
+/// How the features rank the trades: the ranking `s`, of unit variance, that the move holds `ic`
+/// of.
+#[derive(Debug, Clone, Copy)]
+enum Edge {
+    /// The mean of the first `INFORMATIVE` features, or of every feature where fewer, scaled to
+    /// unit variance.
+    Linear,
+    /// The first feature where it is beyond `TAIL` on either side, and nought elsewhere, over
+    /// `TAIL_SD`.
+    Tails,
+}
+
+/// The noise of a time-only target's move.
+#[derive(Debug, Clone, Copy)]
+enum Noise {
+    /// Standard normal.
+    Normal,
+    /// Student's t of 3 degrees of freedom, over its standard deviation, `sqrt(3)`.
+    StudentT3,
+    /// Standard normal, and a jump of `JUMPS.1` R, up or down alike, on `JUMPS.0` of the
+    /// decisions.
+    Jumps,
 }
 
 /// The target each decision opens.
@@ -232,23 +312,48 @@ fn scored() -> (Timestamp, Timestamp) {
 }
 
 fn config(stream: Stream) -> ModelConfig {
-    // A 20-day window of 10-span trades holds ~153 fold horizons, so min_sum_hessian_in_leaf =
-    // 20.0 (200.0 / 10) sizes leaves to ~13% of fold horizons, matching 200.0 on disjoint spans.
+    // A 20-day window of 10-span trades holds ~153 fold horizons, so the default
+    // min_sum_hessian_in_leaf over 10 (20.0 of 200.0) sizes leaves to ~13% of fold horizons, as
+    // the default does on disjoint spans.
     #[allow(clippy::cast_precision_loss, reason = "a few decisions")]
-    let min_sum_hessian_in_leaf = 200.0 / stream.spans as f64;
-    let learner = LearnerConfig::LightGbm(match stream.learner {
-        Learner::Default => LightGbmConfig::builder()
-            .min_sum_hessian_in_leaf(min_sum_hessian_in_leaf)
-            .build(),
+    let min_sum_hessian_in_leaf =
+        LightGbmConfig::builder().build().min_sum_hessian_in_leaf / stream.spans as f64;
+    let lightgbm = LightGbmConfig::builder().min_sum_hessian_in_leaf(min_sum_hessian_in_leaf);
+    let learner = match stream.learner {
+        Learner::Default => LearnerConfig::LightGbm(lightgbm.build()),
         Learner::Regularized {
             rounds,
             learning_rate,
-        } => LightGbmConfig::builder()
-            .min_sum_hessian_in_leaf(min_sum_hessian_in_leaf)
-            .num_iterations(rounds)
-            .learning_rate(learning_rate)
-            .build(),
-    });
+        } => LearnerConfig::LightGbm(
+            lightgbm
+                .num_iterations(rounds)
+                .learning_rate(learning_rate)
+                .build(),
+        ),
+        Learner::Huber { alpha } => LearnerConfig::LightGbm(
+            lightgbm
+                .objective(LightGbmObjective::Huber { alpha })
+                .build(),
+        ),
+        Learner::Bagged {
+            min_sum_hessian_in_leaf,
+            lambda_l2,
+            bagging_fraction,
+        } => LearnerConfig::LightGbm(
+            LightGbmConfig::builder()
+                .min_sum_hessian_in_leaf(min_sum_hessian_in_leaf)
+                .lambda_l2(lambda_l2)
+                .bagging_fraction(bagging_fraction)
+                .bagging_freq(1)
+                .build(),
+        ),
+        Learner::Perpetual { budget } => LearnerConfig::Perpetual(
+            PerpetualConfig::builder()
+                .memory_limit(1.0)
+                .budget(budget)
+                .build(),
+        ),
+    };
     let limit = quarter() * i32::try_from(stream.spans).unwrap();
     let spec = match stream.trades {
         Trades::TimeOnly | Trades::TimeOnlyAtCosts => Target::builder()
@@ -283,11 +388,11 @@ fn config(stream: Stream) -> ModelConfig {
             primary: LevelConfig::builder()
                 .label(Label::NetR(NetR {
                     margin: Margin::PerSide(Margins {
-                        long: Some(SideMargin::AtLeast(R::new(MARGIN))),
-                        short: Some(SideMargin::AtLeast(R::new(MARGIN))),
+                        long: Some(SideMargin::AtLeast(R::new(stream.cost))),
+                        short: Some(SideMargin::AtLeast(R::new(stream.cost))),
                     }),
                 }))
-                .window(SignedDuration::from_hours(24 * WINDOW_DAYS))
+                .window(SignedDuration::from_hours(stream.window_hours))
                 .min_horizons(100)
                 .learner(learner)
                 .build(),
@@ -296,8 +401,30 @@ fn config(stream: Stream) -> ModelConfig {
         .build()
 }
 
+/// The stream's features, each a last mid under a name of `FEATURES`; the rows' values are the
+/// stream's own.
+fn features(stream: Stream) -> Rc<FeatureSet> {
+    let names = &FEATURES[..stream.features];
+    let tables: IndicatorsConfig = toml::from_str(
+        &names
+            .iter()
+            .map(|name| format!(r#"{name} = {{ period = 1, price_type = "MID" }}"#))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let quotes = [Series::quotes(InstrumentId::from(GOLD))];
+    names
+        .iter()
+        .fold(FeatureSet::builder(), |builder, &name| {
+            builder.feature(&quotes, Declared::<EmaArgs>::new(name), &tables)
+        })
+        .build()
+        .unwrap()
+}
+
 fn blueprint(stream: Stream) -> ModelBlueprint {
-    let features: Rc<FeatureSet> = last_mid(InstrumentId::from(GOLD)).build().unwrap();
+    let features = features(stream);
     let requirements = DataRequirements {
         bar_types: vec![],
         ticks: vec![crate::strategy::requirements::TickSeries {
@@ -320,6 +447,42 @@ fn blueprint(stream: Stream) -> ModelBlueprint {
 fn normal(rng: &mut fastrand::Rng) -> f64 {
     let (u, v) = (1.0 - rng.f64(), rng.f64());
     (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+}
+
+/// A step of the move's noise.
+fn noise(rng: &mut fastrand::Rng, noise: Noise) -> f64 {
+    match noise {
+        Noise::Normal => normal(rng),
+        Noise::StudentT3 => {
+            let z = normal(rng);
+            let chi_squared: f64 = (0..3).map(|_| normal(rng).powi(2)).sum();
+            z / (chi_squared / 3.0).sqrt() / 3.0_f64.sqrt()
+        }
+        Noise::Jumps => {
+            let jump = if rng.f64() < JUMPS.0 {
+                if rng.bool() { JUMPS.1 } else { -JUMPS.1 }
+            } else {
+                0.0
+            };
+            normal(rng) + jump
+        }
+    }
+}
+
+/// The ranking of a decision of `features`, of unit variance.
+fn ranking(edge: Edge, features: &[f64]) -> f64 {
+    match edge {
+        Edge::Linear => {
+            let informative = &features[..INFORMATIVE.min(features.len())];
+            #[allow(clippy::cast_precision_loss, reason = "a few features")]
+            let count = informative.len() as f64;
+            informative.iter().sum::<f64>() / count.sqrt()
+        }
+        Edge::Tails => {
+            let x = features[0];
+            if x.abs() > TAIL { x / TAIL_SD } else { 0.0 }
+        }
+    }
 }
 
 /// The commission of a decision at a cost of its own.
@@ -417,7 +580,7 @@ fn rows(stream: Stream) -> Vec<(PerSide<f64>, TargetRow)> {
     let mut rng = fastrand::Rng::with_seed(stream.seed);
     let count = DECISIONS_A_DAY * (WINDOW_DAYS + SCORED_DAYS + 2);
     let steps: Vec<f64> = (0..count + stream.spans)
-        .map(|_| normal(&mut rng))
+        .map(|_| noise(&mut rng, stream.noise))
         .collect();
     #[allow(clippy::cast_precision_loss, reason = "a few decisions")]
     let spread = (stream.spans as f64).sqrt();
@@ -431,7 +594,8 @@ fn rows(stream: Stream) -> Vec<(PerSide<f64>, TargetRow)> {
     };
     (0..count)
         .map(|i| {
-            let x = normal(&mut rng);
+            let features: Vec<f64> = (0..stream.features).map(|_| normal(&mut rng)).collect();
+            let x = ranking(stream.edge, &features);
             let at = start() + quarter() * i32::try_from(i).unwrap();
             let ns = UnixNanos::from(at);
             let i = usize::try_from(i).unwrap();
@@ -447,7 +611,7 @@ fn rows(stream: Stream) -> Vec<(PerSide<f64>, TargetRow)> {
                 .mul_add(x, (1.0 - stream.ic.powi(2)).sqrt() * noise)
                 + drift;
             let drawn = match stream.trades {
-                Trades::TimeOnly => time_only(stream.ic * x, m, 0.0, COST),
+                Trades::TimeOnly => time_only(stream.ic * x, m, 0.0, stream.cost),
                 Trades::TimeOnlyAtCosts => {
                     let spread = WIDEST_SPREAD * rng.f64();
                     time_only(stream.ic * x, m, spread, commission(&mut rng))
@@ -457,7 +621,7 @@ fn rows(stream: Stream) -> Vec<(PerSide<f64>, TargetRow)> {
             let row = TargetRow {
                 decision: FeatureRow {
                     strategy_id: StrategyId::from(STRATEGY),
-                    features: vec![x],
+                    features,
                     ts_event: ns,
                     ts_init: ns,
                 },
@@ -506,7 +670,7 @@ fn figures(stream: Stream) -> Figures {
             .iter()
             .map(|ksplit| ksplit.side_call.beta)
             .sum(),
-        ..judge(&walk, &rows, (from, to))
+        ..judge(&walk, &rows, (from, to), stream.cost)
     }
 }
 
@@ -540,6 +704,7 @@ fn judge(
     walk: &WalkForward,
     rows: &[(PerSide<f64>, TargetRow)],
     (from, to): (Timestamp, Timestamp),
+    margin: f64,
 ) -> Figures {
     let mut scored = walk.dataset.read(from, to).unwrap();
     scored.retain(|row| row.ts_event < UnixNanos::from(to));
@@ -573,9 +738,9 @@ fn judge(
         .values()
         .filter_map(|(expected, row)| {
             if expected.long >= expected.short {
-                (expected.long >= MARGIN).then(|| r(&row.outcomes.long))
+                (expected.long >= margin).then(|| r(&row.outcomes.long))
             } else {
-                (expected.short >= MARGIN).then(|| r(&row.outcomes.short))
+                (expected.short >= margin).then(|| r(&row.outcomes.short))
             }
         })
         .sum();
@@ -598,6 +763,11 @@ const fn stream(ic: f64, drift: (f64, f64), spans: i64) -> Stream {
         drift,
         spans,
         trades: Trades::TimeOnly,
+        features: 1,
+        edge: Edge::Linear,
+        noise: Noise::Normal,
+        window_hours: 24 * WINDOW_DAYS,
+        cost: COST,
         seed: 0,
     }
 }
@@ -605,24 +775,72 @@ const fn stream(ic: f64, drift: (f64, f64), spans: i64) -> Stream {
 /// A disjoint stream of no drift of `trades`.
 const fn opening(ic: f64, trades: Trades) -> Stream {
     Stream {
-        ic,
-        learner: Learner::Default,
-        drift: (0.0, 0.0),
-        spans: 1,
         trades,
-        seed: 0,
+        ..stream(ic, (0.0, 0.0), 1)
     }
+}
+
+/// A disjoint time-only stream of no drift whose decisions read `features` features.
+const fn wide(ic: f64, features: usize) -> Stream {
+    Stream {
+        features,
+        ..stream(ic, (0.0, 0.0), 1)
+    }
+}
+
+/// `stream` trained on windows of `SMALL_WINDOW_HOURS`.
+const fn small(stream: Stream) -> Stream {
+    Stream {
+        window_hours: SMALL_WINDOW_HOURS,
+        ..stream
+    }
+}
+
+/// A disjoint time-only stream of no drift ranked by its one feature's tails.
+const fn tails(ic: f64) -> Stream {
+    Stream {
+        edge: Edge::Tails,
+        ..stream(ic, (0.0, 0.0), 1)
+    }
+}
+
+/// `stream` of `noise`.
+const fn noisy(stream: Stream, noise: Noise) -> Stream {
+    Stream { noise, ..stream }
+}
+
+/// `stream` at a cost and a margin of `cost`.
+const fn costing(stream: Stream, cost: f64) -> Stream {
+    Stream { cost, ..stream }
+}
+
+/// LightGBM at its defaults under Huber's loss of an `alpha` of 2R.
+const HUBER: Learner = Learner::Huber { alpha: 2.0 };
+
+/// LightGBM at a leaf floor of 50 horizons, penalized by a `lambda_l2` of 200 and bagged at 0.8.
+const BAGGED: Learner = Learner::Bagged {
+    min_sum_hessian_in_leaf: 50.0,
+    lambda_l2: 200.0,
+    bagging_fraction: 0.8,
+};
+
+/// PerpetualBooster at its default budget.
+const PERPETUAL: Learner = Learner::Perpetual { budget: 0.5 };
+
+/// `stream` fitted by `learner`.
+const fn learned(stream: Stream, learner: Learner) -> Stream {
+    Stream { learner, ..stream }
 }
 
 /// `stream` fitted by LightGBM boosting `rounds` rounds at `learning_rate`.
 const fn regularized(stream: Stream, rounds: u32, learning_rate: f64) -> Stream {
-    Stream {
-        learner: Learner::Regularized {
+    learned(
+        stream,
+        Learner::Regularized {
             rounds,
             learning_rate,
         },
-        ..stream
-    }
+    )
 }
 
 /// The figures of `stream` on each of `SEEDS`, pooled, printed as `--nocapture` shows them.
@@ -656,6 +874,9 @@ fn pooled(stream: Stream) -> Figures {
 #[case::symmetric_bracket(opening(0.0, Trades::Bracket { take_profit: 1 }))]
 #[case::asymmetric_bracket(opening(0.0, Trades::Bracket { take_profit: 2 }))]
 #[case::regularized(regularized(stream(0.0, (0.0, 0.0), 1), 30, 0.001))]
+#[case::student_t3(noisy(stream(0.0, (0.0, 0.0), 1), Noise::StudentT3))]
+#[case::huber_jumps(learned(noisy(stream(0.0, (0.0, 0.0), 1), Noise::Jumps), HUBER))]
+#[case::perpetual_wide(learned(wide(0.0, 10), PERPETUAL))]
 #[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
 fn on_no_edge_the_calibration_fires_on_hardly_any_row(#[case] stream: Stream) {
     let figures = pooled(stream);
@@ -723,4 +944,115 @@ fn at_a_cost_of_its_own_the_calibrated_level_is_the_cost(#[case] stream: Stream)
     let figures = pooled(stream);
 
     assert!(figures.level_rmse() < 0.01, "{figures:?}");
+}
+
+/// Ten features, of which none ranks the trades, give the trees more noise to split on, and
+/// jumps a few rows' outliers; a bagged learner on a small window splits where the default cannot
+/// (see `on_a_small_window_the_default_learner_fits_constant_models_and_picks_nothing`). Pooled,
+/// they fire on none of the rows, 0.04% and 2.5%. Alone, the worst of 16 seeds fires on 4.7%,
+/// 1.1% and 5.7%, past the 1% of `on_no_edge_the_calibration_fires_on_hardly_any_row`, so the
+/// bound is 6%.
+#[rstest]
+#[case::wide(wide(0.0, 10))]
+#[case::jumps(noisy(stream(0.0, (0.0, 0.0), 1), Noise::Jumps))]
+#[case::bagged_small_window(learned(small(wide(0.0, 8)), BAGGED))]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+fn on_no_edge_of_many_features_or_jumps_the_calibration_fires_on_few_rows(#[case] stream: Stream) {
+    let figures = pooled(stream);
+
+    assert!(figures.picks * 100 <= 6 * figures.rows, "{figures:?}");
+}
+
+/// At a cost and a margin of 0.01R, a ranking no better than chance clears the margin by chance:
+/// pooled, on 5.5% of the rows of one feature and 4.0% of ten. Alone, the worst of 16 seeds
+/// fires on 22% and 37%, so the bound is 40%.
+#[rstest]
+#[case::disjoint(costing(stream(0.0, (0.0, 0.0), 1), 0.01))]
+#[case::wide(costing(wide(0.0, 10), 0.01))]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+fn on_no_edge_at_a_tight_margin_the_calibration_fires_on_many_rows(#[case] stream: Stream) {
+    let figures = pooled(stream);
+
+    assert!(figures.picks * 100 <= 40 * figures.rows, "{figures:?}");
+}
+
+/// A small window's folds of about 358 rows cannot hold the default's two leaves of 200 horizons
+/// each, so each fold's model is constant, the calibration's slopes nought, and no row is picked,
+/// whether the features rank the trades or not.
+#[rstest]
+#[case::moderate(small(wide(0.14, 8)))]
+#[case::no_edge(small(wide(0.0, 8)))]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+fn on_a_small_window_the_default_learner_fits_constant_models_and_picks_nothing(
+    #[case] stream: Stream,
+) {
+    let figures = pooled(stream);
+
+    assert_eq!(figures.picks, 0, "{figures:?}");
+}
+
+/// A leaf floor of 50 horizons, with `lambda_l2` and bags to hold the leaves off noise, splits a
+/// small window where the default's 200 cannot: pooled, its picks capture 11% of the oracle's
+/// profit, against none, and realize 0.03R less than they expect. Alone, the worst of 16 seeds
+/// captures -4% and errs by 0.15R, so the bounds are -5% and 0.2R.
+#[rstest]
+#[case::moderate(learned(small(wide(0.14, 8)), BAGGED))]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+fn a_bagged_learner_splits_a_small_window_the_default_learner_cannot(#[case] stream: Stream) {
+    let figures = pooled(stream);
+
+    assert!(figures.picks > 0, "{figures:?}");
+    assert!(figures.captured() > -0.05, "{figures:?}");
+    assert!(figures.bias().abs() < 0.2, "{figures:?}");
+}
+
+/// The same learner isolates a feature's 10% of tails, which a leaf of 200 horizons cannot:
+/// pooled, its picks capture 54% of the oracle's profit against the default's 5%, and realize
+/// 0.01R more than they expect. Alone, the worst of 16 seeds captures none of it, picking no row,
+/// and the worst that picks errs by 0.16R, so the bounds are -5% and, where it picks, 0.2R.
+#[rstest]
+#[case::moderate(learned(tails(0.1), BAGGED))]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+fn a_bagged_learner_isolates_an_edge_in_a_features_tails(#[case] stream: Stream) {
+    let figures = pooled(stream);
+
+    assert!(figures.captured() > -0.05, "{figures:?}");
+    assert!(
+        figures.picks == 0 || figures.bias().abs() < 0.2,
+        "{figures:?}"
+    );
+}
+
+/// Noise of fat tails on both sides. Huber's loss, holding each row's gradient to 2R, keeps a few
+/// outliers from steering the splits: pooled, it captures 0.66 of the oracle's profit on jumps
+/// against L2's 0.46, and 0.71 on Student's t against 0.59. A few jumps of 8R swing a seed's picks
+/// far more than Student's t does: alone, the worst of 16 seeds errs by 0.07R on t under L2,
+/// 0.05R under Huber, 0.31R on jumps under L2 and 0.13R under Huber, so the bounds of `bias` are
+/// 0.1R, 0.1R, 0.35R and 0.15R.
+#[rstest]
+#[case::student_t3(noisy(stream(0.14, (0.0, 0.0), 1), Noise::StudentT3), 0.1)]
+#[case::huber_student_t3(learned(noisy(stream(0.14, (0.0, 0.0), 1), Noise::StudentT3), HUBER), 0.1)]
+#[case::jumps(noisy(stream(0.14, (0.0, 0.0), 1), Noise::Jumps), 0.35)]
+#[case::huber_jumps(learned(noisy(stream(0.14, (0.0, 0.0), 1), Noise::Jumps), HUBER), 0.15)]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+fn on_a_fat_tailed_edge_the_picks_earn_what_they_expect(#[case] stream: Stream, #[case] bias: f64) {
+    let figures = pooled(stream);
+
+    assert!(figures.picks > 0, "{figures:?}");
+    assert!(figures.bias().abs() < bias, "{figures:?}");
+}
+
+/// A weak edge spread over 3 of 10 features, and an edge in one feature's tails, are ones the
+/// default learner barely finds: pooled, its picks capture 3% and 5% of the oracle's profit, and
+/// PerpetualBooster's -1% of the weak edge. On some seeds the few picks lose: alone, the worst of
+/// 16 seeds gives back 17%, 11% and 25%, so the bound is -30%.
+#[rstest]
+#[case::weak_wide(wide(0.08, 10))]
+#[case::tails(tails(0.1))]
+#[case::perpetual_weak_wide(learned(wide(0.08, 10), PERPETUAL))]
+#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+fn on_an_edge_the_default_learner_barely_finds_the_picks_lose_little(#[case] stream: Stream) {
+    let figures = pooled(stream);
+
+    assert!(figures.captured() > -0.3, "{figures:?}");
 }
