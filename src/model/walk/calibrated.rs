@@ -36,9 +36,11 @@
 //! overlapping ones: a 20-day window of 10-span trades holds ~153 fold horizons, so
 //! `min_sum_hessian_in_leaf = 20.0` sizes leaves to ~13% of fold horizons), trained daily on a
 //! window of 20 days, 1920 rows, each side trading from 0.05R. A regularized learner
-//! (`Learner::Regularized`) boosts 30 rounds at a learning rate of 0.01 instead, so its trees take
-//! up about a quarter of what they foresee and its predictions sit well under the R they rank: its
-//! calibration slopes come out far steeper than one. Each scenario scores 20 days, 1920
+//! (`Learner::Regularized`) boosts fewer rounds at a lower learning rate instead, so its
+//! predictions sit well under the R they rank. On an edge, at 30 rounds and a learning rate of
+//! 0.01, its trees take up about a quarter of what they foresee, and the side call's slope comes
+//! out far steeper than one. On no edge, at a learning rate of 0.001, the side call's slope, fitted
+//! on noise, comes out above 1.5 on about a third of the trains. Each scenario scores 20 days, 1920
 //! rows, on each of four seeds, and pools them. The oracle trades the side of the higher expected
 //! R where it clears 0.05R, the ranking's whole worth, which no drift moves. A pick's bias is its
 //! realized R less its expected R.
@@ -123,8 +125,8 @@ struct Stream {
 enum Learner {
     /// LightGBM at its defaults.
     Default,
-    /// LightGBM boosting 30 rounds at a learning rate of 0.01.
-    Regularized,
+    /// LightGBM boosting `rounds` rounds at `learning_rate`.
+    Regularized { rounds: u32, learning_rate: f64 },
 }
 
 /// The target each decision opens.
@@ -238,10 +240,13 @@ fn config(stream: Stream) -> ModelConfig {
         Learner::Default => LightGbmConfig::builder()
             .min_sum_hessian_in_leaf(min_sum_hessian_in_leaf)
             .build(),
-        Learner::Regularized => LightGbmConfig::builder()
+        Learner::Regularized {
+            rounds,
+            learning_rate,
+        } => LightGbmConfig::builder()
             .min_sum_hessian_in_leaf(min_sum_hessian_in_leaf)
-            .num_iterations(30)
-            .learning_rate(0.01)
+            .num_iterations(rounds)
+            .learning_rate(learning_rate)
             .build(),
     });
     let limit = quarter() * i32::try_from(stream.spans).unwrap();
@@ -609,10 +614,13 @@ const fn opening(ic: f64, trades: Trades) -> Stream {
     }
 }
 
-/// `stream` fitted by the regularized learner.
-const fn regularized(stream: Stream) -> Stream {
+/// `stream` fitted by LightGBM boosting `rounds` rounds at `learning_rate`.
+const fn regularized(stream: Stream, rounds: u32, learning_rate: f64) -> Stream {
     Stream {
-        learner: Learner::Regularized,
+        learner: Learner::Regularized {
+            rounds,
+            learning_rate,
+        },
         ..stream
     }
 }
@@ -647,7 +655,7 @@ fn pooled(stream: Stream) -> Figures {
 #[case::at_costs(opening(0.0, Trades::TimeOnlyAtCosts))]
 #[case::symmetric_bracket(opening(0.0, Trades::Bracket { take_profit: 1 }))]
 #[case::asymmetric_bracket(opening(0.0, Trades::Bracket { take_profit: 2 }))]
-#[case::regularized(regularized(stream(0.0, (0.0, 0.0), 1)))]
+#[case::regularized(regularized(stream(0.0, (0.0, 0.0), 1), 30, 0.001))]
 #[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
 fn on_no_edge_the_calibration_fires_on_hardly_any_row(#[case] stream: Stream) {
     let figures = pooled(stream);
@@ -678,7 +686,7 @@ fn on_a_known_edge_the_picks_earn_what_they_expect(#[case] stream: Stream) {
 /// 60% of the oracle's profit, as the default learner's do, and realize what they expect to within
 /// 0.1R.
 #[rstest]
-#[case::moderate(regularized(stream(0.14, (0.0, 0.0), 1)))]
+#[case::moderate(regularized(stream(0.14, (0.0, 0.0), 1), 30, 0.01))]
 #[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
 fn a_regularized_learners_picks_are_calibrated_up_to_what_they_foresee(#[case] stream: Stream) {
     let figures = pooled(stream);

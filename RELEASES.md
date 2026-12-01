@@ -90,7 +90,7 @@ Released on TBD (UTC).
 - Changed the Rust formatting check to `nautilus_engineering`'s `check-rust-formatting`, over whole files and module declaration order
 - Changed the gated option series fill test to count each contract once, beside the definition recording its window's day as asked
 - Added synthetic calibration scenarios at a cost drawn per decision and on 1R and 2R brackets, and the calibrated level's error against the true level
-- Added synthetic calibration scenarios of a regularized LightGBM, 30 rounds at a learning rate of 0.01, on an edge and on none
+- Added synthetic calibration scenarios of a regularized LightGBM of 30 rounds, at a learning rate of 0.01 on an edge and of 0.001 on none
 
 ### Documentation Updates
 
