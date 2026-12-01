@@ -51,7 +51,7 @@ pub enum PerpetualObjective {
     /// on one side is clipped and its mean lost.
     HuberLoss {
         /// The distance from the label, in the label's units, beyond which the loss is linear,
-        /// above nought.
+        /// above nought and within an `f32`'s range, as perpetual takes it.
         delta: f64,
     },
 }
@@ -98,7 +98,8 @@ impl PerpetualConfig {
     ///
     /// Returns an error if:
     /// - `memory_limit` or `budget` is not a positive finite number.
-    /// - A Huber `delta` is not a positive finite number.
+    /// - A Huber `delta` is not a positive finite number as an `f32`, the precision perpetual
+    ///   takes it in: one under about `1.4e-45` becomes nought, one over about `3.4e38` infinite.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.memory_limit.is_finite() && self.memory_limit > 0.0,
@@ -113,10 +114,20 @@ impl PerpetualConfig {
 
         match self.objective {
             PerpetualObjective::SquaredLoss => {}
-            PerpetualObjective::HuberLoss { delta } => anyhow::ensure!(
-                delta.is_finite() && delta > 0.0,
-                "the huber_loss objective's delta {delta} is not a positive finite number"
-            ),
+            PerpetualObjective::HuberLoss { delta } => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "perpetual casts delta to f32 itself; the cast is what is checked"
+                )]
+                let taken = delta as f32;
+                anyhow::ensure!(
+                    taken.is_finite() && taken > 0.0,
+                    "the huber_loss objective's delta {delta} is not a positive finite number in \
+                     f32's range, {:.1e} to {:.1e}, which perpetual takes it in",
+                    f32::from_bits(1),
+                    f32::MAX
+                );
+            }
         }
         Ok(())
     }
@@ -382,6 +393,8 @@ mod tests {
         at(PerpetualObjective::HuberLoss { delta: f64::INFINITY }),
         "delta"
     )]
+    #[case::a_huber_delta_nought_as_f32(at(PerpetualObjective::HuberLoss { delta: 1e-50 }), "f32")]
+    #[case::a_huber_delta_infinite_as_f32(at(PerpetualObjective::HuberLoss { delta: 1e40 }), "f32")]
     fn a_setting_perpetual_would_not_honor_is_refused_at_load(
         #[case] config: PerpetualConfig,
         #[case] setting: &str,
