@@ -64,6 +64,20 @@ pub struct Line {
 }
 
 impl Line {
+    /// Fits the line of `realized` R on `predictions`, row `i` spanning `spans`' span `i`: the
+    /// shrunk slope (`fit_shrunk_slope`) through their means.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no row, or the slices and `spans` differ in length.
+    pub fn fit(predictions: &[f64], realized: &[f64], spans: &Spans) -> anyhow::Result<Self> {
+        let (x_mean, beta, y_mean) = fit_rows(predictions, realized, spans)?;
+        Ok(Self {
+            alpha: beta.mul_add(-x_mean, y_mean),
+            beta,
+        })
+    }
+
     /// The line at `x`.
     #[must_use]
     pub fn apply(&self, x: f64) -> f64 {
@@ -81,6 +95,17 @@ pub struct CenteredSlope {
 }
 
 impl CenteredSlope {
+    /// Fits the slope of `realized` R on `predictions`, row `i` spanning `spans`' span `i`: the
+    /// shrunk slope (`fit_shrunk_slope`), centered on the mean prediction, with no intercept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no row, or the slices and `spans` differ in length.
+    pub fn fit(predictions: &[f64], realized: &[f64], spans: &Spans) -> anyhow::Result<Self> {
+        let (center, beta, _) = fit_rows(predictions, realized, spans)?;
+        Ok(Self { center, beta })
+    }
+
     /// The slope at `x`.
     #[must_use]
     pub fn apply(&self, x: f64) -> f64 {
@@ -127,10 +152,10 @@ impl Ksplit {
     ///
     /// # Errors
     ///
-    /// Returns an error if there is no row, or a row has neither one side nor two.
+    /// Returns an error if there is no row, `spans` holds a span for other than each row, or a
+    /// row has neither one side nor two.
     pub fn fit(rows: &[Vec<(f64, f64)>], spans: &Spans) -> anyhow::Result<Self> {
         anyhow::ensure!(!rows.is_empty(), "no row to calibrate the models on");
-        debug_assert_eq!(rows.len(), spans.len(), "a span for each row");
         let pair = match rows[0].len() {
             1 => false,
             2 => true,
@@ -145,22 +170,17 @@ impl Ksplit {
                 )
             })
             .unzip();
-        let (c_mean, beta, r_mean) = fit_shrunk_slope(&c, &r, spans);
-        let side_call = pair.then(|| {
+        let level = Line::fit(&c, &r, spans)?;
+        let side_call = if pair {
             let (d, t): (Vec<f64>, Vec<f64>) = rows
                 .iter()
                 .map(|sides| (sides[0].0 - sides[1].0, sides[0].1 - sides[1].1))
                 .unzip();
-            let (center, beta, _) = fit_shrunk_slope(&d, &t, spans);
-            CenteredSlope { center, beta }
-        });
-        Ok(Self {
-            level: Line {
-                alpha: beta.mul_add(-c_mean, r_mean),
-                beta,
-            },
-            side_call,
-        })
+            Some(CenteredSlope::fit(&d, &t, spans)?)
+        } else {
+            None
+        };
+        Ok(Self { level, side_call })
     }
 
     /// Returns the calibrated expectation of `predictions`, the long's first.
@@ -173,6 +193,27 @@ impl Ksplit {
         };
         Expected { level, side_call }
     }
+}
+
+/// Returns `fit_shrunk_slope` of `realized` on `predictions` over `spans`.
+///
+/// # Errors
+///
+/// Returns an error if there is no row, or the slices and `spans` differ in length.
+fn fit_rows(
+    predictions: &[f64],
+    realized: &[f64],
+    spans: &Spans,
+) -> anyhow::Result<(f64, f64, f64)> {
+    let rows = predictions.len();
+    anyhow::ensure!(rows > 0, "no row to calibrate on");
+    anyhow::ensure!(
+        realized.len() == rows && spans.len() == rows,
+        "{rows} predictions to calibrate on {} realized R over {} spans",
+        realized.len(),
+        spans.len()
+    );
+    Ok(fit_shrunk_slope(predictions, realized, spans))
 }
 
 /// Returns the means of `x` and `y` and the least-squares slope of `y` on `x`, shrunk by its
@@ -377,9 +418,9 @@ mod tests {
         near(fit.level.alpha, 0.4);
     }
 
-    /// The residuals `±k` in a pattern orthogonal to `x`, so the least-squares slope stays 0.5
-    /// whatever `k`.
-    fn noisy(k: f64) -> Vec<Vec<(f64, f64)>> {
+    /// The predictions `0..40` and R `0.5 x` plus residuals `±k` in a pattern orthogonal to `x`, so
+    /// the least-squares slope stays 0.5 whatever `k`.
+    fn noisy_line(k: f64) -> (Vec<f64>, Vec<f64>) {
         let xs: Vec<f64> = (0..40).map(f64::from).collect();
         let ys: Vec<f64> = xs
             .iter()
@@ -389,6 +430,12 @@ mod tests {
                 0.5f64.mul_add(*x, e)
             })
             .collect();
+        (xs, ys)
+    }
+
+    /// The rows of one side of `noisy_line(k)`.
+    fn noisy(k: f64) -> Vec<Vec<(f64, f64)>> {
+        let (xs, ys) = noisy_line(k);
         one_side(&xs, &ys)
     }
 
@@ -628,6 +675,80 @@ mod tests {
             trending.apply(&[0.6 + lean, 0.0]).side_call,
             flat.apply(&[0.6, 0.0]).side_call,
         );
+    }
+
+    /// The line through the means, 1.5 and 1: a noiseless `R = 0.25 + 0.5 x` keeps both, `2 x + 1`
+    /// over `x` of mean 3 is clipped to 1.5 through `7 - 1.5 * 3`, and R falling as `x` rises fits
+    /// the mean R 0.4. The shrunk slope of `noisy_line(8.0)` is the one worked in
+    /// `a_slope_shrinks_by_its_t_statistic_over_its_rows_spans`.
+    #[rstest]
+    #[case::noiseless(&[0.0, 1.0, 2.0, 3.0], &[0.25, 0.75, 1.25, 1.75], 0.25, 0.5)]
+    #[case::clipped(&[0.0, 2.0, 4.0, 6.0], &[1.0, 5.0, 9.0, 13.0], 2.5, 1.5)]
+    #[case::the_wrong_way(&[0.0, 1.0, 2.0, 3.0], &[0.9, 0.4, 0.5, -0.2], 0.4, 0.0)]
+    #[case::shrunk(
+        &noisy_line(8.0).0,
+        &noisy_line(8.0).1,
+        1.148_521_724_787_671_6,
+        0.441_101_450_010_888_63
+    )]
+    fn a_line_is_the_shrunk_slope_of_r_on_the_predictions_through_their_means(
+        #[case] predictions: &[f64],
+        #[case] realized: &[f64],
+        #[case] alpha: f64,
+        #[case] beta: f64,
+    ) {
+        let line = Line::fit(predictions, realized, &disjoint(predictions.len())).unwrap();
+
+        near(line.alpha, alpha);
+        near(line.beta, beta);
+    }
+
+    /// The slope through the mean prediction with no intercept: a noiseless `T = 0.5 + 0.75 D`
+    /// over `D` of mean 0.5 keeps its slope, the intercept 0.5 going nowhere, and R falling as the
+    /// predictions rise fits none. The shrunk slope of `noisy_line(8.0)`, centered on 19.5, is the
+    /// one worked in `a_slope_shrinks_by_its_t_statistic_over_its_rows_spans`.
+    #[rstest]
+    #[case::noiseless(&[1.0, -1.0, 2.0, 0.0], &[1.25, -0.25, 2.0, 0.5], 0.5, 0.75)]
+    #[case::the_wrong_way(&[0.0, 1.0, 2.0, 3.0], &[0.9, 0.4, 0.5, -0.2], 1.5, 0.0)]
+    #[case::shrunk(&noisy_line(8.0).0, &noisy_line(8.0).1, 19.5, 0.441_101_450_010_888_63)]
+    fn a_centered_slope_is_the_shrunk_slope_of_r_on_the_predictions_through_their_mean(
+        #[case] predictions: &[f64],
+        #[case] realized: &[f64],
+        #[case] center: f64,
+        #[case] beta: f64,
+    ) {
+        let slope =
+            CenteredSlope::fit(predictions, realized, &disjoint(predictions.len())).unwrap();
+
+        near(slope.center, center);
+        near(slope.beta, beta);
+    }
+
+    /// Each refusal names the counts it was given.
+    #[rstest]
+    #[case::no_row(&[], &[], 0, &["no row"])]
+    #[case::fewer_realized_than_predictions(&[0.0, 1.0, 2.0], &[0.5, 0.75], 3, &["3", "2"])]
+    #[case::more_spans_than_rows(&[0.0, 1.0, 2.0], &[0.5, 0.75, 1.0], 5, &["3", "5"])]
+    fn a_line_or_centered_slope_of_no_row_or_of_slices_of_other_lengths_is_refused(
+        #[case] predictions: &[f64],
+        #[case] realized: &[f64],
+        #[case] spans: usize,
+        #[case] facts: &[&str],
+    ) {
+        let whys = [
+            Line::fit(predictions, realized, &disjoint(spans))
+                .unwrap_err()
+                .to_string(),
+            CenteredSlope::fit(predictions, realized, &disjoint(spans))
+                .unwrap_err()
+                .to_string(),
+        ];
+
+        for why in whys {
+            for fact in facts {
+                assert!(why.contains(fact), "{why} names no {fact}");
+            }
+        }
     }
 
     #[rstest]
