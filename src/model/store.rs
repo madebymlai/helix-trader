@@ -274,6 +274,16 @@ impl ModelRole {
         }
     }
 
+    /// Whether this role is calibrated alone, with a level line in its manifest: a one-sided
+    /// primary's model or a meta's. A two-sided primary's level and side-call models are
+    /// calibrated by their pair.
+    const fn calibrated_alone(self) -> bool {
+        match self {
+            Self::Long | Self::Short | Self::Meta => true,
+            Self::Level | Self::SideCall => false,
+        }
+    }
+
     /// The name of its model's file: its name, or `MODEL` for a meta.
     fn file(self) -> String {
         let stem = match self {
@@ -291,15 +301,21 @@ impl StoredModel {
     /// # Errors
     ///
     /// Returns an error if:
+    /// - `role` is calibrated by its pair (`ModelRole::Level` or `ModelRole::SideCall`).
     /// - Its manifest names another role.
+    /// - Its manifest has no level line.
     /// - The model cannot be loaded or fails a check.
-    /// - Its manifest has no level line, as a two-sided primary's models.
     pub fn load(
         &self,
         role: ModelRole,
         feature_names: &[String],
         fingerprint: &str,
     ) -> anyhow::Result<LoadedModel> {
+        anyhow::ensure!(
+            role.calibrated_alone(),
+            "a {} model is calibrated by its pair, not alone",
+            role.name()
+        );
         self.ensure_role(role)?;
         let Some(calibration) = self.manifest.calibration else {
             anyhow::bail!(
@@ -318,14 +334,20 @@ impl StoredModel {
     ///
     /// # Errors
     ///
-    /// Returns an error if its manifest names another role, the model cannot be loaded or fails a
-    /// check (see `checked`), or its manifest has a level line of its own.
+    /// Returns an error if `role` is calibrated alone, its manifest names another role, its
+    /// manifest has a level line of its own, or the model cannot be loaded or fails a check
+    /// (see `checked`).
     fn load_component(
         &self,
         role: ModelRole,
         feature_names: &[String],
         fingerprint: &str,
     ) -> anyhow::Result<ComponentModel> {
+        anyhow::ensure!(
+            !role.calibrated_alone(),
+            "a {} model is calibrated alone, not by a pair",
+            role.name()
+        );
         self.ensure_role(role)?;
         anyhow::ensure!(
             self.manifest.calibration.is_none(),
@@ -1399,12 +1421,7 @@ mod tests {
                 target: config().target,
                 role,
                 learner: LearnerConfig::Fake {},
-                calibration: (!matches!(role, ModelRole::Level | ModelRole::SideCall)).then_some(
-                    Line {
-                        alpha: 0.1,
-                        beta: 0.5,
-                    },
-                ),
+                calibration: role.calibrated_alone().then_some(PAIR.level),
                 baseline: 0.5,
                 out_of_fold: None,
                 probes: rows
@@ -1833,9 +1850,8 @@ mod tests {
         assert!((prediction - 0.225).abs() < 1e-12, "{prediction}");
     }
 
-    /// Loads a model of `stored` as calibrated alone, or as a two-sided primary's, as `role`.
-    fn loaded_as(stored: ModelRole, alone: bool, role: ModelRole) -> anyhow::Result<()> {
-        let stored = model(stored, &[]);
+    /// Loads `stored` as calibrated alone, or as a two-sided primary's, as `role`.
+    fn loaded_as(stored: &StoredModel, alone: bool, role: ModelRole) -> anyhow::Result<()> {
         let (names, fingerprint) = (&stored.manifest.feature_names, &stored.manifest.fingerprint);
         if alone {
             stored.load(role, names, fingerprint).map(drop)
@@ -1844,47 +1860,93 @@ mod tests {
         }
     }
 
-    /// A model is loaded as the role its file holds, which its manifest names, and with the
-    /// calibration that role has: a level line of its own calibrated alone, none in a two-sided
-    /// primary. Each refusal names the roles.
+    /// A model is loaded as the role its file holds, which its manifest names, and only through
+    /// the load matching how that role is calibrated. Each refusal names the roles.
     #[rstest]
     #[case::a_level_model_calibrated_alone(
         ModelRole::Level,
+        Some(PAIR.level),
         true,
         ModelRole::Level,
-        &["no level line", "level"]
+        &["level", "by its pair"]
+    )]
+    #[case::a_side_call_model_calibrated_alone(
+        ModelRole::SideCall,
+        None,
+        true,
+        ModelRole::SideCall,
+        &["side_call", "by its pair"]
     )]
     #[case::a_long_model_in_a_pair(
         ModelRole::Long,
+        None,
         false,
         ModelRole::Long,
-        &["a level line of its own", "long"]
+        &["long", "calibrated alone"]
     )]
     #[case::a_long_model_as_the_short(
         ModelRole::Long,
+        Some(PAIR.level),
         true,
         ModelRole::Short,
         &["role long", "short model"]
     )]
     #[case::a_side_call_model_as_the_level(
         ModelRole::SideCall,
+        None,
         false,
         ModelRole::Level,
         &["role side_call", "level model"]
     )]
     #[case::a_meta_model_as_the_long(
         ModelRole::Meta,
+        Some(PAIR.level),
         true,
         ModelRole::Long,
         &["role meta", "long model"]
     )]
     fn a_model_is_refused_at_another_roles_load(
         #[case] stored: ModelRole,
+        #[case] calibration: Option<Line>,
         #[case] alone: bool,
         #[case] role: ModelRole,
         #[case] facts: &[&str],
     ) {
-        let why = loaded_as(stored, alone, role).unwrap_err().to_string();
+        let mut stored = model(stored, &[]);
+        stored.manifest.calibration = calibration;
+
+        let why = loaded_as(&stored, alone, role).unwrap_err().to_string();
+
+        for fact in facts {
+            assert!(why.contains(fact), "{why} names no {fact}");
+        }
+    }
+
+    /// A model calibrated alone needs its level line, and a two-sided primary's model must have
+    /// none of its own.
+    #[rstest]
+    #[case::a_long_model_without_a_level_line(
+        ModelRole::Long,
+        None,
+        true,
+        &["no level line", "long"]
+    )]
+    #[case::a_level_model_with_a_level_line(
+        ModelRole::Level,
+        Some(PAIR.level),
+        false,
+        &["a level line of its own", "level"]
+    )]
+    fn a_model_with_the_other_rules_calibration_is_refused_at_load(
+        #[case] role: ModelRole,
+        #[case] calibration: Option<Line>,
+        #[case] alone: bool,
+        #[case] facts: &[&str],
+    ) {
+        let mut stored = model(role, &[]);
+        stored.manifest.calibration = calibration;
+
+        let why = loaded_as(&stored, alone, role).unwrap_err().to_string();
 
         for fact in facts {
             assert!(why.contains(fact), "{why} names no {fact}");
