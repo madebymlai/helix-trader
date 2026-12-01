@@ -307,14 +307,17 @@ fn assert_figures(report: &[&str], lines: &[&str]) {
     for line in lines {
         assert!(report.contains(line), "{line}: {report:#?}");
     }
-    let rows = report.iter().filter(|line| line.starts_with("  Rows of "));
-    assert_eq!(
-        rows.count(),
-        lines
-            .iter()
-            .filter(|line| line.starts_with("  Rows of "))
-            .count()
-    );
+
+    for figure in ["  Rows of ", "  Picks of "] {
+        assert_eq!(
+            report
+                .iter()
+                .filter(|line| line.starts_with(figure))
+                .count(),
+            lines.iter().filter(|line| line.starts_with(figure)).count(),
+            "{figure}: {report:#?}"
+        );
+    }
 }
 
 fn assert_no_performance(report: &[&str]) {
@@ -336,7 +339,8 @@ fn assert_no_performance(report: &[&str]) {
     }
 }
 
-/// The train at t writes the 21st alone, as the 22nd's last decision does not settle by t.
+/// The train at t writes the 21st alone, as the 22nd's last decision does not settle by t. The
+/// primary's margin of `any` picks every row of its window.
 #[rstest]
 fn a_train_reports_its_model_set_run_figures_dataset_days_and_rows_of_its_window_and_folds() {
     let catalog = catalog();
@@ -350,18 +354,20 @@ fn a_train_reports_its_model_set_run_figures_dataset_days_and_rows_of_its_window
 
     let store = model_store(CONFIG, &models);
 
-    for (stdout, at, days, rows) in [
+    for (stdout, at, days, rows, picks) in [
         (
             &first,
             t(),
             "2 built, 0 cached",
             "46 in the window (46.00 horizons), 36 fitting the smallest fold (36.00 horizons)",
+            "46 of 46 rows",
         ),
         (
             &second,
             later,
             "2 built, 1 cached",
             "45 in the window (45.00 horizons), 36 fitting the smallest fold (36.00 horizons)",
+            "45 of 45 rows",
         ),
     ] {
         let report = report(stdout, at);
@@ -379,13 +385,15 @@ fn a_train_reports_its_model_set_run_figures_dataset_days_and_rows_of_its_window
             &[
                 &format!("  Dataset days: {days}"),
                 &format!("  Rows of the primary: {rows}, min_horizons 1"),
+                &format!("  Picks of the primary: {picks}"),
             ],
         );
         assert_no_performance(&report);
     }
 }
 
-/// The train at t builds the 20th to the 22nd, from the window of its out-of-fold pair.
+/// The train at t builds the 20th to the 22nd, from the window of its out-of-fold pair. The pairs'
+/// margin of `any` and the meta's of -1e9R pick every row of their windows.
 #[rstest]
 fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta() {
     let catalog = walk(
@@ -407,16 +415,20 @@ fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta
             "  Dataset days: 3 built, 0 cached",
             "  Rows of the primary: 46 in the window (46.00 horizons), 36 fitting the smallest \
              fold (36.00 horizons), min_horizons 1",
+            "  Picks of the primary: 46 of 46 rows",
             "  Rows of the out-of-fold pair: 46 in the window (46.00 horizons), 36 fitting the \
              smallest fold (36.00 horizons), min_horizons 1",
+            "  Picks of the out-of-fold pair: 46 of 46 rows",
             "  Rows of the meta: 24 in the window (24.00 horizons), 19 fitting the smallest fold \
              (19.00 horizons), min_horizons 1",
+            "  Picks of the meta: 24 of 24 rows",
         ],
     );
     assert_no_performance(&report);
 }
 
-/// When the meta fails, no sides are fitted, as the meta trains first.
+/// When the meta fails, no sides are fitted, as the meta trains first. A level a train did not
+/// calibrate reports no picks.
 #[rstest]
 #[case::primary(
     of_min_horizons(37),
@@ -434,6 +446,7 @@ fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta
         "  Dataset days: 3 built, 0 cached",
         "  Rows of the out-of-fold pair: 46 in the window (46.00 horizons), 36 fitting the \
          smallest fold (36.00 horizons), min_horizons 1",
+        "  Picks of the out-of-fold pair: 46 of 46 rows",
         "  Rows of the meta: 24 in the window (24.00 horizons), 19 fitting the smallest fold \
          (19.00 horizons), min_horizons 20",
     ],

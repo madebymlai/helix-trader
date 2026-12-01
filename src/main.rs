@@ -64,7 +64,8 @@ enum Command {
     /// Trains the strategy's models at one time, or at each retrain time in a span, for those
     /// without a model valid from that time. Replays the days its dataset lacks. Prints a report
     /// for each train: the model set published or already published, or why the train failed, plus
-    /// its times, memory, dataset days and rows per slice. Fails if any train failed.
+    /// its times, memory, dataset days, rows per slice and each calibrated level's picks of its
+    /// window's rows. Fails if any train failed.
     Train(Box<TrainArgs>),
 }
 

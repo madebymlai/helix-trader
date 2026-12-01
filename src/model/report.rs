@@ -10,6 +10,9 @@
 //! - The rows and independent horizons (`spans::Horizons`) of the windows of the primary, the
 //!   out-of-fold pair and the meta, and of each level's smallest fold training set (by horizons),
 //!   beside each level's `min_horizons`.
+//! - Each level's picks once it is calibrated: the rows of its window its rule picks on the
+//!   out-of-fold predictions it was calibrated on (`train::Rows::picked`). No count is a warning
+//!   or a failure.
 //!
 //! The process figures are read once at the end of a train (`Meter::lap`). Wall time comes from
 //! Nautilus' real-time clock. CPU time and peak memory come from `getrusage` (`RUSAGE_SELF`),
@@ -175,6 +178,7 @@ impl Display for Report<'_> {
                 window,
                 fold_training,
                 min_horizons,
+                picked,
             }) = rows
             {
                 let Slice { rows, horizons } = window;
@@ -182,12 +186,19 @@ impl Display for Report<'_> {
                     f,
                     "  Rows of the {name}: {rows} in the window ({horizons} horizons), "
                 )?;
-                let Slice { rows, horizons } = fold_training;
+                let Slice {
+                    rows: fitting,
+                    horizons,
+                } = fold_training;
                 writeln!(
                     f,
-                    "{rows} fitting the smallest fold ({horizons} horizons), min_horizons \
+                    "{fitting} fitting the smallest fold ({horizons} horizons), min_horizons \
                      {min_horizons}"
                 )?;
+
+                if let Some(picked) = picked {
+                    writeln!(f, "  Picks of the {name}: {picked} of {rows} rows")?;
+                }
             }
         }
         Ok(())
@@ -228,8 +239,15 @@ mod tests {
         }
     }
 
-    /// The window and smallest-fold slices of rows of uniqueness `weight` each.
-    fn rows(window: usize, fold_training: usize, weight: f64, min_horizons: usize) -> Rows {
+    /// The window and smallest-fold slices of rows of uniqueness `weight` each, and the window's
+    /// rows `picked`, if the level was calibrated.
+    fn rows(
+        window: usize,
+        fold_training: usize,
+        weight: f64,
+        min_horizons: usize,
+        picked: Option<usize>,
+    ) -> Rows {
         let slice = |rows| Slice {
             rows,
             horizons: Horizons::of(&vec![weight; rows]),
@@ -238,6 +256,7 @@ mod tests {
             window: slice(window),
             fold_training: slice(fold_training),
             min_horizons,
+            picked,
         }
     }
 
@@ -251,7 +270,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_published_model_set_reports_its_directory_and_every_figure() {
+    fn a_published_model_set_reports_its_directory_every_figure_and_each_levels_picks() {
         let trained = Trained {
             outcome: Outcome::Published {
                 model_set: PathBuf::from("models/key/2026-10-23T00:00:00Z"),
@@ -261,9 +280,9 @@ mod tests {
                     built: 1,
                     cached: 2,
                 }),
-                primary: Some(rows(46, 34, 0.25, 1)),
-                out_of_fold: Some(rows(44, 33, 1.0, 1)),
-                meta: Some(rows(24, 18, 0.5, 2)),
+                primary: Some(rows(46, 34, 0.25, 1, Some(0))),
+                out_of_fold: Some(rows(44, 33, 1.0, 1, Some(44))),
+                meta: Some(rows(24, 18, 0.5, 2, Some(7))),
             },
         };
 
@@ -277,15 +296,19 @@ mod tests {
              \x20 Dataset days: 1 built, 2 cached\n\
              \x20 Rows of the primary: 46 in the window (11.50 horizons), 34 fitting the smallest \
              fold (8.50 horizons), min_horizons 1\n\
+             \x20 Picks of the primary: 0 of 46 rows\n\
              \x20 Rows of the out-of-fold pair: 44 in the window (44.00 horizons), 33 fitting the \
              smallest fold (33.00 horizons), min_horizons 1\n\
+             \x20 Picks of the out-of-fold pair: 44 of 44 rows\n\
              \x20 Rows of the meta: 24 in the window (12.00 horizons), 18 fitting the smallest \
-             fold (9.00 horizons), min_horizons 2\n"
+             fold (9.00 horizons), min_horizons 2\n\
+             \x20 Picks of the meta: 7 of 24 rows\n"
         );
     }
 
     #[rstest]
-    fn a_failed_train_reports_its_reason_and_the_figures_it_reached() {
+    fn a_failed_train_reports_its_reason_and_the_figures_it_reached_and_no_picks_of_a_level_it_did_not_calibrate()
+     {
         let trained = Trained {
             outcome: Outcome::Failed(Failure::Error("0 rows to fit fold 1 of 5 on".to_string())),
             reached: Reached {
@@ -293,7 +316,7 @@ mod tests {
                     built: 3,
                     cached: 0,
                 }),
-                out_of_fold: Some(rows(12, 0, 1.0, 1)),
+                out_of_fold: Some(rows(12, 0, 1.0, 1, None)),
                 ..Reached::default()
             },
         };

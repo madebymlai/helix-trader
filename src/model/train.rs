@@ -98,8 +98,9 @@
 //!
 //! A train never errors. A failure is an outcome with its reason (`Failure`). It publishes nothing,
 //! and the current model set keeps deciding. `Reached` holds the figures the train reached, whether
-//! it failed or not: the days read, and the rows of each window and of its smallest fold's training
-//! beside the minimum (`model::report`).
+//! it failed or not: the days read, the rows of each window and of its smallest fold's training
+//! beside the minimum, and once a level is calibrated, the rows of its window its rule picks on
+//! its calibrated out-of-fold predictions, by the decision's rules (`model::report`).
 
 use std::{fmt::Display, ops::Range, path::PathBuf};
 
@@ -109,10 +110,10 @@ use nautilus_core::UnixNanos;
 
 use super::{
     blueprint::Stored,
-    calibration::{CenteredSlope, Ksplit, Line},
+    calibration::{CenteredSlope, Expected, Ksplit, Line},
     config::{Label, Levels, Margin, Margins, NetR, Traded},
     dataset::{Dataset, DatasetRow, DaysRead, SchemaMismatch},
-    deciding::DecidingModels,
+    deciding::{DecidingModels, MetaVerdict, Picked},
     earnings::Example,
     features::LevelFeatures,
     learner::{LearnerConfig, Model, TrainingSet},
@@ -125,6 +126,7 @@ use super::{
     },
     targets::{Side, TargetConfig, TargetRow},
 };
+use crate::strategy::risk::R;
 
 /// The number of folds a level's window is calibrated in.
 pub const CALIBRATION_FOLDS: usize = 5;
@@ -230,13 +232,17 @@ pub struct Slice {
     pub horizons: Horizons,
 }
 
-/// The rows and horizons of a level's window, the smallest fold's training set (by horizons), and
-/// the fewest horizons each fold must reach.
+/// The rows and horizons of a level's window, the smallest fold's training set (by horizons), the
+/// fewest horizons each fold must reach, and the window's rows the level's rule picks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rows {
     pub window: Slice,
     pub fold_training: Slice,
     pub min_horizons: usize,
+    /// The rows of the window whose out-of-fold predictions, calibrated, the level's rule picks:
+    /// a pair's when it picks a side (`Picked::among`), a meta's when it takes the trade
+    /// (`MetaVerdict::of`). `None` until the level's calibration is fitted and finite.
+    pub picked: Option<usize>,
 }
 
 /// Why a train failed.
@@ -332,15 +338,19 @@ impl Training {
             unreachable!("a primary with a single `margin` is refused at load")
         };
         let meta = match (&self.levels.meta, fits.out_of_fold) {
-            (Some(level), Some(out_of_fold))
-                if matches!(
-                    level.label,
-                    Label::NetR(NetR {
-                        margin: Margin::Single(_)
-                    })
-                ) =>
-            {
-                let meta = self.meta(level, margins, out_of_fold, at, &rows, reached)?;
+            (
+                Some(
+                    level @ Fitting {
+                        label:
+                            Label::NetR(NetR {
+                                margin: Margin::Single(margin),
+                            }),
+                        ..
+                    },
+                ),
+                Some(out_of_fold),
+            ) => {
+                let meta = self.meta(level, *margin, margins, out_of_fold, at, &rows, reached)?;
                 Some(StoredLevel::One(Box::new(meta)))
             }
             (Some(_), _) => unreachable!(
@@ -359,8 +369,8 @@ impl Training {
         })
     }
 
-    /// Learns the meta model of `level` at `at` from the picks on `rows` of the out-of-fold pair,
-    /// whose sides trade from `margins`.
+    /// Learns the meta model of `level`, which takes a trade from `margin`, at `at` from the picks
+    /// on `rows` of the out-of-fold pair, whose sides trade from `margins`.
     ///
     /// # Errors
     ///
@@ -368,9 +378,14 @@ impl Training {
     /// - The out-of-fold pair's fit fails, naming it.
     /// - A model fails to predict.
     /// - The meta's fit or check fails, naming the meta.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the meta's level and rule, its pair's, and its figures"
+    )]
     fn meta(
         &self,
         level: &Fitting,
+        margin: R,
         margins: Margins,
         out_of_fold: Fit,
         at: Timestamp,
@@ -402,6 +417,7 @@ impl Training {
             .collect();
         let realized: Vec<f64> = examples.iter().map(Example::realized).collect();
         let residuals: Vec<f64> = examples.iter().map(Example::residual).collect();
+        let expected: Vec<R> = examples.iter().map(|example| example.expected_r).collect();
         let rows: Vec<Vec<f64>> = examples
             .into_iter()
             .map(|example| example.features)
@@ -414,6 +430,17 @@ impl Training {
         let (refit, slope) = level
             .cross_fit_meta(&spans, labeled, &realized, &mut reached.meta)
             .context("fitting the meta model")?;
+        record_picks(
+            &mut reached.meta,
+            refit
+                .out_of_fold
+                .iter()
+                .zip(&expected)
+                .filter(|&(&prediction, &expected_r)| {
+                    MetaVerdict::of(expected_r, slope.apply(prediction), margin).accepted()
+                })
+                .count(),
+        );
         self.stored(
             level,
             &refit,
@@ -475,6 +502,19 @@ impl Training {
                     },
                     reached,
                 )?;
+                record_picks(
+                    reached,
+                    pair_picks(
+                        level_fit
+                            .out_of_fold
+                            .iter()
+                            .zip(&side_call_fit.out_of_fold)
+                            .map(|(&level_prediction, &side_call_prediction)| {
+                                calibration.apply(level_prediction, side_call_prediction)
+                            }),
+                        margins,
+                    ),
+                );
                 let stored = StoredLevel::Orthogonal {
                     level: Box::new(self.stored(
                         level,
@@ -524,6 +564,16 @@ impl Training {
                     },
                     reached,
                 )?;
+                record_picks(
+                    reached,
+                    pair_picks(
+                        refit.out_of_fold.iter().map(|&prediction| Expected {
+                            level: line.apply(prediction),
+                            side_call: 0.0,
+                        }),
+                        margins,
+                    ),
+                );
                 let stored = StoredLevel::One(Box::new(self.stored(
                     level,
                     &refit,
@@ -813,6 +863,7 @@ impl Fitting {
             window,
             fold_training,
             min_horizons,
+            picked: None,
         });
         anyhow::ensure!(
             !folds.is_empty(),
@@ -910,6 +961,23 @@ fn failed(e: &anyhow::Error) -> Outcome {
         Some(mismatch) => Failure::SchemaMismatch(mismatch.to_string()),
         None => Failure::Error(format!("{e:#}")),
     })
+}
+
+/// Returns how many of the rows of `expected`, a pair's calibrated expectations, pick a side
+/// that `margins` trades (`Picked::among`).
+fn pair_picks(expected: impl Iterator<Item = Expected>, margins: Margins) -> usize {
+    expected
+        .filter(|&expected| Picked::among(expected, margins).is_some())
+        .count()
+}
+
+/// Records `picked` in `reached`, the rows of a level that `Fitting::ensure_rows` recorded before
+/// the level's calibration.
+fn record_picks(reached: &mut Option<Rows>, picked: usize) {
+    let Some(rows) = reached else {
+        unreachable!("a level's rows are recorded before it is calibrated")
+    };
+    rows.picked = Some(picked);
 }
 
 /// Evaluates `fitted` on every row of `labeled`, row `i` spanning `spans[i]`, checking that each
@@ -1225,7 +1293,13 @@ mod tests {
         }
     }
 
-    fn counted(window: usize, fold_training: usize, min_horizons: usize) -> Rows {
+    /// A level's rows of disjoint spans, and the window's rows `picked`, if it was calibrated.
+    fn counted(
+        window: usize,
+        fold_training: usize,
+        min_horizons: usize,
+        picked: Option<usize>,
+    ) -> Rows {
         let disjoint = |rows| Slice {
             rows,
             horizons: Horizons::of(&vec![1.0; rows]),
@@ -1234,6 +1308,7 @@ mod tests {
             window: disjoint(window),
             fold_training: disjoint(fold_training),
             min_horizons,
+            picked,
         }
     }
 
@@ -1381,7 +1456,7 @@ mod tests {
 
     /// The fake predicts the mean label of the rows it was fitted on where `mid_0` is missing: the
     /// level model 0.6, the whole window's mean R, and the side-call model nought, each row's sides
-    /// realizing alike.
+    /// realizing alike. With no side call the sides tie at every row, so the pair picks none.
     #[rstest]
     fn a_train_calibrates_on_its_windows_rows_out_of_fold_and_publishes_models_fitted_on_all_of_them()
      {
@@ -1397,7 +1472,7 @@ mod tests {
                 outcome: published(dir.path(), &config(), t),
                 reached: Reached {
                     days: Some(days(1, 0)),
-                    primary: Some(counted(5, 4, 1)),
+                    primary: Some(counted(5, 4, 1, Some(0))),
                     ..Reached::default()
                 },
             }
@@ -1675,6 +1750,117 @@ mod tests {
             panic!("{:?}", long.manifest.calibration);
         };
         assert_lines(line);
+    }
+
+    /// Of the window of `rows`, its five rows' calibrated expected R, out of fold, picks a side:
+    /// a baseline's of every row is the window's mean R, 0.6, of either side and so of both, its
+    /// side call nought; the fake's is each side's line, 1.5 at 0.6, -1 at 0.1 and -0.5 at 0.2
+    /// (`assert_lines`).
+    #[rstest]
+    #[case::sides_tying_where_both_clear(
+        LearnerConfig::Baseline {},
+        Margins {
+            long: Some(SideMargin::AtLeast(R::new(0.5))),
+            short: Some(SideMargin::AtLeast(R::new(0.5))),
+        },
+        0
+    )]
+    #[case::the_side_clearing_alone(
+        LearnerConfig::Baseline {},
+        Margins {
+            long: Some(SideMargin::AtLeast(R::new(1.0))),
+            short: Some(SideMargin::AtLeast(R::new(0.5))),
+        },
+        5
+    )]
+    #[case::one_side_whose_mean_clears(
+        LearnerConfig::Baseline {},
+        Margins {
+            long: Some(SideMargin::AtLeast(R::new(0.5))),
+            short: None,
+        },
+        5
+    )]
+    #[case::one_side_whose_mean_falls_short(
+        LearnerConfig::Baseline {},
+        Margins {
+            long: Some(SideMargin::AtLeast(R::new(1.0))),
+            short: None,
+        },
+        0
+    )]
+    #[case::one_side_on_its_line(
+        LearnerConfig::Fake {},
+        Margins {
+            long: Some(SideMargin::AtLeast(R::new(0.5))),
+            short: None,
+        },
+        3
+    )]
+    #[case::one_side_of_any(
+        LearnerConfig::Fake {},
+        Margins {
+            long: Some(SideMargin::Any),
+            short: None,
+        },
+        5
+    )]
+    fn a_primarys_picks_are_its_windows_rows_whose_out_of_fold_expectation_its_margins_pick(
+        #[case] learner: LearnerConfig,
+        #[case] margins: Margins,
+        #[case] picked: usize,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = with_margins(config(), margins);
+        config.levels.primary.learner = learner;
+
+        let trained =
+            training(dir.path(), config).train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows()));
+
+        assert!(trained.succeeded(), "{trained:?}");
+        assert_eq!(
+            trained.reached.primary,
+            Some(counted(5, 4, 1, Some(picked)))
+        );
+    }
+
+    /// Five disjoint rows whose sides realize opposite R (mean 0.25R, diff +2.5R at 0.8 and -2.5R
+    /// at 0.2): the level line is flat at `C' = 0.25R` and the centered side call is noiseless
+    /// (`center = 0.56`, `beta = 25/3`), giving `D' = +2R` at 0.8 (`E'_long = 1.25R`,
+    /// `E'_short = -0.75R`) and `D' = -3R` at 0.2 (`E'_long = -1.25R`, `E'_short = 1.75R`). Equal
+    /// margins of 1R pick all five rows (three longs and two shorts) and of 1.5R pick the two
+    /// shorts alone; without `D'`, `C' = 0.25R` picks none.
+    #[rstest]
+    #[case::both_sides_picked(1.0, 5)]
+    #[case::higher_side_picked_alone(1.5, 2)]
+    fn a_two_sided_primary_picks_from_its_calibrated_level_and_side_call(
+        #[case] margin: f64,
+        #[case] picked: usize,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = with_margins(
+            config(),
+            Margins {
+                long: Some(SideMargin::AtLeast(R::new(margin))),
+                short: Some(SideMargin::AtLeast(R::new(margin))),
+            },
+        );
+        let side_rows = vec![
+            row_of("2026-01-06T06:00:00Z", vec![0.8], (true, false), hour()),
+            row_of("2026-01-06T09:00:00Z", vec![0.2], (false, true), hour()),
+            row_of("2026-01-06T12:00:00Z", vec![0.8], (true, false), hour()),
+            row_of("2026-01-06T15:00:00Z", vec![0.2], (false, true), hour()),
+            row_of("2026-01-06T18:00:00Z", vec![0.8], (true, false), hour()),
+        ];
+
+        let trained =
+            training(dir.path(), config).train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(side_rows));
+
+        assert!(trained.succeeded(), "{trained:?}");
+        assert_eq!(
+            trained.reached.primary,
+            Some(counted(5, 4, 1, Some(picked)))
+        );
     }
 
     #[rstest]
@@ -2029,6 +2215,7 @@ mod tests {
                         horizons: Horizons::of(&[1.0; 2]),
                     },
                     min_horizons: 3,
+                    picked: None,
                 }),
                 ..Reached::default()
             }
@@ -2096,7 +2283,7 @@ mod tests {
             why.contains("no row") && why.contains("min_horizons 1"),
             "{why}"
         );
-        assert_eq!(trained.reached.primary, Some(counted(0, 0, 1)));
+        assert_eq!(trained.reached.primary, Some(counted(0, 0, 1, None)));
     }
 
     /// Spans in hours, worked by hand. Of 7 rows the folds hold 1, 1, 2, 1 and 2.
@@ -2413,6 +2600,9 @@ mod tests {
         beta: 45.0,
     };
 
+    /// The pairs' sides tie at every row of their windows, so each picks none. The meta expects the
+    /// out-of-fold pair's `E'` plus its residual out of fold (`META_SLOPE`), 0.95R + 1.125R at 0.49
+    /// and 0.7R - 1.125R at 0.44, so its margin of 0.5R takes two of its four rows.
     #[rstest]
     #[case::retrained(day_meta())]
     #[case::never_retrained(never_day_meta())]
@@ -2435,9 +2625,9 @@ mod tests {
             trained.reached,
             Reached {
                 days: Some(days(2, 0)),
-                primary: Some(counted(4, 3, 1)),
-                out_of_fold: Some(counted(5, 4, 1)),
-                meta: Some(counted(4, 3, 1)),
+                primary: Some(counted(4, 3, 1, Some(0))),
+                out_of_fold: Some(counted(5, 4, 1, Some(0))),
+                meta: Some(counted(4, 3, 1, Some(2))),
             }
         );
         assert_eq!(models.model_sets().unwrap(), [eighth]);
@@ -2504,6 +2694,34 @@ mod tests {
         };
         assert_eq!(slope.beta, 0.0);
         close(slope.center, -0.575);
+    }
+
+    /// On the 7th's four picks (`E'_primary` of 0.95R at 0.49 and 0.7R at 0.44): a baseline meta
+    /// has slope nought, so its calibrated residual is 0 and it expects `E'_primary` alone (4 picks
+    /// at 0.5R, 2 at 0.8R); the fake meta adds `META_SLOPE` (+1.125R at 0.49 and -1.125R at 0.44),
+    /// expecting 2.075R and -0.425R (2 picks at 1.5R, 0 at 2.5R).
+    #[rstest]
+    #[case::baseline_all_primary_picks_clear(LearnerConfig::Baseline {}, 0.5, 4)]
+    #[case::baseline_filters_primary_picks_by_e(LearnerConfig::Baseline {}, 0.8, 2)]
+    #[case::residual_adds_to_primary_e(LearnerConfig::Fake {}, 1.5, 2)]
+    #[case::above_every_residual_adjusted_e(LearnerConfig::Fake {}, 2.5, 0)]
+    fn a_metas_picks_add_its_calibrated_residual_to_the_out_of_fold_pairs_e(
+        #[case] learner: LearnerConfig,
+        #[case] margin: f64,
+        #[case] picked: usize,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = day_meta();
+        let meta = config.levels.meta.as_mut().unwrap();
+        meta.learner = learner;
+        meta.label = Label::NetR(NetR {
+            margin: Margin::Single(R::new(margin)),
+        });
+
+        let (_, trained, _) = at_the_eighth(dir.path(), config, two_days());
+
+        assert!(trained.succeeded(), "{trained:?}");
+        assert_eq!(trained.reached.meta, Some(counted(4, 3, 1, Some(picked))));
     }
 
     /// `mid_0`, which both levels read, then `mid_1` as `declared`.
@@ -2786,7 +3004,7 @@ mod tests {
             trained.reached,
             Reached {
                 days: Some(days(2, 0)),
-                out_of_fold: Some(counted(5, 4, 5)),
+                out_of_fold: Some(counted(5, 4, 5, None)),
                 ..Reached::default()
             }
         );
