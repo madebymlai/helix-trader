@@ -26,7 +26,8 @@ use crate::{
         features::{FeatureSet, testing::last_mid},
         learner::{LearnerConfig, TrainingSet},
         store::{
-            ModelManifest, ModelRole, ModelStore, Probe, StoredLevel, StoredModel, StoredModelSet,
+            ModelCalibration, ModelManifest, ModelRole, ModelStore, Probe, StoredLevel,
+            StoredModel, StoredModelSet,
         },
         targets::{DEFAULT_ATR, Side, Target, TargetConfig},
     },
@@ -67,9 +68,10 @@ pub(crate) fn gold() -> InstrumentAny {
     )
 }
 
-/// The level line `0.1 + 0.5 E` of every meta model.
-pub(crate) const CALIBRATION: Line = Line {
-    alpha: 0.1,
+/// The centered slope `0.5 (f - 0.1)` of every meta model: a meta predicting `f` expects the
+/// primary's `E'` plus it.
+pub(crate) const CALIBRATION: CenteredSlope = CenteredSlope {
+    center: 0.1,
     beta: 0.5,
 };
 
@@ -266,7 +268,8 @@ pub(crate) fn model_set_of(
 }
 
 /// A baseline of `config`'s primary model of `role` that predicts `prediction` whatever the row,
-/// probed on one row. A one-sided primary's model is calibrated by `AS_PREDICTED`.
+/// probed on one row. A one-sided primary's model is calibrated by `AS_PREDICTED`, a meta's by
+/// `CALIBRATION`.
 pub(crate) fn baseline_for(
     features: &Rc<FeatureSet>,
     config: &ModelConfig,
@@ -276,9 +279,14 @@ pub(crate) fn baseline_for(
     let (payoff, primary) = (config.target.payoff_names(), features.level(Level::Primary));
     let (names, calibration) = match role {
         ModelRole::Level | ModelRole::SideCall => (primary.pair_names(&payoff), None),
-        ModelRole::Long | ModelRole::Short | ModelRole::Meta => {
-            (primary.side_names(&payoff), Some(AS_PREDICTED))
-        }
+        ModelRole::Long | ModelRole::Short => (
+            primary.side_names(&payoff),
+            Some(ModelCalibration::Line(AS_PREDICTED)),
+        ),
+        ModelRole::Meta => (
+            primary.side_names(&payoff),
+            Some(ModelCalibration::Centered(CALIBRATION)),
+        ),
     };
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![prediction]).unwrap();
@@ -328,10 +336,8 @@ pub(crate) fn meta_baseline(
         .level(Level::Meta)
         .meta_names(&config.target.payoff_names());
     let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![r(tenths)]).unwrap();
-    let mut meta = baseline_for(features, config, ModelRole::Long, r(tenths));
-    meta.manifest.role = ModelRole::Meta;
+    let mut meta = baseline_for(features, config, ModelRole::Meta, r(tenths));
     meta.manifest.feature_names = names;
-    meta.manifest.calibration = Some(CALIBRATION);
     meta.manifest.probes.clear();
     meta.model = LearnerConfig::Baseline {}
         .fit(&set)

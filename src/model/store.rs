@@ -7,7 +7,7 @@
 //!   calibration of their pair (`Pair::Orthogonal`).
 //! - A per-side `margin` trading one side: that side's model, with its level line
 //!   (`Pair::OneSide`).
-//! - A single `margin`: one model, with its level line (`LoadedModel`).
+//! - A single `margin`: one model, with its centered slope (`LoadedMeta`).
 //!
 //! A model set is self-contained. Its train alone fixes it as of its retrain time, and it derives
 //! nothing from another model set. Its meta is learned from an out-of-fold primary that the train
@@ -59,11 +59,12 @@
 //! A model's file holds its manifest (`ModelManifest`) and the model as its adapter saved it. A
 //! level model predicts the sides' mean R and a side-call model the long's R less the short's, and
 //! their pair calibrates both at once (`Pair::expect`). A one-sided primary's model predicts its
-//! side's R, and a meta's the R of the trade of the side picked, each calibrated by its own level
-//! line (`LoadedModel`). Loading refuses a model whose manifest names another role than its file's,
-//! or holds a level line where its pair calibrates it, or none where it is calibrated alone. A
-//! reloaded model is checked by predicting its probes, never by its bytes. JSON has no NaN, so a
-//! probe row and prediction write NaN and the infinities as strings.
+//! side's R, calibrated by its own level line (`LoadedModel`). A meta's predicts the residual of
+//! the R of the trade of the side picked over the primary's `E'` of it, calibrated by its own
+//! centered slope (`LoadedMeta`). Loading refuses a model whose manifest names another role than
+//! its file's, or holds another calibration than its role's (`ModelCalibration`). A reloaded model
+//! is checked by predicting its probes, never by its bytes. JSON has no NaN, so a probe row and
+//! prediction write NaN and the infinities as strings.
 
 use std::{
     collections::BTreeMap,
@@ -81,7 +82,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
     blueprint::ModelBlueprint,
-    calibration::{Expected, Ksplit, Line},
+    calibration::{CenteredSlope, Expected, Ksplit, Line},
     config::{
         Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin, Traded,
     },
@@ -93,6 +94,11 @@ use super::{
 use crate::strategy::risk::R;
 
 const MANIFEST: &str = "model_set.json";
+
+/// The calibrations a model's manifest holds, by name (`ModelCalibration::held`).
+const LINE: &str = "a level line";
+const CENTERED: &str = "a centered slope";
+const NONE: &str = "no calibration of its own";
 
 /// The name of the file of a meta's model. Every other model's file is named after its role
 /// (`ModelRole::name`).
@@ -107,7 +113,7 @@ static PUBLISHES: AtomicU64 = AtomicU64::new(0);
 ///
 /// It is keyed with the model set key (`model_set_directory`). Bump it by hand when they change,
 /// which keys every store anew and trains every model again.
-const VERSION: u32 = 17;
+const VERSION: u32 = 18;
 
 /// A strategy's published model sets, keyed by its dataset's fingerprint and its model set key.
 #[derive(Debug, Clone)]
@@ -144,8 +150,8 @@ pub enum StoredLevel {
         side_call: Box<StoredModel>,
         calibration: Ksplit,
     },
-    /// A per-side `margin` trading one side, or a single `margin`: one model, with its level line
-    /// in its manifest.
+    /// A per-side `margin` trading one side, or a single `margin`: one model, with its own
+    /// calibration in its manifest (`ModelCalibration`).
     One(Box<StoredModel>),
 }
 
@@ -176,7 +182,7 @@ pub enum LoadedLevel {
     },
     /// A single `margin`: takes or leaves the side picked, at or above the margin.
     Filter {
-        model: LoadedModel,
+        model: LoadedMeta,
         margin: R,
         features: LevelFeatures,
     },
@@ -216,8 +222,21 @@ pub enum ModelRole {
     Level,
     /// A two-sided primary's model of the long's net R less the short's, `Y_L - Y_S`.
     SideCall,
-    /// A filtering meta's model of the net R of the trade of the side picked.
+    /// A filtering meta's model of the residual of the net R of the trade of the side picked over
+    /// the primary's `E'` of it.
     Meta,
+}
+
+/// A model's own calibration, which its manifest holds by its role (`ModelRole`). A two-sided
+/// primary's level and side-call models hold none: their pair's is the model set's.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCalibration {
+    /// A one-sided primary's level line of its side's R.
+    Line(Line),
+    /// A meta's slope of the residual over the primary's `E'`, centered on its mean prediction,
+    /// with no intercept (`LoadedMeta`).
+    Centered(CenteredSlope),
 }
 
 /// What a published model is, enough to check it before use.
@@ -230,15 +249,16 @@ pub struct ModelManifest {
     pub target: TargetConfig,
     pub role: ModelRole,
     pub learner: LearnerConfig,
-    /// The level line of a model calibrated alone, a one-sided primary's or a meta's. None for a
-    /// two-sided primary's level and side-call models, which their pair calibrates
+    /// The model's own calibration: a one-sided primary's level line, a meta's centered slope. None
+    /// for a two-sided primary's level and side-call models, which their pair calibrates
     /// (`ModelSetManifest::calibrations`).
-    pub calibration: Option<Line>,
+    pub calibration: Option<ModelCalibration>,
     /// The time that the out-of-fold pair was fitted as of. A meta learned from its picks. None for
     /// a primary's model.
     pub out_of_fold: Option<Timestamp>,
     /// The constant model that its scores are read beside. It is the uniqueness-weighted training
-    /// mean of its label on the rows of the model's window, which it was fitted on.
+    /// mean of its label on the rows of the model's window, which it was fitted on, and a meta's
+    /// that of the R of its picks, not of their residual.
     pub baseline: f64,
     /// Rows spread across the model's window, with the predictions it made on them before any
     /// calibration.
@@ -276,13 +296,14 @@ impl ModelRole {
         }
     }
 
-    /// Whether this role is calibrated alone, with a level line in its manifest: a one-sided
-    /// primary's model or a meta's. A two-sided primary's level and side-call models are
-    /// calibrated by their pair.
-    const fn calibrated_alone(self) -> bool {
+    /// The calibration its model's manifest holds, as `ModelCalibration::held` names it: a level
+    /// line for a one-sided primary's, a centered slope for a meta's, and none for a two-sided
+    /// primary's level and side-call models, which their pair calibrates.
+    const fn calibration(self) -> &'static str {
         match self {
-            Self::Long | Self::Short | Self::Meta => true,
-            Self::Level | Self::SideCall => false,
+            Self::Long | Self::Short => LINE,
+            Self::Meta => CENTERED,
+            Self::Level | Self::SideCall => NONE,
         }
     }
 
@@ -297,70 +318,77 @@ impl ModelRole {
 }
 
 impl StoredModel {
-    /// Returns the model of `role`, calibrated alone, loaded with its level line and checked as
+    /// Returns the one-sided primary's model of `role`, loaded with its level line and checked as
     /// `checked` does.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - `role` is calibrated by its pair (`ModelRole::Level` or `ModelRole::SideCall`).
     /// - Its manifest names another role.
-    /// - Its manifest has no level line.
     /// - The model cannot be loaded or fails a check.
+    /// - `role` is calibrated otherwise than by a level line.
     pub fn load(
         &self,
         role: ModelRole,
         feature_names: &[String],
         fingerprint: &str,
     ) -> anyhow::Result<LoadedModel> {
-        anyhow::ensure!(
-            role.calibrated_alone(),
-            "a {} model is calibrated by its pair, not alone",
-            role.name()
-        );
         self.ensure_role(role)?;
-        let Some(calibration) = self.manifest.calibration else {
+        let model = self.checked(feature_names, fingerprint)?;
+        let Some(ModelCalibration::Line(calibration)) = self.manifest.calibration else {
             anyhow::bail!(
-                "its manifest has no level line, which every {} model has",
-                role.name()
+                "a {} model holds {}, not {LINE}",
+                role.name(),
+                role.calibration()
             );
         };
-        Ok(LoadedModel::new(
-            self.checked(feature_names, fingerprint)?,
+        Ok(LoadedModel::new(model, calibration, self.manifest.baseline))
+    }
+
+    /// Returns the meta's model, loaded with its centered slope and checked as `checked` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if its manifest names another role, or the model cannot be loaded or fails
+    /// a check.
+    pub fn load_meta(
+        &self,
+        feature_names: &[String],
+        fingerprint: &str,
+    ) -> anyhow::Result<LoadedMeta> {
+        self.ensure_role(ModelRole::Meta)?;
+        let model = self.checked(feature_names, fingerprint)?;
+        let Some(ModelCalibration::Centered(calibration)) = self.manifest.calibration else {
+            unreachable!("`checked` refuses a meta's manifest holding another calibration")
+        };
+        Ok(LoadedMeta {
+            model,
             calibration,
-            self.manifest.baseline,
-        ))
+            baseline: self.manifest.baseline,
+        })
     }
 
     /// Returns the model of `role` of a two-sided primary, loaded and checked as `checked` does.
     ///
     /// # Errors
     ///
-    /// Returns an error if `role` is calibrated alone, its manifest names another role, its
-    /// manifest has a level line of its own, or the model cannot be loaded or fails a check
-    /// (see `checked`).
+    /// Returns an error if its manifest names another role, the model cannot be loaded or fails a
+    /// check, or `role` is calibrated alone, not by a pair.
     fn load_component(
         &self,
         role: ModelRole,
         feature_names: &[String],
         fingerprint: &str,
     ) -> anyhow::Result<ComponentModel> {
-        anyhow::ensure!(
-            !role.calibrated_alone(),
-            "a {} model is calibrated alone, not by a pair",
-            role.name()
-        );
         self.ensure_role(role)?;
+        let model = self.checked(feature_names, fingerprint)?;
         anyhow::ensure!(
             self.manifest.calibration.is_none(),
-            "its manifest has a level line of its own, which no {} model has: its pair \
-             calibrates it",
-            role.name()
+            "a {} model is calibrated alone, by {}, not by a pair",
+            role.name(),
+            role.calibration()
         );
-        Ok(ComponentModel::new(
-            self.checked(feature_names, fingerprint)?,
-            self.manifest.baseline,
-        ))
+        Ok(ComponentModel::new(model, self.manifest.baseline))
     }
 
     /// Refuses a model whose manifest names another role than `role`, the one its file holds.
@@ -381,6 +409,7 @@ impl StoredModel {
     /// Loads the model and checks it against the strategy's `feature_names` and `fingerprint`.
     ///
     /// The checks are:
+    /// - The manifest holds its role's calibration (`ModelCalibration`).
     /// - The manifest's names and fingerprint match.
     /// - The model takes as many features as the manifest names.
     /// - The model predicts each probe to the bit, as when fitted.
@@ -394,6 +423,21 @@ impl StoredModel {
         fingerprint: &str,
     ) -> anyhow::Result<Model> {
         let manifest = &self.manifest;
+        let role = manifest.role;
+        anyhow::ensure!(
+            matches!(
+                (role, &manifest.calibration),
+                (
+                    ModelRole::Long | ModelRole::Short,
+                    Some(ModelCalibration::Line(_))
+                ) | (ModelRole::Meta, Some(ModelCalibration::Centered(_)))
+                    | (ModelRole::Level | ModelRole::SideCall, None)
+            ),
+            "its manifest holds {}, where a {} model holds {}",
+            ModelCalibration::held(manifest.calibration.as_ref()),
+            role.name(),
+            role.calibration()
+        );
         anyhow::ensure!(
             manifest.feature_names == feature_names,
             "its features {:?} are not the strategy's {feature_names:?}",
@@ -425,10 +469,20 @@ impl StoredModel {
     }
 }
 
-/// A loaded model calibrated alone, by its level line: a one-sided primary's or a meta's.
+impl ModelCalibration {
+    /// Names the calibration a manifest holds, `held`, as `ModelRole::calibration` does.
+    const fn held(held: Option<&Self>) -> &'static str {
+        match held {
+            Some(Self::Line(_)) => LINE,
+            Some(Self::Centered(_)) => CENTERED,
+            None => NONE,
+        }
+    }
+}
+
+/// A loaded one-sided primary's model, calibrated alone by its level line.
 ///
-/// It returns its calibrated value: a one-sided primary's is the R of its side's trade, and a
-/// filtering meta's the R of the trade of the side picked.
+/// It returns its calibrated value, the R of its side's trade.
 #[derive(Debug)]
 pub struct LoadedModel {
     model: Model,
@@ -456,8 +510,33 @@ impl LoadedModel {
     pub fn predict(&self, row: &[f64]) -> anyhow::Result<f64> {
         Ok(self.calibration.apply(self.model.predict(row)?))
     }
+}
 
-    /// Returns its baseline (`ModelManifest::baseline`).
+/// A loaded meta model, calibrated alone by its centered slope.
+///
+/// It returns `beta_m (f - center)` of its model's prediction `f`, its calibrated residual of the R
+/// of the trade of the side picked over the primary's `E'` of it: the meta expects `E'` plus it
+/// (`deciding::DecidingModels::evaluate`). A meta with no signal has its slope shrunk toward
+/// nought, so it returns little; a meta of slope nought returns nought and expects the primary's
+/// `E'` to the bit.
+#[derive(Debug)]
+pub struct LoadedMeta {
+    model: Model,
+    calibration: CenteredSlope,
+    baseline: f64,
+}
+
+impl LoadedMeta {
+    /// Returns its calibrated residual over the primary's `E'` of the trade of `row`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `Model::predict` fails.
+    pub fn predict_delta(&self, row: &[f64]) -> anyhow::Result<f64> {
+        Ok(self.calibration.apply(self.model.predict(row)?))
+    }
+
+    /// Returns its baseline, the weighted mean R of its picks (`ModelManifest::baseline`).
     #[must_use]
     pub(super) const fn baseline(&self) -> f64 {
         self.baseline
@@ -816,7 +895,7 @@ impl ModelStore {
                 StoredLevel::One(model),
             ) => Ok(LoadedLevel::Filter {
                 model: model
-                    .load(ModelRole::Meta, names, fingerprint)
+                    .load_meta(names, fingerprint)
                     .with_context(|| format!("the {} model", level.name()))?,
                 margin,
                 features: config.features.clone(),
@@ -1417,7 +1496,23 @@ mod tests {
         },
     };
 
-    /// A fake model of `role`, probed on `rows`. A model calibrated alone has its level line.
+    /// The centered slope of a meta, `0.5 (x - 0.1)`.
+    const META: CenteredSlope = CenteredSlope {
+        center: 0.1,
+        beta: 0.5,
+    };
+
+    /// The calibration a model of `role` holds: a one-sided primary's level line, a meta's
+    /// centered slope, or none.
+    fn calibration_of(role: ModelRole) -> Option<ModelCalibration> {
+        match role {
+            ModelRole::Long | ModelRole::Short => Some(ModelCalibration::Line(PAIR.level)),
+            ModelRole::Meta => Some(ModelCalibration::Centered(META)),
+            ModelRole::Level | ModelRole::SideCall => None,
+        }
+    }
+
+    /// A fake model of `role`, probed on `rows`, holding its role's calibration.
     fn model(role: ModelRole, rows: &[Vec<f64>]) -> StoredModel {
         let set = TrainingSet::new(1, vec![0.2, 0.7], vec![0.0, 1.0]).unwrap();
         let fitted = LearnerConfig::Fake {}.fit(&set).unwrap();
@@ -1428,7 +1523,7 @@ mod tests {
                 target: config().target,
                 role,
                 learner: LearnerConfig::Fake {},
-                calibration: role.calibrated_alone().then_some(PAIR.level),
+                calibration: calibration_of(role),
                 baseline: 0.5,
                 out_of_fold: None,
                 probes: rows
@@ -1824,11 +1919,11 @@ mod tests {
     #[rstest]
     #[case::without_a_meta(
         config(),
-        "a7492e90d6421d25c752836ebf657f37911722a2730cb41377866fbd3a76ce66"
+        "a1f324f1d0cdf985ab28014d096c29f421ceea9cd698a6c6f3ffbac9e07e6528"
     )]
     #[case::with_a_meta(
         with_meta(),
-        "d50d2630a8b2b414a320ebf5c492b157320e0e57f3b832c2f59153cd92a43955"
+        "e34f104c7108d611cecee6e23270f889855a48f1a3c12dd964f29d2c14b5d184"
     )]
     fn a_fixed_strategys_model_sets_keep_their_directory(
         #[case] config: ModelConfig,
@@ -1856,7 +1951,7 @@ mod tests {
     #[rstest]
     #[case::lightgbm(
         LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
-        "49a514e3f9b7984db18e3d69d1e97b9ef25f68ab6368893169360e0df711b0b3"
+        "74f1f072938e455542e5bbcffadd221c307b03b613a44bafd7b7e3904b55d056"
     )]
     #[case::lightgbm_at_a_negative_nought(
         LearnerConfig::LightGbm(
@@ -1865,11 +1960,11 @@ mod tests {
                 .min_gain_to_split(-0.0)
                 .build()
         ),
-        "49a514e3f9b7984db18e3d69d1e97b9ef25f68ab6368893169360e0df711b0b3"
+        "74f1f072938e455542e5bbcffadd221c307b03b613a44bafd7b7e3904b55d056"
     )]
     #[case::perpetual(
         LearnerConfig::Perpetual(PerpetualConfig::builder().memory_limit(1.0).build()),
-        "744dd04644506ea7c962be4d310ea45b40e16ce92c90d36e03f07376678f884d"
+        "62139c2964ea2478a7edd7127950d9f8fdacfb74a8684ec83f3cba95bcfbd5f8"
     )]
     fn a_learner_at_its_defaults_keeps_its_model_set_key(
         #[case] learner: LearnerConfig,
@@ -1965,120 +2060,150 @@ mod tests {
         assert!(!trades(before));
     }
 
+    /// The fake predicts its row's first value, 0.25, which the meta's centered slope takes to
+    /// `0.5 (0.25 - 0.1)`.
     #[rstest]
-    fn a_loaded_meta_model_predicts_through_its_calibration() {
+    fn a_loaded_meta_model_predicts_its_residual_through_its_centered_slope() {
         let stored = model(ModelRole::Meta, &[vec![0.75]]);
 
         let loaded = stored
-            .load(
-                ModelRole::Meta,
-                &stored.manifest.feature_names,
-                &stored.manifest.fingerprint,
-            )
+            .load_meta(&stored.manifest.feature_names, &stored.manifest.fingerprint)
             .unwrap();
 
         assert_eq!(stored.manifest.probes[0].prediction, 0.75);
-        let prediction = loaded.predict(&[0.25]).unwrap();
-        assert!((prediction - 0.225).abs() < 1e-12, "{prediction}");
+        let delta = loaded.predict_delta(&[0.25]).unwrap();
+        assert!((delta - 0.075).abs() < 1e-12, "{delta}");
     }
 
-    /// Loads `stored` as calibrated alone, or as a two-sided primary's, as `role`.
-    fn loaded_as(stored: &StoredModel, alone: bool, role: ModelRole) -> anyhow::Result<()> {
+    /// How a model is loaded: a one-sided primary's alone, a meta's as a meta, a two-sided
+    /// primary's as a component of its pair.
+    #[derive(Debug, Clone, Copy)]
+    enum Load {
+        Side,
+        Meta,
+        Component,
+    }
+
+    /// Loads `stored` as `role`, by `load`.
+    fn loaded_as(stored: &StoredModel, load: Load, role: ModelRole) -> anyhow::Result<()> {
         let (names, fingerprint) = (&stored.manifest.feature_names, &stored.manifest.fingerprint);
-        if alone {
-            stored.load(role, names, fingerprint).map(drop)
-        } else {
-            stored.load_component(role, names, fingerprint).map(drop)
+        match load {
+            Load::Side => stored.load(role, names, fingerprint).map(drop),
+            Load::Meta => stored.load_meta(names, fingerprint).map(drop),
+            Load::Component => stored.load_component(role, names, fingerprint).map(drop),
         }
     }
 
     /// A model is loaded as the role its file holds, which its manifest names, and only through
-    /// the load matching how that role is calibrated. Each refusal names the roles.
+    /// the load of that role. Each refusal names the roles.
     #[rstest]
-    #[case::a_level_model_calibrated_alone(
+    #[case::a_level_model_as_a_side(
         ModelRole::Level,
-        Some(PAIR.level),
-        true,
+        Load::Side,
         ModelRole::Level,
-        &["level", "by its pair"]
+        &["level", "level line"]
     )]
-    #[case::a_side_call_model_calibrated_alone(
+    #[case::a_side_call_model_as_a_meta(
         ModelRole::SideCall,
-        None,
-        true,
-        ModelRole::SideCall,
-        &["side_call", "by its pair"]
+        Load::Meta,
+        ModelRole::Meta,
+        &["role side_call", "meta model"]
     )]
     #[case::a_long_model_in_a_pair(
         ModelRole::Long,
-        None,
-        false,
+        Load::Component,
         ModelRole::Long,
-        &["long", "calibrated alone"]
+        &["long", "by a pair"]
     )]
     #[case::a_long_model_as_the_short(
         ModelRole::Long,
-        Some(PAIR.level),
-        true,
+        Load::Side,
         ModelRole::Short,
         &["role long", "short model"]
     )]
     #[case::a_side_call_model_as_the_level(
         ModelRole::SideCall,
-        None,
-        false,
+        Load::Component,
         ModelRole::Level,
         &["role side_call", "level model"]
     )]
     #[case::a_meta_model_as_the_long(
         ModelRole::Meta,
-        Some(PAIR.level),
-        true,
+        Load::Side,
         ModelRole::Long,
         &["role meta", "long model"]
     )]
+    #[case::a_long_model_as_a_meta(
+        ModelRole::Long,
+        Load::Meta,
+        ModelRole::Meta,
+        &["role long", "meta model"]
+    )]
     fn a_model_is_refused_at_another_roles_load(
         #[case] stored: ModelRole,
-        #[case] calibration: Option<Line>,
-        #[case] alone: bool,
+        #[case] load: Load,
         #[case] role: ModelRole,
         #[case] facts: &[&str],
     ) {
-        let mut stored = model(stored, &[]);
-        stored.manifest.calibration = calibration;
+        let stored = model(stored, &[]);
 
-        let why = loaded_as(&stored, alone, role).unwrap_err().to_string();
+        let why = loaded_as(&stored, load, role).unwrap_err().to_string();
 
         for fact in facts {
             assert!(why.contains(fact), "{why} names no {fact}");
         }
     }
 
-    /// A model calibrated alone needs its level line, and a two-sided primary's model must have
-    /// none of its own.
+    /// A one-sided primary's model holds a level line, a meta's a centered slope and a two-sided
+    /// primary's none, its pair calibrating it: a manifest holding another is refused, naming the
+    /// role and both calibrations.
     #[rstest]
     #[case::a_long_model_without_a_level_line(
         ModelRole::Long,
+        Load::Side,
         None,
-        true,
-        &["no level line", "long"]
+        &["long", "no calibration", "a level line"]
+    )]
+    #[case::a_short_model_with_a_centered_slope(
+        ModelRole::Short,
+        Load::Side,
+        Some(ModelCalibration::Centered(META)),
+        &["short", "a centered slope", "a level line"]
+    )]
+    #[case::a_meta_model_with_a_level_line(
+        ModelRole::Meta,
+        Load::Meta,
+        Some(ModelCalibration::Line(PAIR.level)),
+        &["meta", "a level line", "a centered slope"]
+    )]
+    #[case::a_meta_model_without_its_centered_slope(
+        ModelRole::Meta,
+        Load::Meta,
+        None,
+        &["meta", "no calibration", "a centered slope"]
     )]
     #[case::a_level_model_with_a_level_line(
         ModelRole::Level,
-        Some(PAIR.level),
-        false,
-        &["a level line of its own", "level"]
+        Load::Component,
+        Some(ModelCalibration::Line(PAIR.level)),
+        &["level", "a level line", "no calibration"]
     )]
-    fn a_model_with_the_other_rules_calibration_is_refused_at_load(
+    #[case::a_side_call_model_with_a_centered_slope(
+        ModelRole::SideCall,
+        Load::Component,
+        Some(ModelCalibration::Centered(META)),
+        &["side_call", "a centered slope", "no calibration"]
+    )]
+    fn a_model_holding_another_calibration_than_its_roles_is_refused_at_load(
         #[case] role: ModelRole,
-        #[case] calibration: Option<Line>,
-        #[case] alone: bool,
+        #[case] load: Load,
+        #[case] calibration: Option<ModelCalibration>,
         #[case] facts: &[&str],
     ) {
         let mut stored = model(role, &[]);
         stored.manifest.calibration = calibration;
 
-        let why = loaded_as(&stored, alone, role).unwrap_err().to_string();
+        let why = loaded_as(&stored, load, role).unwrap_err().to_string();
 
         for fact in facts {
             assert!(why.contains(fact), "{why} names no {fact}");

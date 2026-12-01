@@ -2467,7 +2467,8 @@ mod tests {
         .unwrap()
     }
 
-    /// The meta takes the long the primary expects 0.1R of, expecting 0.25R of it itself, and
+    /// The meta takes the long the primary expects 0.1R of, expecting that plus its residual of it
+    /// itself, its prediction `r(8)` over its centered slope `0.5 (f - 0.1)` (`CALIBRATION`), and
     /// tags its trade with its own expected R.
     #[rstest]
     fn a_meta_model_from_its_margin_takes_the_trade_of_the_side_picked() {
@@ -2475,6 +2476,7 @@ mod tests {
         let handle = meta_handle(models.path(), &with_meta(meta()), 8);
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
         started(&handle, &mut probe);
+        let taken = R::new(0.5f64.mul_add(r(8) - 0.1, 0.1));
 
         let decision = decide_now(&handle, &mut probe).unwrap().unwrap();
 
@@ -2492,10 +2494,10 @@ mod tests {
                 R::new(0.1),
                 0.1,
                 0.0,
-                Some(R::new(0.25))
+                Some(taken)
             )
         );
-        assert_eq!(decision.trade(), unit_long().expecting(R::new(0.25)));
+        assert_eq!(decision.trade(), unit_long().expecting(taken));
     }
 
     #[rstest]

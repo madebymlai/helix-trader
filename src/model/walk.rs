@@ -381,7 +381,10 @@ mod tests {
             features::{FeatureSet, testing::last_mid},
             learner::{LearnerConfig, TrainingSet},
             schedule::Retrain,
-            store::{ModelManifest, ModelRole, StoredLevel, StoredModel, StoredModelSet},
+            store::{
+                ModelCalibration, ModelManifest, ModelRole, StoredLevel, StoredModel,
+                StoredModelSet,
+            },
             targets::{
                 BracketSpec, Distance, Exit, Outcome, Outcomes, PerSide, Side, Target,
                 TargetConfig, TargetRow,
@@ -561,13 +564,15 @@ mod tests {
             .unwrap();
     }
 
-    const CALIBRATION: Line = Line {
-        alpha: 0.1,
-        beta: 0.5,
+    /// The centered slope of the meta, `x - 0.6`, over the primary's `E'`.
+    const CALIBRATION: CenteredSlope = CenteredSlope {
+        center: 0.6,
+        beta: 1.0,
     };
 
     /// A fake model of `role`. It predicts the first feature of its row, and its baseline is
-    /// `baseline`. A one-sided primary's model is calibrated by `AS_PREDICTED`.
+    /// `baseline`. A one-sided primary's model is calibrated by `AS_PREDICTED`, a meta's by
+    /// `CALIBRATION`.
     fn model_of(
         config: &ModelConfig,
         role: ModelRole,
@@ -580,9 +585,14 @@ mod tests {
         );
         let (names, calibration) = match role {
             ModelRole::Level | ModelRole::SideCall => (primary.pair_names(&payoff), None),
-            ModelRole::Long | ModelRole::Short | ModelRole::Meta => {
-                (primary.side_names(&payoff), Some(AS_PREDICTED))
-            }
+            ModelRole::Long | ModelRole::Short => (
+                primary.side_names(&payoff),
+                Some(ModelCalibration::Line(AS_PREDICTED)),
+            ),
+            ModelRole::Meta => (
+                primary.side_names(&payoff),
+                Some(ModelCalibration::Centered(CALIBRATION)),
+            ),
         };
         let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
         let model = LearnerConfig::Fake {}.fit(&set).unwrap();
@@ -862,7 +872,7 @@ mod tests {
     }
 
     /// Long expects 0.30R and realizes -1R, and short expects 0.20R and realizes +1R. A meta
-    /// expecting 0.10R against 0.15R declines the long.
+    /// predicting nought expects `0.3 + (0 - 0.6)`, -0.30R, against 0.15R, and declines the long.
     #[rstest]
     #[case::without_meta(false)]
     #[case::declined(true)]
@@ -890,7 +900,7 @@ mod tests {
         );
         let meta = config.levels.meta.as_ref().map(|_| {
             let mut meta = meta_model(dataset.fingerprint().to_string());
-            predict_constant(&mut meta, 0.0); // Calibrates to 0.1 + 0.5 * 0.
+            predict_constant(&mut meta, 0.0);
             meta
         });
         publish_model_set(dir.path(), &config, start, primary, meta);
@@ -907,7 +917,7 @@ mod tests {
             assert_eq!(taken, None);
             let meta = scores.meta.unwrap();
             assert_eq!(meta.score.rows, 1);
-            close(meta.score.mean_error, -1.10);
+            close(meta.score.mean_error, -0.70);
             assert_eq!(meta.earnings.taken.count, 0);
         } else {
             let taken = taken.unwrap();
@@ -1075,21 +1085,23 @@ mod tests {
         assert_eq!(scores.short.unwrap().earnings.taken.count, 0);
     }
 
-    /// Its R is the first feature of the row, calibrated by `CALIBRATION`. Its baseline is 0.5.
+    /// It predicts the first feature of the row, `x`, and expects the primary's `E'` plus
+    /// `x - 0.6` (`CALIBRATION`). Its baseline is 0.5.
     fn meta_model(fingerprint: String) -> StoredModel {
         let names = features()
             .level(Level::Meta)
             .meta_names(&config().target.payoff_names());
         let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
         let mut meta = model_of(&config(), ModelRole::Meta, fingerprint, 0.5);
-        meta.manifest.calibration = Some(CALIBRATION);
         meta.manifest.feature_names = names;
         meta.model = LearnerConfig::Fake {}.fit(&set).unwrap().save().unwrap();
         meta
     }
 
     /// Opposed sides (`publish_opposed`) and a meta (`meta_model`), valid from the 7th and the 8th.
-    /// The meta takes a trade from an expected 0.3 USD.
+    /// The meta takes a trade from an expected 0.3R. On the rows of `x` 0.8, 0.3, 0.6, 0.9 and 0.2,
+    /// the long is picked at `x` above 0.5 and the short at 0.5 below it, and the meta expects
+    /// 1.0R, 0.2R, 0.6R, 1.2R and 0.1R, taking the longs alone.
     fn opposed_meta_scores(dir: &Path) -> Scores {
         opposed_meta_scores_of(dir, &with_meta(), &rows())
     }
@@ -1148,6 +1160,8 @@ mod tests {
         trades_are(meta.earnings.every, 5, 0.2);
     }
 
+    /// The picks realize 1R, 1R, -1R, 1R and -1R against the meta's expected R
+    /// (`opposed_meta_scores`), beside its baseline of 0.5R, the mean R of its picks as trained.
     #[rstest]
     fn the_metas_expected_r_is_scored_on_the_trades_of_the_side_picked() {
         let dir = tempfile::tempdir().unwrap();
@@ -1156,10 +1170,10 @@ mod tests {
 
         let score = meta.score;
         assert_eq!(score.rows, 5);
-        close(score.skill, 1.0 - 4.415 / 5.25);
-        close(score.mean_error, -0.9 / 5.0);
-        close(score.slope, 0.32 / 0.093);
-        close(score.top_decile_gap, 0.45);
+        close(score.skill, 1.0 - 4.45 / 5.25);
+        close(score.mean_error, -2.1 / 5.0);
+        close(score.slope, 1.08 / 0.928);
+        close(score.top_decile_gap, -0.2);
     }
 
     #[rstest]

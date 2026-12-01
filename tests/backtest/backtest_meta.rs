@@ -141,7 +141,8 @@ fn model_store(models: &Path) -> ModelStore {
 }
 
 /// A day's decisions are longs at the level of that day's baseline long, r(3), r(4), r(5). The meta
-/// takes them at 0.1 + 0.5 r through `CALIBRATION`, on baselines r(4), r(6), r(8).
+/// takes them at that level plus 0.5 (r - 0.1) through `CALIBRATION`, on baselines r(4), r(6),
+/// r(8).
 #[rstest]
 fn a_meta_model_trains_on_its_out_of_fold_pairs_trades_and_takes_them_in_the_run_from_its_first_retrain()
  {
@@ -197,9 +198,9 @@ fn a_meta_model_trains_on_its_out_of_fold_pairs_trades_and_takes_them_in_the_run
     });
 
     let expected = [
-        (r(3), 0.1 + 0.5 * r(4)),
-        (r(4), 0.1 + 0.5 * r(6)),
-        (r(5), 0.1 + 0.5 * r(8)),
+        (r(3), r(3) + 0.5 * (r(4) - 0.1)),
+        (r(4), r(4) + 0.5 * (r(6) - 0.1)),
+        (r(5), r(5) + 0.5 * (r(8) - 0.1)),
     ];
 
     for (period, &from) in retrains.iter().enumerate() {
@@ -278,7 +279,7 @@ fn a_meta_from_one_train_never_decides_beside_the_sides_of_another() {
     assert!(
         days[0]
             .iter()
-            .all(|&trade| trade == (r(4), Some(R::new(0.1 + 0.5 * r(6))))),
+            .all(|&trade| trade == (r(4), Some(R::new(r(4) + 0.5 * (r(6) - 0.1))))),
         "{days:?}"
     );
     assert_eq!(days[1].len(), 24, "{days:?}");
@@ -286,7 +287,7 @@ fn a_meta_from_one_train_never_decides_beside_the_sides_of_another() {
         days[1]
             .iter()
             .chain(&days[2])
-            .all(|&trade| trade == (r(5), Some(R::new(0.1 + 0.5 * r(2))))),
+            .all(|&trade| trade == (r(5), Some(R::new(r(5) + 0.5 * (r(2) - 0.1))))),
         "{days:?}"
     );
 }
@@ -332,7 +333,7 @@ fn a_model_set_failing_a_check_stops_new_entries_and_is_used_once_it_loads() {
         loaded[1]
             .iter()
             .chain(&loaded[2])
-            .all(|&trade| trade == (r(5), Some(R::new(0.1 + 0.5 * r(8))))),
+            .all(|&trade| trade == (r(5), Some(R::new(r(5) + 0.5 * (r(8) - 0.1))))),
         "{loaded:?}"
     );
 }

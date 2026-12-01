@@ -20,7 +20,10 @@ use crate::{
         dataset::DatasetVenue,
         features::{FeatureSet, testing::MID},
         learner::{LearnerConfig, LightGbmConfig, Model, TrainingSet},
-        store::{ComponentModel, LoadedModel, ModelRole, StoredLevel, StoredModel, StoredModelSet},
+        store::{
+            ComponentModel, LoadedModel, ModelCalibration, ModelRole, StoredLevel, StoredModel,
+            StoredModelSet,
+        },
     },
     strategy::{Declared, EmaArgs, IndicatorsConfig, Series},
 };
@@ -217,7 +220,8 @@ fn with_both_and_meta() -> ModelConfig {
 }
 
 /// The side-call model predicts 1, so the long expects `level` plus 0.5R and the short, `level`
-/// less 0.5R, is never picked. The meta expects 0.25R, which clears its margin of 0.15R.
+/// less 0.5R, is never picked. The meta predicts 0.3, so it expects the long's `E'` plus
+/// `0.5 (0.3 - 0.1)`, which clears its margin of 0.15R.
 fn model_set(valid_from: &str, level: f64) -> StoredModelSet {
     let (features, config) = (features(), with_both_and_meta());
     let meta = meta_baseline(&features, &config, 8);
@@ -270,9 +274,10 @@ fn level_not_predicting_its_probes(model_set: &mut StoredModelSet) {
     model_of(model_set, ModelRole::Level).manifest.probes[0].prediction = 0.25 + f64::EPSILON;
 }
 
-/// Gives the level model a level line of its own, which a model calibrated alone has.
+/// Gives the level model a level line of its own, which a one-sided primary's model has.
 fn level_with_a_level_line(model_set: &mut StoredModelSet) {
-    model_of(model_set, ModelRole::Level).manifest.calibration = Some(super::testing::CALIBRATION);
+    model_of(model_set, ModelRole::Level).manifest.calibration =
+        Some(ModelCalibration::Line(super::testing::AS_PREDICTED));
 }
 
 fn side_call_of_another_fingerprint(model_set: &mut StoredModelSet) {
@@ -285,8 +290,14 @@ fn meta_of_another_fingerprint(model_set: &mut StoredModelSet) {
     model_of(model_set, ModelRole::Meta).manifest.fingerprint = "f".repeat(64);
 }
 
-fn meta_without_a_level_line(model_set: &mut StoredModelSet) {
+fn meta_without_its_centered_slope(model_set: &mut StoredModelSet) {
     model_of(model_set, ModelRole::Meta).manifest.calibration = None;
+}
+
+/// Gives the meta a level line, which a one-sided primary's model has.
+fn meta_with_a_level_line(model_set: &mut StoredModelSet) {
+    model_of(model_set, ModelRole::Meta).manifest.calibration =
+        Some(ModelCalibration::Line(super::testing::AS_PREDICTED));
 }
 
 /// The 10:00 set has its long `0.125 + 0.5`, the noon set `0.25 + 0.5` mutated by `refuse`. Each
@@ -308,16 +319,20 @@ fn meta_without_a_level_line(model_set: &mut StoredModelSet) {
 )]
 #[case::of_a_level_with_a_level_line(
     level_with_a_level_line,
-    "the primary's level model: its manifest has a level line"
+    "the primary's level model: its manifest holds a level line"
 )]
 #[case::of_the_side_calls_fingerprint(
     side_call_of_another_fingerprint,
     "the primary's side_call model: its fingerprint"
 )]
 #[case::of_the_metas_fingerprint(meta_of_another_fingerprint, "the meta model: its fingerprint")]
-#[case::of_a_meta_without_its_level_line(
-    meta_without_a_level_line,
-    "the meta model: its manifest has no level line"
+#[case::of_a_meta_without_its_centered_slope(
+    meta_without_its_centered_slope,
+    "the meta model: its manifest holds no calibration"
+)]
+#[case::of_a_meta_with_a_level_line(
+    meta_with_a_level_line,
+    "the meta model: its manifest holds a level line"
 )]
 fn a_model_set_failing_a_check_stops_new_entries_naming_it_and_is_used_once_it_loads(
     #[case] refuse: Refuse,
@@ -622,25 +637,32 @@ fn published_with(
     DecidingModels::new(&set).unwrap()
 }
 
+/// The long expects 0.1R, and the meta predicts 0.3: it expects `0.1 + 0.5 (0.3 - 0.1)`, 0.2R,
+/// clearing its margin of 0.15R.
 #[rstest]
-fn a_meta_model_from_its_margin_takes_the_side_picked_at_its_expected_r() {
+fn a_meta_model_from_its_margin_takes_the_side_picked_at_the_primarys_expected_r_plus_its_residual()
+{
     let root = tempfile::tempdir().unwrap();
     let mut models = with_meta_of(root.path(), &with_meta(meta()), Some(8));
 
+    let taken = decided(&mut models, NOON).unwrap();
+
     assert_eq!(
-        decided(&mut models, NOON),
-        Some(Taken {
-            side: Side::Long,
-            expected_r: R::new(0.1),
-            expected: Expected {
+        (taken.side, taken.expected_r, taken.expected),
+        (
+            Side::Long,
+            R::new(0.1),
+            Expected {
                 level: 0.1,
                 side_call: 0.0
-            },
-            meta_expected_r: Some(R::new(0.25)),
-        })
+            }
+        )
     );
+    near(taken.meta_expected_r.map(R::as_f64), Some(0.2));
 }
 
+/// The long expects 0.1R, and the meta predicts nought: it expects `0.1 + 0.5 (0 - 0.1)`, 0.05R,
+/// below its margin of 0.15R.
 #[rstest]
 fn a_meta_model_below_its_margin_takes_no_trade() {
     let root = tempfile::tempdir().unwrap();
@@ -649,8 +671,43 @@ fn a_meta_model_below_its_margin_takes_no_trade() {
     assert_eq!(decided(&mut models, NOON), None);
 }
 
-/// The set of 10:00 has a meta that takes its long. The set of 11:00 has a meta below its margin,
-/// so at noon the latest set takes no trade, and does not pair its long with the 10:00 meta.
+/// A meta of slope nought, a baseline's or a learner's, expects the primary's `E'` to the bit on
+/// whatever row: a long of 0.3R, a long of `0.25 + 0.6 / 2` and a short of `0.25 + 0.6 / 2`,
+/// wherever its prediction sits from its center.
+#[rstest]
+#[case::a_baseline_behind_one_side(Predicting::One(Side::Long, 8), false)]
+#[case::a_baseline_behind_two(Predicting::Both { level: 0.25, side_call: 0.6 }, false)]
+#[case::a_learner_behind_a_buy(Predicting::Both { level: 0.25, side_call: 0.6 }, true)]
+#[case::a_learner_behind_a_sell(Predicting::Both { level: 0.25, side_call: -0.6 }, true)]
+fn a_meta_of_slope_nought_expects_the_primarys_expected_r(
+    #[case] primary: Predicting,
+    #[case] learned: bool,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = match primary {
+        Predicting::One(..) => config(),
+        Predicting::Both { .. } => both_sides(),
+    };
+    config.levels.meta = Some(lightgbm_meta());
+    let mut meta = if learned {
+        learned_meta(&config)
+    } else {
+        meta_baseline(&features(), &config, 9)
+    };
+    meta.manifest.calibration = Some(ModelCalibration::Centered(CenteredSlope {
+        center: 0.3,
+        beta: 0.0,
+    }));
+    let mut models = published_with(root.path(), &config, primary, Some(meta));
+
+    let taken = decided(&mut models, NOON).unwrap();
+
+    assert_eq!(taken.meta_expected_r, Some(taken.expected_r));
+}
+
+/// The set of 10:00 has a meta that takes its long. The set of 11:00 has a long of 0.4R and a meta
+/// predicting -0.5, which expects `0.4 + 0.5 (-0.5 - 0.1)`, 0.1R, below its margin, so at noon the
+/// latest set takes no trade, and does not pair its long with the 10:00 meta.
 #[rstest]
 fn a_meta_never_decides_beside_the_sides_of_another_model_set() {
     let root = tempfile::tempdir().unwrap();
@@ -658,7 +715,7 @@ fn a_meta_never_decides_beside_the_sides_of_another_model_set() {
     let set = model_store(root.path(), &features, &config);
     for (valid_from, tenths, meta) in [
         ("2026-10-22T10:00:00Z", 6, 8),
-        ("2026-10-22T11:00:00Z", 9, 5),
+        ("2026-10-22T11:00:00Z", 9, 0),
     ] {
         set.publish(&model_set_of(
             &features,
@@ -674,9 +731,10 @@ fn a_meta_never_decides_beside_the_sides_of_another_model_set() {
     let taken = decided(&mut models, "2026-10-22T10:30:00Z");
     let at_noon = decided(&mut models, NOON);
 
-    assert_eq!(
-        taken.map(|taken| (taken.expected_r, taken.meta_expected_r)),
-        Some((R::new(0.1), Some(R::new(0.25))))
+    assert_eq!(taken.map(|taken| taken.expected_r), Some(R::new(0.1)));
+    near(
+        taken.and_then(|taken| taken.meta_expected_r).map(R::as_f64),
+        Some(0.2),
     );
     assert_eq!(at_noon, None);
 }
@@ -786,13 +844,9 @@ fn predicting_nan(mut meta: StoredModel) -> StoredModel {
         },
     );
     let loaded = meta
-        .load(
-            ModelRole::Meta,
-            &meta.manifest.feature_names,
-            &meta.manifest.fingerprint,
-        )
+        .load_meta(&meta.manifest.feature_names, &meta.manifest.fingerprint)
         .unwrap();
-    assert!(loaded.predict(&row).unwrap().is_nan());
+    assert!(loaded.predict_delta(&row).unwrap().is_nan());
     meta
 }
 
@@ -844,8 +898,8 @@ fn fake(mut model: StoredModel) -> StoredModel {
     model
 }
 
-/// The primary's row starts at the mid, 0.7, and the meta's at its own feature, 3, which its line
-/// takes to 0.1 + 0.5 * 3.
+/// The primary's row starts at the mid, 0.7, and the meta's at its own feature, 3, which its
+/// centered slope takes to `0.5 (3 - 0.1)` over the long's 0.7R.
 #[rstest]
 fn each_level_decides_on_its_own_row_of_the_decisions_features() {
     let root = tempfile::tempdir().unwrap();
@@ -871,7 +925,7 @@ fn each_level_decides_on_its_own_row_of_the_decisions_features() {
         .unwrap();
 
     near(Some(taken.expected_r.as_f64()), Some(0.7));
-    near(taken.meta_expected_r.map(R::as_f64), Some(1.6));
+    near(taken.meta_expected_r.map(R::as_f64), Some(2.15));
 }
 
 /// The last mid of AUD/USD, for the primary alone, so the meta's row starts at its payoff.
@@ -889,11 +943,12 @@ fn for_the_primary_alone() -> Rc<FeatureSet> {
 }
 
 /// The long's spread is 0.4 and the short's 0.9. The meta predicts the first value of its row, the
-/// picked side's spread, which its line takes to 0.1 + 0.5 * 0.4 for the long and 0.1 + 0.5 * 0.9
-/// for the short. A side call of 0.25 picks the long, and of -0.25 the short.
+/// picked side's spread, which its centered slope takes to `0.5 (0.4 - 0.1)` for the long and
+/// `0.5 (0.9 - 0.1)` for the short. A side call of 0.25 picks the long, and of -0.25 the short,
+/// each expecting `0.25 + 0.25 / 2`.
 #[rstest]
-#[case::the_long(0.25, Side::Long, 0.3)]
-#[case::the_short(-0.25, Side::Short, 0.55)]
+#[case::the_long(0.25, Side::Long, 0.525)]
+#[case::the_short(-0.25, Side::Short, 0.775)]
 fn a_meta_reads_the_payoff_of_the_side_picked(
     #[case] side_call: f64,
     #[case] side: Side,

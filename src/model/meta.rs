@@ -7,11 +7,15 @@
 //! features, then the side picked, its calibrated expected R, the calibrated side call signed by
 //! the side and the decision's calibrated level (`PICKED_FEATURES`).
 //!
-//! The meta learns the realized net R of the trade on the side picked, as a regression. That R is
-//! the trade's net P&L over its unit. The meta reads both from its row, as the primary's models do
-//! (`dataset::DatasetRow`). A row opens a long and a short at every decision, so the meta needs no
-//! replay of its own. It takes the trade when its calibrated expected R clears its margin
-//! (`R::reached_by`).
+//! The meta learns, as a regression, the residual of the realized net R of the trade on the side
+//! picked over the primary's `E'` of it. That R is the trade's net P&L over its unit. The meta
+//! reads both from its row, as the primary's models do (`dataset::DatasetRow`). A row opens a long
+//! and a short at every decision, so the meta needs no replay of its own. It expects the pick's
+//! `E'` plus its calibrated residual, and takes the trade when that clears its margin
+//! (`R::reached_by`). A meta whose features add nothing to the primary's has its slope shrunk
+//! toward nought, so it expects about the primary's `E'` and keeps most of its ranking of the
+//! picks. Its slope is exactly nought only where its predictions never vary, as a baseline meta's
+//! do, and then it expects the primary's `E'` to the bit.
 //!
 //! The meta's rows come from its window, which reaches back from its train. Each row is decided
 //! through the code a strategy decides through (`deciding::DecidingModels::pick_among`). The
@@ -27,7 +31,7 @@ use super::{dataset::DatasetRow, deciding::Picked, earnings::Example, features::
 /// Returns the meta's examples from the dataset `rows`, in time order.
 ///
 /// Each row on which `pick` picks a side gives one example. It holds the meta's row of the pick
-/// (`LevelFeatures::meta_row`), and the trade on that side with its unit.
+/// (`LevelFeatures::meta_row`), the trade on that side with its unit, and the pick's `E'`.
 ///
 /// # Errors
 ///
@@ -44,7 +48,7 @@ pub(super) fn examples(
             continue;
         };
         let meta_row = features.meta_row(&row.features, row.payoffs(), picked);
-        examples.push(Example::on(row, picked.side, meta_row));
+        examples.push(Example::on(row, picked, meta_row));
     }
     Ok(examples)
 }

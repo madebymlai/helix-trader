@@ -12,8 +12,11 @@
 //! A two-sided primary trades the side call's ranking of the rows, not a drift of the window: a
 //! window's trend moves the mean of `D` and of the long's R less the short's, which the centering
 //! takes out of both, so it neither inflates `beta_D` nor, reversed, zeroes it. A one-sided
-//! primary carries a structural drift in its level's intercept. A one-sided primary and a meta
-//! model use a level line alone (`Line`).
+//! primary carries a structural drift in its level's intercept, so it uses a level line alone
+//! (`Line`). A meta model uses a centered slope alone (`CenteredSlope`) on its residual over the
+//! primary's `E'`: the primary fitted at the train's time sets the level of what the meta expects,
+//! and an intercept of the meta's own would add the out-of-fold primary's stale mean and its noise
+//! to it.
 //!
 //! Each slope is the least-squares slope shrunk by how sure it is (`fit_shrunk_slope`). A pick
 //! fires where its expected R clears its margin, so it selects the slopes that came out high by

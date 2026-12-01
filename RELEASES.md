@@ -40,7 +40,7 @@ Released on TBD (UTC).
 - Changed `[model]` to share `decision`, `target`, `retrain` and `dataset`; move `window`, `min_horizons` (was `min_rows`) and `learner` to `[model.primary]`
 - Changed `[model.meta]` to take a `label`; write `margin = "0.2R"` as `label = { net_r = { margin = "0.2R" } }`
 - Changed `[model] margins` to the primary's label's `margin`; write `label = { net_r = { margin = { long = "0.5R" } } }` in `[model.primary]`
-- Changed the store version to 17 and a model set to a directory per level, `primary/` and `meta/`; train again
+- Changed the store version to 18 and a model set to a directory per level, `primary/` and `meta/`; train again
 - Changed `ModelConfig`, `StoredModelSet` and `ModelSet` to hold their levels in `Levels`, and replaced `MetaConfig` with `LevelConfig`; read each level there
 - Removed `MetaMargin`; a meta's margin is the `R` of its `label`'s `Margin::Single`, taken at `R::reached_by`
 - Renamed `Fits::sides`, `Reached::sides` and train's `Rows of the sides` to `primary`; match `Rows of the primary`
@@ -73,6 +73,8 @@ Released on TBD (UTC).
 - Changed `DecidingModels::pick_among` to take the primary's features and each side's payoffs; pass `DatasetRow::payoffs`
 - Changed `Margins` and `payoff::pick` to hold each side's margin as a `SideMargin`; write a margin `r` as `SideMargin::AtLeast(r)`
 - Changed `LightGbmConfig` and `PerpetualConfig` to hold their regularization and `objective`; build them by `builder()` or add the fields to literals
+- Changed `[model.meta]` to learn its pick's R less the primary's `E'`, calibrated by a `CenteredSlope`, and to expect `E'` plus it; train again
+- Changed `ModelManifest::calibration` to a `ModelCalibration` and a meta's model to `LoadedMeta`; match its variant, load it by `StoredModel::load_meta`
 
 ### Fixes
 
@@ -101,6 +103,7 @@ Released on TBD (UTC).
 - Added synthetic calibration scenarios of a regularized LightGBM of 30 rounds, at a learning rate of 0.01 on an edge and of 0.001 on none
 - Added synthetic calibration scenarios of a weak edge over 10 features, a small window, tail and fat-tailed edges, a tight margin, Huber and PerpetualBooster
 - Added synthetic calibration scenarios of Ridge on fifteen features: a weak linear edge under normal and fat-tailed noise, Huber's loss on the latter, and none
+- Added synthetic scenarios of a meta behind a primary of `"any"`: a regime-conditional edge, a meta feature of noise, and no edge
 
 ### Documentation Updates
 

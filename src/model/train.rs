@@ -52,8 +52,10 @@
 //!   unweighted, over the spans of the rows' trades (`spans::Spans`), whose Gram kernel accounts
 //!   for overlap in the HC2 slope variance. A two-sided pair's level line is fitted on its level
 //!   model's predictions and the sides' mean R, and its side call on its side-call model's
-//!   predictions and the long's R less the short's (`calibration::Ksplit`). One model is
-//!   calibrated by its level line on its predictions and its label (`calibration::Line`).
+//!   predictions and the long's R less the short's (`calibration::Ksplit`). A one-sided pair's
+//!   model is calibrated by its level line on its predictions and its label (`calibration::Line`),
+//!   and a meta's by a slope centered on its mean prediction, with no intercept, on its predictions
+//!   and its label (`calibration::CenteredSlope`).
 //!
 //! There is no holdout and no gate. Out-of-sample evidence comes from a backtest
 //! (`walk::WalkForward::scores`). A train fails, and publishes nothing, when:
@@ -70,7 +72,7 @@
 //! - The primary's models: a two-sided pair's level and side-call models with their calibration,
 //!   or a one-sided pair's model with its level line.
 //! - Each model's baseline: the uniqueness-weighted training mean of its label on the rows of its
-//!   window.
+//!   window, and the meta's that of the R of its picks.
 //! - A manifest that probes each model on rows spread across its window.
 //!
 //! The manifest is written last, and it makes the set visible.
@@ -85,8 +87,11 @@
 //! store holds. These rows are out of sample for the pair (`meta::examples`), so the meta's own
 //! folds leak nothing of the primary's fits.
 //!
-//! The meta regresses the realized net R of the picked side's trade. It is calibrated out of fold
-//! over its picks as a level is, by its level line alone. It is held to its own minimum
+//! The meta regresses the residual of the realized net R of the picked side's trade over the pair's
+//! `E'` of it (`earnings::Example::residual`). It is calibrated out of fold over its picks as a
+//! level is, by its centered slope alone, so a decision expects the pick's `E'` plus it. Its
+//! baseline is the weighted mean R of its picks, which its scores are read beside, not that of
+//! their residual (`Fitting::cross_fit_meta`). It is held to its own minimum
 //! (`LevelConfig::min_horizons`) and checked as the primary's models are. Its manifest records the
 //! pair's time (`store::ModelManifest::out_of_fold`). The pair is not published: the model set
 //! ships the primary fitted as of `t`. Every model set of a strategy with a meta holds a meta.
@@ -115,8 +120,8 @@ use super::{
     schedule::{Fit, Fits, Plan, Schedule},
     spans::{Horizons, Span, Spans},
     store::{
-        ComponentModel, LoadedModel, ModelLevel, ModelManifest, ModelRole, ModelStore, Pair, Probe,
-        StoredLevel, StoredModel, StoredModelSet,
+        ComponentModel, LoadedModel, ModelCalibration, ModelLevel, ModelManifest, ModelRole,
+        ModelStore, Pair, Probe, StoredLevel, StoredModel, StoredModelSet,
     },
     targets::{Side, TargetConfig, TargetRow},
 };
@@ -395,7 +400,8 @@ impl Training {
                 end: example.settled_at,
             })
             .collect();
-        let labels: Vec<f64> = examples.iter().map(Example::realized).collect();
+        let realized: Vec<f64> = examples.iter().map(Example::realized).collect();
+        let residuals: Vec<f64> = examples.iter().map(Example::residual).collect();
         let rows: Vec<Vec<f64>> = examples
             .into_iter()
             .map(|example| example.features)
@@ -403,16 +409,16 @@ impl Training {
         let labeled = Labeled {
             name: ModelRole::Meta.name(),
             rows: &rows,
-            labels: &labels,
+            labels: &residuals,
         };
-        let (refit, line) = level
-            .cross_fit_one(&spans, labeled, &mut reached.meta)
+        let (refit, slope) = level
+            .cross_fit_meta(&spans, labeled, &realized, &mut reached.meta)
             .context("fitting the meta model")?;
         self.stored(
             level,
             &refit,
             ModelRole::Meta,
-            Some(line),
+            Some(ModelCalibration::Centered(slope)),
             Some(out_of_fold.at),
         )
         .context("checking the meta model")
@@ -522,7 +528,7 @@ impl Training {
                     level,
                     &refit,
                     role,
-                    Some(line),
+                    Some(ModelCalibration::Line(line)),
                     None,
                 )?));
                 Ok(PairFit {
@@ -536,9 +542,9 @@ impl Training {
         }
     }
 
-    /// Returns `refit`, the model of `role` of `level`, as published with its level line
-    /// `calibration`, if calibrated alone, and the time of the out-of-fold pair it learned from,
-    /// if a meta, checked as a reader checks it (`StoredModel::checked`).
+    /// Returns `refit`, the model of `role` of `level`, as published with its own `calibration`,
+    /// if it has one, and the time of the out-of-fold pair it learned from, if a meta, checked as a
+    /// reader checks it (`StoredModel::checked`).
     ///
     /// # Errors
     ///
@@ -548,7 +554,7 @@ impl Training {
         level: &Fitting,
         refit: &Refit,
         role: ModelRole,
-        calibration: Option<Line>,
+        calibration: Option<ModelCalibration>,
         out_of_fold: Option<Timestamp>,
     ) -> anyhow::Result<StoredModel> {
         let fingerprint = self.dataset.fingerprint().to_string();
@@ -602,6 +608,38 @@ impl Fitting {
             .context("calibrating on the out-of-fold predictions")?;
         finite(line, &[line.alpha, line.beta])?;
         Ok((refit, line))
+    }
+
+    /// Fits the meta model of `labeled`, each pick's residual over the out-of-fold pair's `E'`, on
+    /// its window, as `cross_fit` does, and its slope on its out-of-fold predictions and its
+    /// labels, centered on its mean prediction with no intercept (`CenteredSlope::fit`). Its
+    /// baseline is the uniqueness-weighted mean of `realized`, its picks' R, which its scores are
+    /// read beside, not that of their residual.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `cross_fit` fails, or the slope cannot be fitted or is not finite.
+    fn cross_fit_meta(
+        &self,
+        spans: &[Span],
+        labeled: Labeled,
+        realized: &[f64],
+        reached: &mut Option<Rows>,
+    ) -> anyhow::Result<(Refit, CenteredSlope)> {
+        let ([mut refit], window) = self.cross_fit(spans, [labeled], reached)?;
+        let slope = CenteredSlope::fit(&refit.out_of_fold, labeled.labels, &window)
+            .context("calibrating on the out-of-fold predictions")?;
+        finite(slope, &[slope.center, slope.beta])?;
+        let rows: Vec<usize> = (0..spans.len()).collect();
+        refit.baseline = self.baseline(
+            &Labeled {
+                labels: realized,
+                ..labeled
+            },
+            &rows,
+            &window.uniqueness(),
+        )?;
+        Ok((refit, slope))
     }
 
     /// Fits a two-sided pair's models of `level`, the sides' mean R, and `side_call`, the long's
@@ -1633,7 +1671,10 @@ mod tests {
         let model_set = model_set(dir.path(), &long_only, t);
         let long = one_of(&model_set);
         assert_eq!(long.manifest.role, ModelRole::Long);
-        assert_lines(long.manifest.calibration.unwrap());
+        let Some(ModelCalibration::Line(line)) = long.manifest.calibration else {
+            panic!("{:?}", long.manifest.calibration);
+        };
+        assert_lines(line);
     }
 
     #[rstest]
@@ -2280,7 +2321,7 @@ mod tests {
                     .level(Level::Meta)
                     .meta_names(&config.target.payoff_names()),
                 ModelRole::Meta,
-                Some(UNCHANGED.level),
+                Some(ModelCalibration::Centered(UNCHANGED.side_call)),
                 0.0,
             )))
         });
@@ -2355,11 +2396,21 @@ mod tests {
         *meta
     }
 
-    /// The meta's level line, calibrated on the 7th's shorts: their line `R = 50 mid_0 - 23`,
-    /// which a fit with no noise keeps whole.
+    /// The out-of-fold pair's level line, calibrated on the 6th, and that of the primary fitted at
+    /// the 8th, calibrated on the 7th's shorts: their line `R = 50 mid_0 - 23`, which a fit with no
+    /// noise keeps whole.
     const META_LINE: Line = Line {
         alpha: -23.0,
         beta: 50.0,
+    };
+
+    /// The meta's centered slope, on the 7th's shorts: their R, `50 mid_0 - 23`, less the
+    /// out-of-fold pair's `E'` of them, `5 mid_0 - 1.5`, is `45 mid_0 - 21.5`, which a fit with no
+    /// noise keeps whole, centered on the mean `mid_0`, 0.465. That residual is 0.55 at 0.49 and
+    /// -1.7 at 0.44, of mean -0.575.
+    const META_SLOPE: CenteredSlope = CenteredSlope {
+        center: 0.465,
+        beta: 45.0,
     };
 
     #[rstest]
@@ -2401,9 +2452,11 @@ mod tests {
             .concat()
         );
         assert_eq!(meta.manifest.role, ModelRole::Meta);
-        let line = meta.manifest.calibration.unwrap();
-        close(line.alpha, META_LINE.alpha);
-        close(line.beta, META_LINE.beta);
+        let Some(ModelCalibration::Centered(slope)) = meta.manifest.calibration else {
+            panic!("{:?}", meta.manifest.calibration);
+        };
+        close(slope.center, META_SLOPE.center);
+        close(slope.beta, META_SLOPE.beta);
         let probes: Vec<(&Vec<f64>, f64)> = meta
             .manifest
             .probes
@@ -2425,12 +2478,32 @@ mod tests {
             close(row[8], level);
         }
         let model = LearnerConfig::Fake {}.load(&meta.model).unwrap();
-        assert_eq!(
+        close(
             model
                 .predict(&[f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.6, 0.0, 0.6])
                 .unwrap(),
-            0.25
+            -0.575,
         );
+    }
+
+    /// A baseline meta predicts the residuals' mean on every row, so its slope is nought, centered
+    /// on that mean, and it expects the primary's `E'` (`META_SLOPE`).
+    #[rstest]
+    fn a_baseline_meta_fits_a_slope_of_nought() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = day_meta();
+        config.levels.meta.as_mut().unwrap().learner = LearnerConfig::Baseline {};
+
+        let (models, trained, _) = at_the_eighth(dir.path(), config, two_days());
+
+        assert!(trained.succeeded(), "{trained:?}");
+        let Some(ModelCalibration::Centered(slope)) =
+            meta_of_the_eighth(&models).manifest.calibration
+        else {
+            panic!("no centered slope");
+        };
+        assert_eq!(slope.beta, 0.0);
+        close(slope.center, -0.575);
     }
 
     /// `mid_0`, which both levels read, then `mid_1` as `declared`.
@@ -2573,8 +2646,10 @@ mod tests {
         assert!(probe_rows(&meta).iter().all(|row| row.len() == 9));
     }
 
+    /// The baseline is the mean R of the 7th's shorts, 0.25, not the mean of their residual over
+    /// the out-of-fold pair's `E'`, -0.575 (`META_SLOPE`).
     #[rstest]
-    fn a_metas_rows_are_its_out_of_fold_pairs_picks_over_its_window_alone() {
+    fn a_metas_baseline_is_the_mean_r_of_its_out_of_fold_pairs_picks_over_its_window_alone() {
         let dir = tempfile::tempdir().unwrap();
 
         let (models, _, _) = at_the_eighth(dir.path(), day_meta(), two_days());
@@ -2838,18 +2913,18 @@ mod tests {
             .iter()
             .map(|(_, meta_row)| meta_row.clone())
             .collect();
-        let labels: Vec<f64> = window
+        let realized: Vec<f64> = window
             .iter()
             .map(|(row, _)| row.trade(Side::Short).realized())
             .collect();
         let labeled = Labeled {
             name: "meta",
             rows: &rows,
-            labels: &labels,
+            labels: &realized,
         };
 
         let err = level
-            .cross_fit_one(&spans, labeled, &mut None)
+            .cross_fit_meta(&spans, labeled, &realized, &mut None)
             .err()
             .unwrap();
 
