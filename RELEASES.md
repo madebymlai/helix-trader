@@ -63,6 +63,8 @@ Released on TBD (UTC).
 - Changed a two-sided primary to a level model on `(Y_L + Y_S) / 2` and a side-call model on `Y_L - Y_S`, in `level.json` and `side_call.json`; train again
 - Changed `Pair` to an enum of `OneSide` and `Orthogonal`, as `StoredLevel` is, and `ModelManifest::side` to `role`; read `Pair::expect` and match `ModelRole`
 - Removed `SideRow` and `DatasetRow::side`; build a level's row by `LevelFeatures::side_row` or `pair_row` from `DatasetRow::payoffs`
+- Renamed `SideModel` to `ComponentModel`, removed `Pair::new` and `Pair::side`, and changed `StoredModel::load` to take its `ModelRole`; build a `Pair` variant
+- Changed `DecidingModels::pick_among` to take the primary's features and each side's payoffs; pass `DatasetRow::payoffs`
 
 ### Fixes
 
