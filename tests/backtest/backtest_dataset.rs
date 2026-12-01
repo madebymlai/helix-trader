@@ -8,7 +8,7 @@ use std::{collections::VecDeque, path::PathBuf, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{Margin, ModelConfig, NetR},
+        config::{Band, Margin, ModelConfig, NetR, RealizedVolLabel},
         dataset::DatasetRow,
         features::{Feature, FeatureSet, Fingerprint},
         targets::{BracketSpec, Distance, Target, TargetConfig},
@@ -20,6 +20,7 @@ use helix_trader::{
     },
 };
 use jiff::{SignedDuration, Timestamp, civil::Date};
+use nautilus_core::UnixNanos;
 use nautilus_indicators::indicator::Indicator;
 use nautilus_model::{
     data::{NautilusDataType, QuoteTick},
@@ -31,8 +32,8 @@ use tempfile::TempDir;
 
 use crate::common::{
     dataset::{
-        Lcg, MID, blueprint, config, features, level, mid_tables, replay, replay_of, replay_on,
-        target, walk,
+        Lcg, MID, blueprint, config, features, labeled, level, mid_tables, replay, replay_of,
+        replay_on, target, walk,
     },
     features::{SmaArgs, tables},
     ic,
@@ -84,6 +85,11 @@ fn a_second_build_of_the_same_span_replays_no_day_and_rows_read_back_as_written(
 
     assert_eq!(written.len(), 48);
     assert_eq!(dataset.read(ic::at("00:00:00"), end).unwrap(), written);
+    assert!(
+        written
+            .iter()
+            .all(|row| row.realized_vol.is_none() && row.base_vol.is_none())
+    );
 }
 
 const MEAN_2: Declared<SmaArgs> = Declared::new("mean_2");
@@ -481,4 +487,103 @@ fn a_target_atr_warming_over_exactly_the_warmup_opens_the_day_s_first_decision()
         decided_shorter.first(),
         Some(&(on(thursday, "01:00:00") + margin))
     );
+}
+
+/// Two hours of open-market time in steps of 4 minutes, the target's limit of 2 hours in 30.
+fn two_hours_of_volatility() -> RealizedVolLabel {
+    RealizedVolLabel {
+        band: Band {
+            floor: R::new(0.5),
+            ceiling: None,
+        },
+        sub_intervals: None,
+        trailing: SignedDuration::from_hours(2),
+    }
+}
+
+/// Builds Thursday alone, from the build of `first`, with features warming 3 hours, the dataset
+/// labeled by `label` if given.
+fn thursday_built_from(
+    catalog: &TempDir,
+    first: Date,
+    label: Option<RealizedVolLabel>,
+) -> Vec<DatasetRow> {
+    on_thread(|| {
+        let thursday = Date::constant(2026, 10, 22);
+        let warmup = SignedDuration::from_hours(3);
+        let config = match label {
+            Some(label) => labeled(config(), label),
+            None => config(),
+        };
+        let dataset = blueprint(mid_warming_for(warmup), config.clone())
+            .dataset(catalog.path())
+            .unwrap();
+        dataset
+            .build(first, thursday, |from, to| {
+                replay_of(catalog, mid_warming_for(warmup), &config, from, to)
+            })
+            .unwrap();
+        dataset
+            .read(on(thursday, "00:00:00"), on(thursday, "23:59:59"))
+            .unwrap()
+    })
+}
+
+fn walk_to_friday() -> TempDir {
+    walk(
+        on(Date::constant(2026, 10, 20), "20:00:00"),
+        on(Date::constant(2026, 10, 23), "03:00:00"),
+    )
+}
+
+/// The label's rows are its decisions' rows without it, with its columns set, each settled at the
+/// later of its last close and its horizon's end, two hours after it.
+#[rstest]
+fn a_realized_vol_label_stores_its_columns_beside_the_rows_without_it() {
+    let catalog = walk_to_friday();
+    let thursday = Date::constant(2026, 10, 22);
+
+    let without = thursday_built_from(&catalog, thursday, None);
+    let with = thursday_built_from(
+        &copy_of(&catalog),
+        thursday,
+        Some(two_hours_of_volatility()),
+    );
+
+    assert_eq!(with.len(), 24, "{with:#?}");
+    assert_eq!(with.len(), without.len());
+    let horizon = SignedDuration::from_hours(2);
+
+    for (with, without) in with.iter().zip(&without) {
+        let (Some(realized_vol), Some(base_vol)) = (with.realized_vol, with.base_vol) else {
+            panic!("no columns at {}", with.ts_event);
+        };
+        assert!(realized_vol > 0.0 && base_vol > 0.0, "{with:?}");
+        let horizon_end = UnixNanos::from(Timestamp::from(without.ts_event) + horizon);
+        assert_eq!(with.settled_at, without.settled_at.max(horizon_end));
+        assert_eq!(
+            DatasetRow {
+                realized_vol: None,
+                base_vol: None,
+                settled_at: without.settled_at,
+                ..with.clone()
+            },
+            *without
+        );
+    }
+}
+
+/// The trailing window is summed afresh at each read, so the warmup of a day built alone fills it
+/// as a longer build does.
+#[rstest]
+fn a_day_of_the_label_built_alone_is_stored_as_inside_a_longer_build() {
+    let catalog = walk_to_friday();
+    let copy = copy_of(&catalog);
+    let label = Some(two_hours_of_volatility());
+
+    let alone = thursday_built_from(&catalog, Date::constant(2026, 10, 22), label);
+    let inside = thursday_built_from(&copy, Date::constant(2026, 10, 21), label);
+
+    assert_eq!(alone.len(), 24, "{alone:#?}");
+    assert_eq!(alone, inside);
 }

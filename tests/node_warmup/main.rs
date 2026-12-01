@@ -26,12 +26,14 @@ use std::{
 use helix_trader::{
     backtest::{Backtest, Commission},
     model::{
+        config::{Band, RealizedVolLabel},
         dataset::DatasetVenue,
         decide::DecisionRule,
-        targets::{SideTarget, Target, TargetConfig, TargetSetter},
+        targets::{DecisionTargets, SideTarget, Target, TargetConfig, TargetSetter},
     },
     strategy::{
         requirements::{DataRequirements, TickSeries},
+        risk::R,
         subscriptions::Subscriptions,
         warmup::{self, BookIndicator, Warmup},
     },
@@ -630,7 +632,10 @@ struct Warming {
     subscriptions: Subscriptions,
 
     traded: Option<Rc<TargetSetter>>,
-    exits: Rc<RefCell<Option<SideTarget>>>,
+    /// When the warmup ends, the targets `traded` sets there.
+    targets: Rc<RefCell<Option<DecisionTargets>>>,
+    /// The warmup's end.
+    now: UnixNanos,
     failure: Rc<RefCell<Option<String>>>,
 
     /// The close in ns of each live bar the strategy received, and whether the warmup was pending
@@ -645,6 +650,7 @@ impl DataActor for Warming {
         self.cache_rc().borrow_mut().add_instrument(gcz26())?;
         self.cache_rc().borrow_mut().add_instrument(esz26())?;
         let now = Rc::clone(&self.warmup).start(self)?;
+        self.now = UnixNanos::from(now);
         self.subscriptions.clone().start(self, now);
         Ok(())
     }
@@ -690,7 +696,7 @@ impl DataActor for Warming {
 
         if !self.warmup.is_warming() {
             if let Some(traded) = self.traded.clone() {
-                *self.exits.borrow_mut() = traded.at(self)?.ok().map(|sides| sides.long);
+                *self.targets.borrow_mut() = traded.at(self, self.now)?.ok();
             }
             self.shutdown_system(Some("the warmup ended".to_string()));
         }
@@ -759,7 +765,7 @@ fn run(
         ..Default::default()
     };
     let failure = Rc::new(RefCell::new(None));
-    let exits = Rc::new(RefCell::new(None));
+    let targets = Rc::new(RefCell::new(None));
     let live_bars = Rc::new(RefCell::new(vec![]));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -787,7 +793,8 @@ fn run(
             warmup,
             subscriptions,
             traded,
-            exits: Rc::clone(&exits),
+            targets: Rc::clone(&targets),
+            now: UnixNanos::default(),
             failure: Rc::clone(&failure),
             live_bars: Rc::clone(&live_bars),
         })
@@ -801,7 +808,7 @@ fn run(
     let failure = failure.borrow().clone();
     Ran {
         failure,
-        exits: exits.take(),
+        targets: targets.take(),
         live_bars: live_bars.take(),
     }
 }
@@ -810,7 +817,8 @@ fn run(
 struct Ran {
     failure: Option<String>,
 
-    exits: Option<SideTarget>,
+    /// When the warmup ends, the targets of `run`'s `traded`, if it sets them.
+    targets: Option<DecisionTargets>,
     live_bars: Vec<(u64, bool)>,
 }
 
@@ -1025,7 +1033,9 @@ fn bracket_of(bar_types: Vec<BarType>, ticks: Vec<TickSeries>) -> SideTarget {
     };
     let traded = Rc::new(TargetSetter::new(&target, hourly, &requirements, &dataset).unwrap());
     let warmup = traded.warmed(Warmup::live(&requirements));
-    let Ran { failure, exits, .. } = run(
+    let Ran {
+        failure, targets, ..
+    } = run(
         dir.path(),
         &venue,
         &requirements,
@@ -1035,7 +1045,10 @@ fn bracket_of(bar_types: Vec<BarType>, ticks: Vec<TickSeries>) -> SideTarget {
     );
     assert_eq!(failure, None);
     assert_eq!(venue.borrow().asked.len(), 4);
-    exits.expect("a bracket: the ATR is warm when the warmup ends")
+    targets
+        .expect("a bracket: the ATR is warm when the warmup ends")
+        .sides
+        .long
 }
 
 /// Asserts the bracket is 3 ATRs wide, 180 within what the first bar's range of 59 still weighs
@@ -1647,6 +1660,179 @@ fn a_live_warmup_hands_a_feature_its_history_as_a_replay_of_the_same_data_does()
             &live[at.saturating_sub(3)..(at + 4).min(live.len())],
             &replay[at.saturating_sub(3)..(at + 4).min(replay.len())]
         ))
+    );
+}
+
+/// A target of GCZ26 over an hour, on a bracket in basis points, reading `σ_base` over a day of
+/// GCZ26's quotes: a step of 2 minutes, so 720 of them. The dataset balance stakes a contract of
+/// the venue's price, the minute number in dollars, on a stop of 10 basis points.
+fn volatility_setter(requirements: &DataRequirements) -> TargetSetter {
+    let spec: Target = toml::from_str(
+        r#"
+        limit = "1h"
+        [bracket]
+        take_profit = { bps = 20 }
+        stop = { bps = 10 }
+        "#,
+    )
+    .unwrap();
+    let target = TargetConfig::builder()
+        .instrument_id(InstrumentId::from(GCZ26))
+        .risk("0.5%".parse().unwrap())
+        .spec(spec)
+        .build();
+    let label = RealizedVolLabel {
+        band: Band {
+            floor: R::new(0.1),
+            ceiling: None,
+        },
+        sub_intervals: None,
+        trailing: SignedDuration::from_hours(24),
+    };
+    let dataset = DatasetVenue {
+        commission: Commission::PerOrder(Money::from("0 USD")),
+        balance: Money::from("1000000000 USD"),
+        latency: None,
+    };
+    let hourly = DecisionRule::Every(SignedDuration::from_hours(1));
+    TargetSetter::sharing(&target, hourly, requirements, &dataset, None, Some(&label)).unwrap()
+}
+
+/// Replays a catalog to a target setter warmed as a dataset run's (`TargetSetter::warmed`), and
+/// reads its `base_vol` at `at` once the replay ends.
+#[derive(Debug)]
+struct ReplayedTarget {
+    core: StrategyCore,
+    warmup: Rc<Warmup>,
+    subscriptions: Subscriptions,
+    traded: Rc<TargetSetter>,
+    at: UnixNanos,
+    base_vol: Rc<RefCell<Option<R>>>,
+}
+
+nautilus_strategy!(ReplayedTarget);
+
+impl DataActor for ReplayedTarget {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let now = Rc::clone(&self.warmup).start(self)?;
+        self.subscriptions.clone().start(self, now);
+        Ok(())
+    }
+
+    fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        self.warmup.on_quote(quote)
+    }
+
+    fn on_stop(&mut self) -> anyhow::Result<()> {
+        let targets = self.traded.at(self, self.at)?;
+        *self.base_vol.borrow_mut() = targets
+            .ok()
+            .and_then(|targets| targets.base_vol)
+            .map(|base| base.in_r());
+        Ok(())
+    }
+}
+
+fn replayed_base_vol(
+    dir: &Path,
+    requirements: &DataRequirements,
+    (start, end): (u64, u64),
+    at: UnixNanos,
+) -> Option<R> {
+    let (dir, requirements) = (dir.to_path_buf(), requirements.clone());
+    let time = |ns: u64| Timestamp::from_nanosecond(i128::from(ns)).unwrap();
+
+    std::thread::spawn(move || {
+        let traded = Rc::new(volatility_setter(&requirements));
+        let base_vol = Rc::new(RefCell::new(None));
+        let strategy = ReplayedTarget {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(StrategyId::from("REPLAY-001")),
+                order_id_tag: Some("001".to_string()),
+                ..Default::default()
+            }),
+            warmup: Rc::new(traded.warmed(Warmup::replayed(&requirements))),
+            subscriptions: Subscriptions::new(vec![], requirements.ticks.clone(), vec![]),
+            traded,
+            at,
+            base_vol: Rc::clone(&base_vol),
+        };
+        let backtest = Backtest {
+            catalog: dir,
+            bar_types: vec![],
+            ticks: requirements.ticks.clone(),
+            custom: vec![],
+            options: vec![],
+            start: time(start),
+            end: time(end),
+            commission: Commission::PerOrder(Money::from("0 USD")),
+            latency: None,
+            pairs: vec![],
+            balance: Money::from("1000000 USD"),
+            logging: LoggerConfig::default(),
+        };
+        backtest.run(strategy).unwrap();
+        base_vol.take()
+    })
+    .join()
+    .unwrap()
+}
+
+/// A live warmup of 30 hours and a replay of the same quotes read the same `base_vol` at the
+/// warmup's end, to the bit. The replay starts at the warmup's start, so both read a full day's
+/// window of the steps it covers.
+#[rstest]
+fn a_live_warmup_gives_a_decision_the_base_vol_a_dataset_runs_replay_gives_it() {
+    let live_dir = tempfile::tempdir().unwrap();
+    let venue = FakeVenue::new(Answer::Envelope);
+    let requirements = DataRequirements {
+        bar_types: vec![],
+        ticks: vec![of_gcz26(NautilusDataType::QuoteTick)],
+        custom: vec![],
+        options: vec![],
+        warmup: SignedDuration::from_hours(30),
+    };
+    let traded = Rc::new(volatility_setter(&requirements));
+    let warmup = traded.warmed(Warmup::live(&requirements));
+
+    let ran = run(
+        live_dir.path(),
+        &venue,
+        &requirements,
+        warmup,
+        vec![],
+        Some(traded),
+    );
+    assert_eq!(ran.failure, None);
+    let live = ran
+        .targets
+        .and_then(|targets| targets.base_vol)
+        .expect("the trailing window is full when the warmup ends");
+    let venue = venue.borrow();
+    let start = venue.asked.iter().map(|&(start, _)| start).min().unwrap();
+    let end = venue.asked.iter().map(|&(_, end)| end).max().unwrap();
+    let replay_dir = tempfile::tempdir().unwrap();
+    let catalog = ParquetDataCatalog::new(replay_dir.path(), None, None, None, None);
+    catalog.write_instruments(vec![gcz26()]).unwrap();
+    let quotes: Vec<QuoteTick> = minutes(start, end, None)
+        .map(|ns| quote_at(InstrumentId::from(GCZ26), ns, ns))
+        .collect();
+    catalog
+        .write_to_parquet(&quotes, Some(start.into()), Some(end.into()), None)
+        .unwrap();
+
+    let replayed = replayed_base_vol(
+        replay_dir.path(),
+        &requirements,
+        (start, end),
+        UnixNanos::from(end),
+    );
+
+    assert_eq!(
+        replayed.map(|base| base.as_f64().to_bits()),
+        Some(live.in_r().as_f64().to_bits()),
+        "{replayed:?} replayed, {:?} live",
+        live.in_r()
     );
 }
 

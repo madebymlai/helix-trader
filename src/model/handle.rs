@@ -25,13 +25,20 @@
 //!   one only while the strategy has no working order or open position on the traded instrument.
 //!   The handle sends no order and reads no equity. The strategy sends `Decision::trade` through
 //!   `strategy::orders`, at a stake of its own. The models see the target at the reference stake
-//!   alone. With no model set valid yet, no side trades. These are no decision, never an error: a
-//!   stale decision, a cold event filter or no event, cold features, an uninitialized ATR, a target of no size, no side clearing
-//!   its margin, or a tie. The target is set before the models are asked, so `decide` errs when
-//!   the instrument is missing from the cache.
+//!   alone. Behind a volatility primary, the decision is made only if the primary's forecast over
+//!   one R, from the `base_vol` the target is set with (`targets::BaseVol`), lies in its band, and
+//!   the meta pair picks the side as a primary pair does (`deciding`). The `Decision` carries that
+//!   forecast. With no model set valid yet, no side trades. These are no decision, never an error:
+//!   a stale decision, a cold event filter or no event, cold features, an uninitialized ATR, a
+//!   cold or flat trailing realized volatility under a `realized_vol` label
+//!   (`targets::NoTarget::ColdVol`, `NoTarget::FlatVol`), so live until the warmup and the stream
+//!   have filled its window of open-market time, a forecast outside the band, a target of no
+//!   size, no side clearing its margin, or a tie. The target is set before the models are asked,
+//!   so `decide` errs when the instrument is missing from the cache.
 //! - `Mode::Dataset`: opens the decision's target (`targets::Targets`) and returns no decision.
 //!   The strategy hands the order module its time events and the handle its order and position
-//!   events. The handle collects the rows the targets settle for the caller of the run.
+//!   events, and the handle the targets' horizon alerts under a `realized_vol` label. The handle
+//!   collects the rows the targets settle for the caller of the run.
 //!
 //! With a meta model (`model::meta`), the handle takes the trade of the picked side only if the
 //! meta model's calibrated expected net R on that row is at least its margin
@@ -59,6 +66,8 @@
 //!   `Targets::atr_bar_type`).
 //! - Every tick series of its data requirements. The harness reads them for the decisions'
 //!   freshness.
+//! - The ticks of the traded instrument a `realized_vol` label reads (`TargetSetter::vol_ticks`,
+//!   `Targets::vol_ticks`), which a strategy reading its bars alone does not stream.
 //! - The custom series (`DataRequirements::custom`). They reach `on_data`.
 //!
 //! An `option_series::Rotator` covers the option series of the requirements, which validation
@@ -115,6 +124,7 @@ use nautilus_common::{
     msgbus::{self, ShareableMessageHandler, switchboard::get_custom_topic},
     timer::TimeEvent,
 };
+use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{BarType, CustomData, NautilusDataType},
     enums::{OrderSide, PriceType},
@@ -128,7 +138,8 @@ use super::{
     decide::{self, DecisionRule},
     deciding::DecidingModels,
     features::FeatureSet,
-    targets::{NoTarget, TargetRow, TargetSetter, Targets},
+    targets::{DecisionTargets, NoTarget, TargetRow, TargetSetter, Targets},
+    volatility::VolatilityForecast,
 };
 use crate::{
     option_series::{Rotation, Rotator},
@@ -202,9 +213,11 @@ impl SettledRows {
 /// A decision to trade, as plain data.
 ///
 /// It holds:
-/// - The side the models pick, and its expected net R.
-/// - The calibrated level and side call.
-/// - The meta's expected R, if a meta took it.
+/// - The side the models pick, and its expected net R, from the pair that picks it: the primary's,
+///   or the meta's behind a volatility primary.
+/// - That pair's calibrated level and side call.
+/// - The filtering meta's expected R, if one took it.
+/// - The volatility primary's forecast, if the decision is behind one (`VolatilityForecast`).
 /// - The trade the models learned on that side, without a quantity (`trade`).
 ///
 /// The handle sends nothing. A strategy sends the trade at a stake of its choosing
@@ -221,8 +234,12 @@ pub struct Decision {
     pub level: f64,
     /// The calibrated side call of the decision, `D'`, in R. It is zero for a one-sided strategy.
     pub side_call: f64,
-    /// The meta model's calibrated expected R, if a meta took it. The meta's margin applies to it.
+    /// The filtering meta model's calibrated expected R, if one took it. The meta's margin applies
+    /// to it.
     pub meta_expected_r: Option<R>,
+    /// The volatility primary's forecast of the trade's horizon in units of one R, if the decision
+    /// is behind one, which a strategy may size by. Its band passed the decision.
+    pub volatility: Option<VolatilityForecast>,
     trade: Trade,
 }
 
@@ -330,6 +347,7 @@ impl ModelHandle {
                         requirements,
                         &blueprint.config().dataset,
                         features.bracket_width(),
+                        blueprint.config().realized_vol(),
                     )?,
                     instrument_id: target.instrument_id,
                 }))
@@ -341,6 +359,7 @@ impl ModelHandle {
                     requirements,
                     &blueprint.config().dataset,
                     features.bracket_width(),
+                    blueprint.config().realized_vol(),
                 )?,
                 rows: rows.clone(),
             },
@@ -354,10 +373,18 @@ impl ModelHandle {
 
         // Nautilus subscribes the ATR's bars once if the strategy reads them too
         // (`DataActorCore::subscribe_bars`).
-        let atr_bars = match &serving {
-            Serving::Deciding(deciding) => deciding.target.atr_bar_type(),
-            Serving::Dataset { targets, .. } => targets.atr_bar_type(),
+        let (atr_bars, vol_ticks) = match &serving {
+            Serving::Deciding(deciding) => {
+                (deciding.target.atr_bar_type(), deciding.target.vol_ticks())
+            }
+            Serving::Dataset { targets, .. } => (targets.atr_bar_type(), targets.vol_ticks()),
         };
+        // The realized volatility's ticks, which a strategy reading its bars alone does not stream
+        if let Some(tick) = vol_ticks
+            && !ticks.contains(&tick)
+        {
+            ticks.push(tick);
+        }
         let bar_types: Vec<BarType> = requirements
             .bar_types
             .iter()
@@ -622,7 +649,8 @@ impl ModelHandle {
         }
     }
 
-    /// Hands `event` to the roller and the rotator.
+    /// Hands `event` to the targets of a dataset run, whose horizon alert it may be
+    /// (`Targets::on_time_event`), else to the roller and the rotator.
     ///
     /// At a roll alert, the root's subscriptions and features move to the post contract
     /// (`Subscriptions::roll`, `FeatureSet::roll`), the pre contract kept while an option series
@@ -640,6 +668,12 @@ impl ModelHandle {
     where
         S: DataActor + DataActorNative + Debug + 'static,
     {
+        if let Serving::Dataset { targets, .. } = &self.serving
+            && targets.on_time_event(strategy, event)
+        {
+            return Ok(());
+        }
+
         if let Some(roll) = self.roller.on_time_event(strategy, event)? {
             if let Err(e) = self.limits.refuse_past(&self.streamed(strategy, roll.time)) {
                 let reason = format!("{e:#}");
@@ -843,8 +877,9 @@ impl Deciding {
     /// It lists the stores again, then sets the target once for both sides (`TargetSetter::at`).
     /// With no target there is no decision. It is logged as a warning when the dataset balance,
     /// which the payoff features are priced at, has no rate or its reference stake buys none on a
-    /// side, so an account of another balance reads why. Otherwise it decides on the features and
-    /// the sides' payoff features (`DecidingModels::decide`).
+    /// side, so an account of another balance reads why. Otherwise it decides on the features, the
+    /// sides' payoff features and, under a `realized_vol` label, the target's `base_vol` in units
+    /// of one R (`DecidingModels::decide`).
     fn decide<S>(
         &self,
         strategy: &S,
@@ -858,8 +893,8 @@ impl Deciding {
         if let Err(e) = models.list() {
             log::error!("listing the models at {now}: {e:#}; the previous lists kept");
         }
-        let targets = match self.target.at(strategy)? {
-            Ok(targets) => targets,
+        let (targets, base_vol) = match self.target.at(strategy, UnixNanos::from(now))? {
+            Ok(DecisionTargets { sides, base_vol }) => (sides, base_vol.map(|base| base.in_r())),
             Err(none @ (NoTarget::NoRate { .. } | NoTarget::NoSize { .. })) => {
                 log::warn!(
                     "No decision at {now}: {none}; the payoff features are priced at the \
@@ -867,10 +902,14 @@ impl Deciding {
                 );
                 return Ok(None);
             }
+            Err(none @ (NoTarget::ColdVol(_) | NoTarget::FlatVol(_))) => {
+                log::debug!("No decision at {now}: {none}");
+                return Ok(None);
+            }
             Err(_) => return Ok(None),
         };
         let payoffs = targets.as_ref().map(|target| target.payoff.as_slice());
-        let Some(taken) = models.decide(now, features, payoffs)? else {
+        let Some(taken) = models.decide(now, features, payoffs, base_vol)? else {
             return Ok(None);
         };
         Ok(Some(Decision {
@@ -880,6 +919,7 @@ impl Deciding {
             level: taken.expected.level,
             side_call: taken.expected.side_call,
             meta_expected_r: taken.meta_expected_r,
+            volatility: taken.volatility,
             trade: targets
                 .of(taken.side)
                 .trade(self.instrument_id, taken.side)
@@ -935,12 +975,13 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            config::{Label, Margin, Margins, ModelConfig, NetR, SideMargin},
+            calibration::Line,
+            config::{Band, Label, Margin, Margins, ModelConfig, NetR, SideMargin},
             decide::FeatureRow,
             deciding::testing::{
-                AUD, GOLD, Predicting, STRATEGY, at, baseline, blueprint_of, both_sides, config,
-                features, gold, meta, meta_baseline, model_set_of, model_store, r, requirements,
-                store, with_meta,
+                AUD, GOLD, Predicting, STRATEGY, at, baseline, behind_volatility, blueprint_of,
+                both_sides, config, features, gold, meta, meta_baseline, model_set_of, model_store,
+                r, requirements, store, volatility_primary, volatility_set_of, with_meta,
             },
             features::{
                 LastValueArgs, NoEvent, ReadCustom,
@@ -1287,7 +1328,8 @@ mod tests {
                 decision.expected_r,
                 decision.level,
                 decision.side_call,
-                decision.meta_expected_r
+                decision.meta_expected_r,
+                decision.volatility
             ),
             (
                 InstrumentId::from(AUD),
@@ -1295,6 +1337,7 @@ mod tests {
                 R::new(0.1),
                 0.1,
                 0.0,
+                None,
                 None
             )
         );
@@ -2500,6 +2543,136 @@ mod tests {
         assert_eq!(decision.trade(), unit_long().expecting(taken));
     }
 
+    /// AUD/USD's quote at `ns`, its bid 0.69990 or 0.70000 by the parity of its step of 4
+    /// minutes, so every step's mid moves.
+    fn swinging_quote(ns: u64) -> QuoteTick {
+        let (bid, ask) = if (ns / (4 * 60 * 1_000_000_000)).is_multiple_of(2) {
+            ("0.69990", "0.70010")
+        } else {
+            ("0.70000", "0.70020")
+        };
+        QuoteTick::new(
+            InstrumentId::from(AUD),
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from(1),
+            Quantity::from(1),
+            UnixNanos::from(ns),
+            UnixNanos::from(ns),
+        )
+    }
+
+    /// A swinging quote every 4 minutes, a step of the trailing window, from `from` to `to`.
+    fn swinging_quotes(from: &str, to: &str) -> Vec<QuoteTick> {
+        let (from, to) = (UnixNanos::from(at(from)), UnixNanos::from(at(to)));
+        (from.as_u64()..=to.as_u64())
+            .step_by(4 * 60 * 1_000_000_000)
+            .map(swinging_quote)
+            .collect()
+    }
+
+    /// Starts live at `now` behind a volatility primary over 2 hours of open-market time, 30 steps
+    /// of 4 minutes over the 2 hours' limit, with a warmup of 3 days, and hands the warmup `history`.
+    /// The primary passes from 0.01R, and behind it a long of 0.4R clears its margin of 0.3R.
+    fn live_behind_volatility(
+        now: &str,
+        history: Vec<QuoteTick>,
+    ) -> (
+        Decider,
+        Rc<RefCell<VirtualClock>>,
+        Rc<ModelHandle>,
+        tempfile::TempDir,
+    ) {
+        let models = tempfile::tempdir().unwrap();
+        let features = features();
+        let config = behind_volatility(
+            bracket_config(10),
+            Band {
+                floor: R::new(0.01),
+                ceiling: None,
+            },
+        );
+        let line = Line {
+            alpha: 0.0,
+            beta: 1.0,
+            center: 0.0,
+            scale: 1.0,
+        };
+        let primary = volatility_primary(&features, &config, line, &[(0.0, 0.0)]);
+        model_store(models.path(), &features, &config)
+            .publish(&volatility_set_of(
+                &features,
+                &config,
+                "2026-10-22T00:00:00Z",
+                primary,
+                Predicting::One(Side::Long, 9),
+            ))
+            .unwrap();
+        let (mut probe, clock) = registered(at(now));
+        let requirements = DataRequirements {
+            warmup: SignedDuration::from_hours(72),
+            ..requirements()
+        };
+        let handle = ModelHandle::new(
+            &blueprint_of(&features, &config, requirements),
+            &live(models.path().to_path_buf()),
+        )
+        .unwrap();
+        probe.warmup = Some(handle.warmup());
+        handle.start(&mut probe).unwrap();
+        probe.handle_quotes_response(&QuotesResponse::new(
+            UUID4::new(),
+            ClientId::from("SIM"),
+            InstrumentId::from(AUD),
+            history,
+            None,
+            None,
+            UnixNanos::from(at(now)),
+            None,
+        ));
+        handle.warmup().complete(&probe).unwrap();
+        (probe, clock, handle, models)
+    }
+
+    /// Two hours of quotes before the start fill the trailing window.
+    #[rstest]
+    fn a_live_node_whose_warmup_fills_the_trailing_volatility_decides_behind_it_at_once() {
+        let now = "2026-10-22T21:40:00Z";
+        let history = swinging_quotes("2026-10-22T19:40:00Z", now);
+        let (mut probe, _clock, handle, _models) = live_behind_volatility(now, history);
+
+        let decision = decide_now(&handle, &mut probe).unwrap().unwrap();
+
+        assert_eq!(
+            (decision.side, decision.expected_r),
+            (OrderSide::Buy, R::new(0.4))
+        );
+        assert!(decision.volatility.is_some(), "{decision:?}");
+    }
+
+    /// A start on Sunday evening warms on 3 days of calendar time, but they hold the hour before
+    /// Friday's close and the 40 minutes since Sunday's open: 25 of the trailing window's 30
+    /// returns, the closure's none. The node decides once 20 minutes of live quotes add the rest.
+    #[rstest]
+    fn a_live_node_started_across_a_weekend_decides_once_the_trailing_volatility_is_warm() {
+        let now = "2026-10-25T21:40:00Z";
+        let mut history = swinging_quotes("2026-10-23T20:00:00Z", "2026-10-23T21:00:00Z");
+        history.extend(swinging_quotes("2026-10-25T21:00:00Z", now));
+        let (mut probe, clock, handle, _models) = live_behind_volatility(now, history);
+
+        let cold = decide_now(&handle, &mut probe).unwrap();
+        let mut warming = vec![];
+
+        for quote in swinging_quotes("2026-10-25T21:44:00Z", "2026-10-25T22:00:00Z") {
+            clock.borrow_mut().advance_time(quote.ts_event, true);
+            DataActor::on_quote(&mut probe, &quote).unwrap();
+            warming.push(decide_now(&handle, &mut probe).unwrap().is_some());
+        }
+
+        assert_eq!(cold, None);
+        assert_eq!(warming, [false, false, false, false, true]);
+    }
+
     #[rstest]
     fn an_unreadable_store_fails_when_the_handle_is_built() {
         let dir = tempfile::tempdir().unwrap();
@@ -3169,6 +3342,93 @@ mod tests {
         assert!(
             !sent.iter().any(|line| line.starts_with("request trades")),
             "{sent:#?}"
+        );
+    }
+
+    /// The strategy reads hourly bars built from AUD/USD's quotes and no quote itself, so the
+    /// handle streams the quotes the trailing volatility reads from the warmup's end. The warmup's
+    /// three hours of quotes fill the trailing window of 2 hours, so the first decision is made.
+    #[rstest]
+    fn a_live_start_behind_a_volatility_primary_warms_and_streams_the_ticks_it_reads() {
+        let hours = BarType::from("AUD/USD.SIM-1-HOUR-MID-INTERNAL");
+        let features = FeatureSet::builder()
+            .feature(&[Series::Bars(hours)], HOURLY_CLOSE, &tables())
+            .build()
+            .unwrap();
+        let config = behind_volatility(
+            bracket_config(10),
+            Band {
+                floor: R::new(0.01),
+                ceiling: None,
+            },
+        );
+        let models = tempfile::tempdir().unwrap();
+        let primary = volatility_primary(
+            &features,
+            &config,
+            Line {
+                alpha: 0.0,
+                beta: 0.0,
+                center: 0.0,
+                scale: 0.0,
+            },
+            &[(0.0, 0.0)],
+        );
+        model_store(models.path(), &features, &config)
+            .publish(&volatility_set_of(
+                &features,
+                &config,
+                "2026-08-10T00:00:00Z",
+                primary,
+                Predicting::One(Side::Long, 9),
+            ))
+            .unwrap();
+        let now = "2026-08-10T14:30:00Z";
+        let (mut probe, _clock) = registered(at(now));
+        let requirements = DataRequirements {
+            bar_types: vec![hours],
+            ticks: vec![],
+            custom: vec![],
+            options: vec![],
+            warmup: SignedDuration::from_hours(3),
+        };
+        let handle = ModelHandle::new(
+            &blueprint_of(&features, &config, requirements),
+            &live(models.path().to_path_buf()),
+        )
+        .unwrap();
+        probe.warmup = Some(handle.warmup());
+        let sent = sent_commands();
+
+        handle.start(&mut probe).unwrap();
+        probe.handle_quotes_response(&QuotesResponse::new(
+            UUID4::new(),
+            ClientId::from("SIM"),
+            InstrumentId::from(AUD),
+            swinging_quotes("2026-08-10T11:30:00Z", now),
+            None,
+            None,
+            UnixNanos::from(at(now)),
+            None,
+        ));
+        handle.warmup().complete(&probe).unwrap();
+        hand_bar(
+            &mut probe,
+            &hour_bar(now, ["0.70000", "0.70050", "0.69950", "0.70000"]),
+        );
+
+        assert_sent(
+            &sent.take(),
+            &[
+                "request quotes [AUD/USD.SIM] \
+                 Some(2026-08-10T11:30:00Z)..Some(2026-08-10T14:30:00Z)",
+                "subscribe quotes [AUD/USD.SIM] from Some(2026-08-10T14:30:00Z)",
+            ],
+        );
+        let decision = decide_now(&handle, &mut probe).unwrap();
+        assert!(
+            decision.is_some_and(|decision| decision.volatility.is_some()),
+            "{decision:?}"
         );
     }
 

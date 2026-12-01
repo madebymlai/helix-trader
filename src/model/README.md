@@ -39,7 +39,15 @@ A level's label is a table named after what the level learns, and it holds the r
 - A per-side table, `margin = { long, short }`, makes the level pick the side. Its models of the sides' R are calibrated together (`Pair`, see [Training](#training)), and each side is held to its margin (`SideMargin`). A side left out is not traded.
 - A single value in R, `margin = "0.2R"` (not `"any"`), makes the level take or leave the side picked: one model of the pick's residual over the primary's expected R, calibrated by its centered slope (see [Meta-labeling](#meta-labeling)).
 
-A margin is a value in R written with its suffix, such as `"0.5R"`, or `"any"` where a side's margin allows it (see [Decision rule](#decision-rule)). Only two pairs of levels load: a primary with a per-side `margin` alone, or with a meta with a single `margin`. Any other combination, margin form or key is refused at load, naming the field.
+`realized_vol` learns the realized volatility of the traded instrument's series over the target's limit after a decision, relative to the trailing one before it, from the dataset's columns `realized_vol` and `base_vol` (see [Realized volatility](#realized-volatility)). Its rule is a `band = { floor, ceiling }` of forecast volatility over one R: the level passes or holds a decision and picks no side.
+
+A margin is a value in R written with its suffix, such as `"0.5R"`, or `"any"` where a side's margin allows it (see [Decision rule](#decision-rule)). Only three pairs of levels load:
+
+- A primary with a per-side `margin` alone.
+- A primary with a per-side `margin` and a meta with a single `margin`.
+- A `realized_vol` primary and a meta with a per-side `margin`, which picks the side of what the primary passes.
+
+Any other combination, margin form or key is refused at load, naming the field.
 
 ### Features and data
 
@@ -117,6 +125,12 @@ Choose when the model is asked by the event filter, and filter its answer afterw
 - Every market-based choice of when to trade, by time, session, regime or signal, is an event filter. Filtering the answer for a market reason has the model learn and be scored on decisions it never trades.
 - Only account or execution state filters the model's answer afterwards: an open position, a loss limit, a venue down, the choice among several instruments' decisions.
 
+Behind a `realized_vol` primary, a decision passes only if its forecast over one R lies in the band, `floor ≤ base_vol · e^ŷ ≤ ceiling`, the ceiling only when set, `base_vol` being the `σ_base` the target setter reads at the decision, in units of one R (see [Realized volatility](#realized-volatility)). A forecast outside the band yields no trade.
+
+- The meta's pair then picks the side as a primary pair does, its row then `volatility_forecast` (see [Meta-labeling](#meta-labeling)).
+- The decision's expected R, its `EXPECTED_R:` tag, level and side call are those of the meta's pair, and its `meta_expected_r` is set only by a meta with a single `margin`.
+- The decision carries the primary's forecast, `decision.volatility`, a `VolatilityForecast` a strategy may size by (see the [strategy guide](../strategy/README.md#sizing)). It is none behind a `net_r` primary.
+
 #### Event times
 
 An edge filter (a cross, a sweep, a burst) records the `ts_init` of each event in an `EventTimes` ([`features/event_times.rs`](features/event_times.rs)). It answers whether one lies after the previous grid point, the boundary freshness reads, and not after the decision's time. Consecutive decisions then tile the grid: an event between two grid points makes the next decision and none is counted twice. A session answers from the decision's time, and a regime from its own state. The delay from an event to its decision is at most one grid interval.
@@ -162,7 +176,7 @@ A side whose reference size rounds down to zero is no target. It fails a dataset
 
 #### The strategy's stake
 
-A decision hands over its trade without a quantity. `decision.trade()` has the target's instrument, side, exits, time limit and one R, none of which the strategy can change. The strategy sends it at a stake of its own, `decision.trade().send(self, stake, rates)`, with the config's stake, `config.stake()`, or a multiple of it, `config.stake().times(k)`, picked by any rule of its own (the decision's `expected_r`, an `R`, among its inputs), and `config.rates()`. A strategy may also drop the trade.
+A decision hands over its trade without a quantity. `decision.trade()` has the target's instrument, side, exits, time limit and one R, none of which the strategy can change. The strategy sends it at a stake of its own, `decision.trade().send(self, stake, rates)`, with the config's stake, `config.stake()`, or a multiple of it, `config.stake().times(k)`, picked by any rule of its own (the decision's `expected_r`, an `R`, and behind a volatility primary its `volatility`, among its inputs), and `config.rates()`. A strategy may also drop the trade.
 
 - The send is sized on the equity of the account its orders are checked against, converted into the instrument's P&L currency at those rates, as every trade is (see the [strategy guide](../strategy/README.md)). Dataset targets use the same trade path at the reference stake (`Trade::send_at`).
 - The send tags the entry with the expected net R of the level that gated it, `EXPECTED_R:0.42R` (read by `orders::entry_expected_r`): the meta's, `meta_expected_r`, when `[model.meta]` is configured, else the primary's `E'`, `expected_r`. A backtest's trades file carries it (see [backtest](../backtest/README.md#trades-file)).
@@ -239,7 +253,8 @@ The target appends each side's payoff features to the strategy features without 
 A dataset row is self-contained (`DatasetRow` in [`dataset.rs`](dataset.rs)). A payoff width mismatch is an error.
 
 - Its unit is the exact, unrounded reference quantity × multiplier × one R in P&L currency: the stop distance for brackets, the ATR for time-only, as the entry's `R:` tag holds it. Sub-cent units are valid. Realized R is P&L divided by the unit.
-- A row settles only after both sides close. Rejected or unfilled entries and positions still open at run end leave no row, so inspect logs rather than assuming a row per decision.
+- Under a `realized_vol` label it holds the label's columns, empty without one (see [Realized volatility](#realized-volatility)).
+- A row settles only after both sides close and, under a `realized_vol` label, once its horizon has ended too. Rejected or unfilled entries and positions still open at run end leave no row, so inspect logs rather than assuming a row per decision.
 - Bars-only fills are optimistic (see [backtest](../backtest/README.md#fills-and-costs)).
 
 ### Building datasets
@@ -259,6 +274,34 @@ Operating on the dataset directory:
 - Do not consolidate the dataset directory: that loses day intervals.
 - A train at `t` uses decisions before `t` settled by `t`. Incomplete days are replayed to `t` and not cached complete.
 - Concurrent builders can race on day files and the manifest. Do not backtest against a catalog and a store that a live node is retraining into at the same time.
+
+### Realized volatility
+
+A level labeled `realized_vol` (only the primary can be) learns from two columns of each row, built only under that label: `realized_vol`, `σ_fwd` over the decision's horizon `[t, t + limit]`, and `base_vol`, `σ_base` over the trailing window at the decision. Without the label both columns are empty, and a config pays no warmup and no replay for them.
+
+```toml
+[model.primary]
+label = { realized_vol = { band = { floor = "0.5R", ceiling = "2R" }, sub_intervals = 30, trailing = "24h" } }
+```
+
+The estimator reads the traded instrument's series by the rule the target's ATR picks its series by (`TargetConfig::vol_series`):
+
+- The mids of its quotes, else the prices of its trades, else the strategy's own bars of the instrument by their highs and lows (Parkinson's estimator), the shortest of them dividing the limit at least twice. Bars are fed through the warmup as the strategy's are, never through a composite, whose build delay every decision would wait.
+- On ticks the limit is split into `sub_intervals` steps, 30 if left out. On bars a step is one bar, and setting `sub_intervals` is refused.
+- The steps, the silence of 30 minutes or more that counts as a closure, and the trailing window of open-market time with no calendar of sessions are the estimator's (see [`realized_vol.rs`](realized_vol.rs)).
+
+The target setter holds the trailing estimator beside the target's ATR, fed and warmed as the ATR is, and reads `σ_base` at each decision's scheduled time, live and in dataset runs alike, over the steps closed by then. A tick or bar stamped after it that a live callback's delay let in first is not counted, as long as the latest one delivered is stamped at most one step after the decision; a callback delayed by more counts the steps between. Until the window holds its steps, or while it sums to nought, as on a frozen feed, no target is set (`NoTarget::ColdVol`, `NoTarget::FlatVol`): no row and no live decision, logged at debug. Only dataset runs open a forward estimator at each decision, fed by the ticks or bars the handle receives.
+
+Both columns are in units of one R: each σ is divided by `r`, one R over the reference price, one R being the target's distance before it goes on a tick, the same for both sides. So the label's ratio `realized_vol / base_vol` is the estimators' own. `realized_vol` is stored as measured, a closed horizon's at or near nought. A row of the label is published once both sides have closed and its horizon has ended, its `settled_at` the later of the two, so a train's cut on `settled_at` never reads a label not yet known.
+
+Load refuses, each under its field of `model.primary.label.realized_vol`:
+
+- A floor not positive, or a ceiling not above it.
+- A trailing window shorter than the limit, longer than `[data] warmup`, or of more than 2²² steps.
+- Sub-intervals below 2, or giving steps of no whole nanosecond.
+- On bars alone, `sub_intervals` set, or no bars of the instrument dividing the limit at least twice.
+
+The trailing window counts open-market time and the warmup calendar time, so the warmup must also cover the longest closure, or a dataset day's first decisions read a cold window and store no row: about 5 days for `trailing = "24h"` on FX or gold, about 7 on single-session equities. Live, a node started across a closure decides once the warmup and the stream since hold the window's steps of open-market time.
 
 ## Training
 
@@ -310,12 +353,22 @@ There is no holdout and no per-refit gate. Out-of-sample evidence is a backtest 
 
 A train fails, the whole model set publishing nothing, when:
 
-- A fold's training set holds fewer independent horizons, its rows' sum of uniqueness, than its level's `min_horizons` (required in `[model.primary]` and `[model.meta]`, at least 1; a meta's out-of-fold pair, see [Meta-labeling](#meta-labeling), is held to the primary's). Overlapping rows cannot pass it by their count. The error names the fold, its rows, its horizons, the time purged around it and the minimum, and the out-of-fold pair if it is its.
+- A fold's training set holds fewer independent horizons, its rows' sum of uniqueness, than its level's `min_horizons` (required in `[model.primary]` and `[model.meta]`, at least 1; a meta's out-of-fold primary, see [Meta-labeling](#meta-labeling), is held to the primary's). Overlapping rows cannot pass it by their count. The error names the fold, its rows, its horizons, the time purged around it and the minimum, and the out-of-fold primary if it is its.
 - A level's learner refuses a training set, as Ridge refuses a window holding an infinite feature.
-- A model predicts no finite number on a row of its window, or the calibration is not finite.
+- A model predicts no finite number on a row of its window, or the calibration or a smearing factor is not finite.
+- A row of a `realized_vol` label lacks its columns.
 - A model reloaded from what it saved does not reproduce its probes, the check a reader makes before use.
 
 A fold fits on about four fifths of the window, fewer where the purge takes rows whose trades overlap the fold's, and it counts independent horizons where trades overlap, so size `min_horizons` against that.
+
+### A volatility primary
+
+A `realized_vol` primary learns `y = ln(max(realized_vol / base_vol, 0.1))` from each row's columns (see [Realized volatility](#realized-volatility)), by the learner's regression, which on the log of a volatility ratio approximates QLIKE, the standard loss of a volatility forecast.
+
+- The floor is a fixed constant, not a setting. It bounds `y` at `ln 0.1 ≈ −2.3` on every venue whatever its tick, so a horizon into a closure, which sees no movement, is labeled rather than skipped without dominating the fit, the line or the smearing factors. A floor of one tick would tie the label to the tick (`y` near −5.6 on gold) and blow up `e^{−eᵢ}`. The columns stay raw, so changing it bumps `store::VERSION`, not the dataset.
+- Its model is calibrated out of fold by its level line, `ŷ = α + β f̂(x)`, as a one-sided primary's is (see [Out-of-fold calibration](#out-of-fold-calibration)), which absorbs the estimator's finite-step bias in its intercept.
+- Duan's smearing factors `mean(e^{2eᵢ})` and `mean(e^{−eᵢ})` are fitted, unweighted, on the residuals `eᵢ = yᵢ − ŷᵢ` of its calibrated out-of-fold predictions, so that sizing by the forecast assumes no Gaussian errors, which intraday jumps break (see `VolatilityForecast` in [`volatility.rs`](volatility.rs)).
+- Line and factors are stored in its manifest, `primary/volatility.json`. Its picks in the train's report are the rows of its window whose calibrated out-of-fold forecast its band passes.
 
 ### Learners
 
@@ -362,6 +415,8 @@ Backtest scores are out of sample on models already in the store, the evidence o
 - Earnings are in R, each trade's net P&L over its unit, through Nautilus' `Expectancy` and `WinRate`, so they describe a model alike at any size or balance. Skill, mean `R - E'`, calibration slope and top-decile gap are defined by `ExpectedScore` in [`score.rs`](score.rs).
 - Scores at 1.5 times commission use the same picks.
 - Each side and the meta are scored beside their training mean R baselines (see [What a train publishes](#what-a-train-publishes)) on the same rows.
+- Behind a volatility primary, the primary's `ŷ` is scored against its label `y` on every row with a model set, its mean error reported as `y - ŷ`, beside its mean label. Its every trade is the meta pair's pick on each row and its trades taken are those on the rows it passes, so its earnings show what its band adds to the meta's picks. The meta's sides are scored, and take their picks, on the rows it passes.
+- The report names each model by its level: `Primary long model`, `Primary short model` and `Meta model` behind a `net_r` primary, and `Primary model`, `Meta long model` and `Meta short model` behind a volatility one.
 - A row whose model set fails its load checks is scored by none, as the handle decides no trade there.
 
 These figures describe the target decisions at events. The strategy's own report differs from them only where the strategy filters the model's answer on account or execution state.
@@ -410,6 +465,16 @@ An out-of-fold two-sided primary with `beta_D == 0` still emits no picks and fai
 
 A non-finite expectation means no trade, and a meta decides only beside the primary of its own model set. Every model set of a strategy with a meta holds one, from its first train on, and a publish without one is refused.
 
+#### Behind a volatility primary
+
+Behind a `realized_vol` primary the meta picks the side, by a per-side `margin` as a `net_r` primary does (see [Cadence and decision](#cadence-and-decision)), learned the same stacked way.
+
+- The train fits an out-of-fold volatility primary as of `t−Wm`, as a train at `t−Wm` fits its primary, held to the primary's `min_horizons`.
+- The meta's rows are the decisions of `[t−Wm, t)` settled by `t` that it passes, `floor ≤ base_vol · e^ŷ ≤ ceiling`, the ceiling only when set, read from the row alone.
+- Each row is the meta's pair row (its features, then the sides' payoff features as a primary pair reads them), then `volatility_forecast`, the out-of-fold primary's `base_vol · e^ŷ` (`VolatilityForecast::geometric_mean`). The forecast is over one R rather than relative to the trailing window, since the trade's exits sit at multiples of one R: on basis-point brackets one `ŷ` is 0.5R on a calm day and 2R on a wild one.
+- The pair regresses the sides' R itself, fitted and calibrated out of fold as a primary pair is, under the meta's own window and `min_horizons`. A volatility primary expects no R for it to take a residual over.
+- Its models are stored under `meta/` as a primary pair's are under `primary/`, each manifest recording the out-of-fold primary's time, beside the volatility primary fitted at `t`.
+
 ### Scheduling
 
 Training is the `train` command alone, a step of its own before any backtest. A backtest trains nothing, so it never trains over the range it judges, and it runs on what the store holds (see [backtest](../backtest/README.md#model-retraining)).
@@ -421,10 +486,10 @@ Training is the `train` command alone, a step of its own before any backtest. A 
 
 A train at `t`, periodic or never retrained alike, publishes the model set valid from `t` whole, or reports it already published, or publishes nothing. A model set holds the primary's models, a two-sided primary's calibration and the meta when configured.
 
-- A failure of any of them, the meta's or its out-of-fold pair's included, publishes none and keeps the current model set.
+- A failure of any of them, the meta's or its out-of-fold primary's included, publishes none and keeps the current model set.
 - A model set is self-contained: its models are fixed as of its retrain time by that train, from the data and the config alone, none taken from or changed by another model set. A train reads nothing of the store but whether its model set is already published.
 - An older model set in the store does not stop a train and still decides before `t`. A model set whose manifest is missing, from a train stopped before it, is not listed and is trained again.
-- A train replays once from the earliest fit it needs, the out-of-fold pair's with a meta, or not at all if it keeps a model set. It exits successfully when all models are published or already published.
+- A train replays once from the earliest fit it needs, the out-of-fold primary's with a meta, or not at all if it keeps a model set. It exits successfully when all models are published or already published.
 
 #### Retrained and never-retrained strategies
 
@@ -452,8 +517,9 @@ The dataset fingerprint carries:
 - The feature version and warmup, the decision rule and its nonzero bar-build delay, the target and ATR inputs, and the risk of the reference stake.
 - The dataset version, the normalized commission and balance of `[model] dataset`, and its latency when it declares one.
 - The pairs of `[trade] conversions`, in their order, when it lists any.
+- A `realized_vol` label's sub-intervals, or the bars it reads, its series and its trailing window, when a level has one. Its band shapes no column, so it keys the model sets alone.
 
-A config without a level, latency or conversions keeps its dataset and stores. Indicator tables used only by strategy logic are excluded.
+A config without a level, latency, conversions or `realized_vol` label keeps its dataset and stores. Indicator tables used only by strategy logic are excluded.
 
 The model set key carries:
 
@@ -476,7 +542,7 @@ The manifest is the commit marker. A model set without one is not listed, a cras
 
 ### Load checks and recovery
 
-Before use, the handle checks each model of the model set: its fingerprint, its ordered feature names and width, and that it reproduces the stored raw pre-calibration prediction probes bit for bit. A model holding another calibration than its role's is refused (`ModelCalibration`): a two-sided primary's level and side-call models hold none, their pair's being the model set's, a one-sided primary's model holds its level line, and a single `margin`'s holds its centered slope.
+Before use, the handle checks each model of the model set: its fingerprint, its ordered feature names and width, and that it reproduces the stored raw pre-calibration prediction probes bit for bit. A model holding another calibration than its role's is refused (`ModelCalibration`): a two-sided primary's level and side-call models hold none, their pair's being the model set's, a one-sided primary's model holds its level line, a single `margin`'s holds its centered slope, and a volatility primary's holds its level line and smearing factors.
 
 A newest model set failing any check stops new entries. The decision errs, naming the model set and the check, which Nautilus logs. The model set before it is not used either, and the model set is read again at the next decision, so it is used once it loads. Open trades finish on their exits. With no valid model set, no side trades.
 

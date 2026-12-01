@@ -8,6 +8,8 @@
 //! - A per-side `margin` trading one side: that side's model, with its level line
 //!   (`Pair::OneSide`).
 //! - A single `margin`: one model, with its centered slope (`LoadedMeta`).
+//! - A `realized_vol` label: one model, with its level line and its smearing factors
+//!   (`volatility::VolatilityModel`).
 //!
 //! A model set is self-contained. Its train alone fixes it as of its retrain time, and it derives
 //! nothing from another model set. Its meta is learned from an out-of-fold primary that the train
@@ -28,8 +30,10 @@
 //! Only a model's blueprint (`blueprint::ModelBlueprint`) builds a `ModelStore`. The blueprint
 //! computes the fingerprint once. The store holds the features each level reads
 //! (`features::LevelFeatures`) and the feature names of its models, those features then its rule's
-//! extras. A train publishes its models with them, and each model is checked against them. A
-//! loaded level holds its features, from which a decision builds the level's rows.
+//! extras. A meta with a per-side `margin` behind a volatility primary reads the primary's forecast
+//! too (`features::VOLATILITY_FORECAST`). A train publishes its models with them, and each model
+//! is checked against them. A loaded level holds its features, from which a decision builds the
+//! level's rows.
 //!
 //! `Swap` uses the latest valid model set at each decision, loaded and checked as a whole. If a
 //! model set fails a check, `Swap` refuses it with an error naming the model set and the check. No
@@ -41,7 +45,7 @@
 //! - The directory of the publish that wrote it, with a directory per level, `primary/` and
 //!   `meta/`. Each model's file is named after its role (`ModelRole`): a level trading both sides
 //!   holds `level.json` and `side_call.json`, one trading one side `long.json` or `short.json`,
-//!   and a level with a single `margin` `model.json`.
+//!   a level with a single `margin` `model.json`, and a `realized_vol` label `volatility.json`.
 //!
 //! A publish works in this order:
 //! 1. It writes and syncs the models in a directory named by the process and the publish.
@@ -61,7 +65,8 @@
 //! their pair calibrates both at once (`Pair::expect`). A one-sided primary's model predicts its
 //! side's R, calibrated by its own level line (`LoadedModel`). A meta's predicts the residual of
 //! the R of the trade of the side picked over the primary's `E'` of it, calibrated by its own
-//! centered slope (`LoadedMeta`). Loading refuses a model whose manifest names another role than
+//! centered slope (`LoadedMeta`). A volatility primary's predicts the label `y`, calibrated by its
+//! level line and read with its smearing factors (`volatility::VolatilityModel`). Loading refuses a model whose manifest names another role than
 //! its file's, or holds another calibration than its role's (`ModelCalibration`). A reloaded model
 //! is checked by predicting its probes, never by its bytes. JSON has no NaN, so a probe row and
 //! prediction write NaN and the infinities as strings.
@@ -84,12 +89,14 @@ use super::{
     blueprint::ModelBlueprint,
     calibration::{CenteredSlope, Expected, Ksplit, Line},
     config::{
-        Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin, Traded,
+        Band, Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR,
+        RealizedVolLabel, SideMargin, Traded,
     },
     features::{Fingerprint, LevelFeatures},
     learner::{LearnerConfig, Model, SavedModel},
     schedule::Retrain,
     targets::{PerSide, Side, TargetConfig},
+    volatility::{Smearing, VolatilityForecast, VolatilityModel},
 };
 use crate::strategy::risk::R;
 
@@ -98,6 +105,7 @@ const MANIFEST: &str = "model_set.json";
 /// The calibrations a model's manifest holds, by name (`ModelCalibration::held`).
 const LINE: &str = "a level line";
 const CENTERED: &str = "a centered slope";
+const SMEARED: &str = "a level line and smearing factors";
 const NONE: &str = "no calibration of its own";
 
 /// The name of the file of a meta's model. Every other model's file is named after its role
@@ -113,7 +121,7 @@ static PUBLISHES: AtomicU64 = AtomicU64::new(0);
 ///
 /// It is keyed with the model set key (`model_set_directory`). Bump it by hand when they change,
 /// which keys every store anew and trains every model again.
-const VERSION: u32 = 19;
+const VERSION: u32 = 20;
 
 /// A strategy's published model sets, keyed by its dataset's fingerprint and its model set key.
 #[derive(Debug, Clone)]
@@ -186,6 +194,12 @@ pub enum LoadedLevel {
         margin: R,
         features: LevelFeatures,
     },
+    /// A `realized_vol` label: passes or holds the decision by its forecast.
+    Volatility {
+        model: VolatilityModel,
+        band: Band,
+        features: LevelFeatures,
+    },
 }
 
 /// The models of a per-side `margin`'s level of one model set, loaded and checked together, by
@@ -225,6 +239,8 @@ pub enum ModelRole {
     /// A filtering meta's model of the residual of the net R of the trade of the side picked over
     /// the primary's `E'` of it.
     Meta,
+    /// A volatility primary's model of the label `y` (`volatility::label`).
+    Volatility,
 }
 
 /// A model's own calibration, which its manifest holds by its role (`ModelRole`). A two-sided
@@ -237,6 +253,9 @@ pub enum ModelCalibration {
     /// A meta's slope of the residual over the primary's `E'`, centered on its mean prediction,
     /// with no intercept (`LoadedMeta`).
     Centered(CenteredSlope),
+    /// A volatility primary's level line of `y`, and the smearing factors of its residuals
+    /// (`volatility::VolatilityModel`).
+    Smeared { line: Line, smearing: Smearing },
 }
 
 /// What a published model is, enough to check it before use.
@@ -249,16 +268,17 @@ pub struct ModelManifest {
     pub target: TargetConfig,
     pub role: ModelRole,
     pub learner: LearnerConfig,
-    /// The model's own calibration: a one-sided primary's level line, a meta's centered slope. None
+    /// The model's own calibration: a one-sided primary's level line, a meta's centered slope, a
+    /// volatility primary's level line and smearing factors. None
     /// for a two-sided primary's level and side-call models, which their pair calibrates
     /// (`ModelSetManifest::calibrations`).
     pub calibration: Option<ModelCalibration>,
-    /// The time that the out-of-fold pair was fitted as of. A meta learned from its picks. None for
-    /// a primary's model.
+    /// The time that the out-of-fold primary was fitted as of. A meta learned from its picks, or
+    /// from its passes behind a volatility primary. None for a primary's model.
     pub out_of_fold: Option<Timestamp>,
     /// The constant model that its scores are read beside. It is the uniqueness-weighted training
-    /// mean of its label on the rows of the model's window, which it was fitted on, and a meta's
-    /// that of the R of its picks, not of their residual.
+    /// mean of its label on the rows of the model's window, which it was fitted on, and a filtering
+    /// meta's that of the R of its picks, not of their residual.
     pub baseline: f64,
     /// Rows spread across the model's window, with the predictions it made on them before any
     /// calibration.
@@ -293,16 +313,19 @@ impl ModelRole {
             Self::Level => "level",
             Self::SideCall => "side_call",
             Self::Meta => "meta",
+            Self::Volatility => "volatility",
         }
     }
 
     /// The calibration its model's manifest holds, as `ModelCalibration::held` names it: a level
-    /// line for a one-sided primary's, a centered slope for a meta's, and none for a two-sided
-    /// primary's level and side-call models, which their pair calibrates.
+    /// line for a one-sided primary's, a centered slope for a meta's, a level line and smearing
+    /// factors for a volatility primary's, and none for a two-sided primary's level and side-call
+    /// models, which their pair calibrates.
     const fn calibration(self) -> &'static str {
         match self {
             Self::Long | Self::Short => LINE,
             Self::Meta => CENTERED,
+            Self::Volatility => SMEARED,
             Self::Level | Self::SideCall => NONE,
         }
     }
@@ -368,6 +391,31 @@ impl StoredModel {
         })
     }
 
+    /// Returns the volatility primary's model, loaded with its level line and smearing factors and
+    /// checked as `checked` does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if its manifest names another role, or the model cannot be loaded or fails
+    /// a check.
+    fn load_volatility(
+        &self,
+        feature_names: &[String],
+        fingerprint: &str,
+    ) -> anyhow::Result<VolatilityModel> {
+        self.ensure_role(ModelRole::Volatility)?;
+        let model = self.checked(feature_names, fingerprint)?;
+        let Some(ModelCalibration::Smeared { line, smearing }) = self.manifest.calibration else {
+            unreachable!(
+                "`checked` refuses a volatility model's manifest holding another calibration"
+            )
+        };
+        Ok(VolatilityModel::new(
+            LoadedModel::new(model, line, self.manifest.baseline),
+            smearing,
+        ))
+    }
+
     /// Returns the model of `role` of a two-sided primary, loaded and checked as `checked` does.
     ///
     /// # Errors
@@ -431,6 +479,10 @@ impl StoredModel {
                     ModelRole::Long | ModelRole::Short,
                     Some(ModelCalibration::Line(_))
                 ) | (ModelRole::Meta, Some(ModelCalibration::Centered(_)))
+                    | (
+                        ModelRole::Volatility,
+                        Some(ModelCalibration::Smeared { .. })
+                    )
                     | (ModelRole::Level | ModelRole::SideCall, None)
             ),
             "its manifest holds {}, where a {} model holds {}",
@@ -475,6 +527,7 @@ impl ModelCalibration {
         match held {
             Some(Self::Line(_)) => LINE,
             Some(Self::Centered(_)) => CENTERED,
+            Some(Self::Smeared { .. }) => SMEARED,
             None => NONE,
         }
     }
@@ -502,7 +555,8 @@ impl LoadedModel {
         }
     }
 
-    /// Returns the calibrated expected R of the trade of `row`.
+    /// Returns the calibrated value of `row`: the expected R of its trade, or a volatility
+    /// primary's `ŷ`.
     ///
     /// # Errors
     ///
@@ -524,6 +578,12 @@ impl LoadedModel {
             level_z: self.calibration.z(raw),
             side_call_z: 0.0,
         })
+    }
+
+    /// Returns its baseline (`ModelManifest::baseline`).
+    #[must_use]
+    pub(super) const fn baseline(&self) -> f64 {
+        self.baseline
     }
 }
 
@@ -592,19 +652,30 @@ impl ModelStore {
         let (features, config) = (blueprint.features(), blueprint.config());
         let directory =
             model_set_directory(root, blueprint.strategy_id(), fingerprint, config, VERSION)?;
+        let behind_volatility = matches!(config.levels.primary.label, Label::RealizedVol(_));
+        let payoff = config.target.payoff_names();
         let levels = config.levels.map(|of, level| {
             let features = features.level(of);
             ModelLevel {
                 feature_names: match level.label {
                     Label::NetR(NetR {
                         margin: Margin::PerSide(margins),
-                    }) => match margins.traded() {
-                        Traded::Both => features.pair_names(&config.target.payoff_names()),
-                        Traded::One(_) => features.side_names(&config.target.payoff_names()),
-                    },
+                    }) => {
+                        let names = match margins.traded() {
+                            Traded::Both => features.pair_names(&payoff),
+                            Traded::One(_) => features.side_names(&payoff),
+                        };
+
+                        if behind_volatility {
+                            LevelFeatures::forecast_names(names)
+                        } else {
+                            names
+                        }
+                    }
                     Label::NetR(NetR {
                         margin: Margin::Single(_),
-                    }) => features.meta_names(&config.target.payoff_names()),
+                    }) => features.meta_names(&payoff),
+                    Label::RealizedVol(_) => features.names().to_vec(),
                 },
                 features,
                 config: level.clone(),
@@ -915,6 +986,13 @@ impl ModelStore {
                 margin,
                 features: config.features.clone(),
             }),
+            (Label::RealizedVol(label), StoredLevel::One(model)) => Ok(LoadedLevel::Volatility {
+                model: model
+                    .load_volatility(names, &self.fingerprint)
+                    .with_context(|| format!("the {} model", level.name()))?,
+                band: label.band,
+                features: config.features.clone(),
+            }),
             (label, _) => anyhow::bail!(
                 "the {} level holds other models than its label {label:?} has",
                 level.name()
@@ -988,14 +1066,16 @@ impl ModelLevel {
 
     /// Returns the feature names of the level's models, in the order of their rows: for a per-side
     /// `margin`, `LevelFeatures::pair_names` trading both sides and `LevelFeatures::side_names`
-    /// trading one; for a single `margin`, `LevelFeatures::meta_names`.
+    /// trading one, each then `features::VOLATILITY_FORECAST` behind a volatility primary
+    /// (`LevelFeatures::forecast_names`); for a single `margin`, `LevelFeatures::meta_names`; for
+    /// a `realized_vol` label, the level's own.
     #[must_use]
     pub fn feature_names(&self) -> &[String] {
         &self.feature_names
     }
 
     /// Iterates over each side that a per-side `margin` trades, the long first. A single `margin`
-    /// trades none of its own.
+    /// and a `realized_vol` label trade none of their own.
     pub fn sides(&self) -> impl Iterator<Item = Side> {
         let margins = match self.config.label {
             Label::NetR(NetR {
@@ -1003,7 +1083,8 @@ impl ModelLevel {
             }) => Some(margins),
             Label::NetR(NetR {
                 margin: Margin::Single(_),
-            }) => None,
+            })
+            | Label::RealizedVol(_) => None,
         };
         margins
             .into_iter()
@@ -1024,7 +1105,8 @@ impl Pair {
     /// Returns the calibrated expectation of the decision of `features`, a value for each of the
     /// set's, and each side's `payoffs`, read as the level reading `reads` reads them: one row of
     /// its side's payoffs for one side (`LevelFeatures::side_row`), one row of both sides' for both
-    /// (`LevelFeatures::pair_row`). One side's expectation has no side call.
+    /// (`LevelFeatures::pair_row`), each then the volatility primary's `forecast` for a meta behind
+    /// one (`LevelFeatures::forecast_row`). One side's expectation has no side call.
     ///
     /// # Errors
     ///
@@ -1034,17 +1116,23 @@ impl Pair {
         reads: &LevelFeatures,
         features: &[f64],
         payoffs: PerSide<&[f64]>,
+        forecast: Option<&VolatilityForecast>,
     ) -> anyhow::Result<Expected> {
+        let row = |row: Vec<f64>| match forecast {
+            Some(forecast) => LevelFeatures::forecast_row(row, forecast),
+            None => row,
+        };
+
         match self {
             Self::OneSide { side, model } => {
-                model.expect(&reads.side_row(features, payoffs.of(*side)))
+                model.expect(&row(reads.side_row(features, payoffs.of(*side))))
             }
             Self::Orthogonal {
                 level,
                 side_call,
                 calibration,
             } => {
-                let row = reads.pair_row(features, payoffs);
+                let row = row(reads.pair_row(features, payoffs));
                 Ok(calibration.apply(level.model.predict(&row)?, side_call.model.predict(&row)?))
             }
         }
@@ -1093,6 +1181,7 @@ fn one_role(label: Label) -> Option<ModelRole> {
         Label::NetR(NetR {
             margin: Margin::Single(_),
         }) => Some(ModelRole::Meta),
+        Label::RealizedVol(_) => Some(ModelRole::Volatility),
     }
 }
 
@@ -1215,6 +1304,16 @@ fn label_text(label: Label) -> String {
         Label::NetR(NetR {
             margin: Margin::Single(r),
         }) => format!("net_r margin {r}"),
+        Label::RealizedVol(RealizedVolLabel {
+            band: Band { floor, ceiling },
+            sub_intervals,
+            trailing,
+        }) => format!(
+            "realized_vol band floor {floor} ceiling {} sub_intervals {} trailing {} ns",
+            ceiling.map_or_else(|| "none".to_string(), |ceiling| ceiling.to_string()),
+            sub_intervals.map_or_else(|| "none".to_string(), |count| count.to_string()),
+            trailing.as_nanos()
+        ),
     }
 }
 
@@ -1528,6 +1627,10 @@ mod tests {
         match role {
             ModelRole::Long | ModelRole::Short => Some(ModelCalibration::Line(PAIR.level)),
             ModelRole::Meta => Some(ModelCalibration::Centered(META)),
+            ModelRole::Volatility => Some(ModelCalibration::Smeared {
+                line: PAIR.level,
+                smearing: Smearing::fit(&[(0.0, 0.0)]).unwrap(),
+            }),
             ModelRole::Level | ModelRole::SideCall => None,
         }
     }
@@ -1939,11 +2042,11 @@ mod tests {
     #[rstest]
     #[case::without_a_meta(
         config(),
-        "b8f69fa6b0e04d756883c018bb77db3c9bbc3b71cfd368e57ed024af2fd8500b"
+        "fdd2edc094fa143959a1f582ff3feae5d84afd044cd1b9ff4b146ad1a2bf3ebb"
     )]
     #[case::with_a_meta(
         with_meta(),
-        "1c7b33cdf670cb1cf8f9a6f9ef7dc23a20fee49d48341d6fc3b71587d0954a22"
+        "31dd348188c19e3d42a7bbb6bec6d051ed75ca048b3ff8f81cf29cb7bd74471e"
     )]
     fn a_fixed_strategys_model_sets_keep_their_directory(
         #[case] config: ModelConfig,
@@ -1953,7 +2056,7 @@ mod tests {
             models(Path::new("models"), &config).directory(),
             Path::new(
                 "models/STORE-001/\
-                 2ad911630951b06e2d09fceec24280f2907e0f247661e0ce12582e39d7b2f460"
+                 551d2504b382aa8bc38ad2501402384688dd9cc43f53a9692e2eed0c55d23364"
             )
             .join(key)
         );
@@ -1971,7 +2074,7 @@ mod tests {
     #[rstest]
     #[case::lightgbm(
         LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
-        "75b9f250fcae07fd6936b626c022b17d4064ceafeb977a8195b7a205a0493395"
+        "e9ee490f0581e6808b498d55898b18acd7f000d0744cc8fc58399cb9cc129474"
     )]
     #[case::lightgbm_at_a_negative_nought(
         LearnerConfig::LightGbm(
@@ -1980,11 +2083,11 @@ mod tests {
                 .min_gain_to_split(-0.0)
                 .build()
         ),
-        "75b9f250fcae07fd6936b626c022b17d4064ceafeb977a8195b7a205a0493395"
+        "e9ee490f0581e6808b498d55898b18acd7f000d0744cc8fc58399cb9cc129474"
     )]
     #[case::perpetual(
         LearnerConfig::Perpetual(PerpetualConfig::builder().memory_limit(1.0).build()),
-        "b5632d9d6763e411a3a0524ac172ef98f2d42b733c38bd1328855f2804698634"
+        "296b0fd21b2c70376a0cd40583a23f2e11676b2a6df58de221dc33c6f6a0d9f3"
     )]
     fn a_learner_at_its_defaults_keeps_its_model_set_key(
         #[case] learner: LearnerConfig,
@@ -1994,7 +2097,7 @@ mod tests {
             models(Path::new("models"), &learned_by(learner)).directory(),
             Path::new(
                 "models/STORE-001/\
-                 2ad911630951b06e2d09fceec24280f2907e0f247661e0ce12582e39d7b2f460"
+                 551d2504b382aa8bc38ad2501402384688dd9cc43f53a9692e2eed0c55d23364"
             )
             .join(key)
         );
@@ -2270,6 +2373,7 @@ mod tests {
                     long: &[0.01, 0.02],
                     short: &[0.03, 0.04],
                 },
+                None,
             )
             .unwrap();
 

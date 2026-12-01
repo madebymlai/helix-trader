@@ -416,9 +416,9 @@ fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta
             "  Rows of the primary: 46 in the window (46.00 horizons), 36 fitting the smallest \
              fold (36.00 horizons), min_horizons 1",
             "  Picks of the primary: 46 of 46 rows",
-            "  Rows of the out-of-fold pair: 46 in the window (46.00 horizons), 36 fitting the \
-             smallest fold (36.00 horizons), min_horizons 1",
-            "  Picks of the out-of-fold pair: 46 of 46 rows",
+            "  Rows of the out-of-fold primary: 46 in the window (46.00 horizons), 36 fitting \
+             the smallest fold (36.00 horizons), min_horizons 1",
+            "  Picks of the out-of-fold primary: 46 of 46 rows",
             "  Rows of the meta: 24 in the window (24.00 horizons), 19 fitting the smallest fold \
              (19.00 horizons), min_horizons 1",
             "  Picks of the meta: 24 of 24 rows",
@@ -444,9 +444,9 @@ fn a_train_with_a_meta_reports_the_rows_of_its_primary_out_of_fold_pair_and_meta
     "19 rows to fit fold 2 of 5 on",
     &[
         "  Dataset days: 3 built, 0 cached",
-        "  Rows of the out-of-fold pair: 46 in the window (46.00 horizons), 36 fitting the \
+        "  Rows of the out-of-fold primary: 46 in the window (46.00 horizons), 36 fitting the \
          smallest fold (36.00 horizons), min_horizons 1",
-        "  Picks of the out-of-fold pair: 46 of 46 rows",
+        "  Picks of the out-of-fold primary: 46 of 46 rows",
         "  Rows of the meta: 24 in the window (24.00 horizons), 19 fitting the smallest fold \
          (19.00 horizons), min_horizons 20",
     ],
@@ -694,7 +694,7 @@ fn the_binarys_backtest_reports_its_own_costs_and_its_models_then_each_periods_s
         stdout.contains("Models trained at: commission rate 0.00003, balance 10000000 USD"),
         "{stdout}"
     );
-    let scores = stdout.find("Long model scores").expect(&stdout);
+    let scores = stdout.find("Primary long model scores").expect(&stdout);
     assert!(stdout.find("Final balances").unwrap() < scores, "{stdout}");
     let written = stdout.find("Trades: ").expect(&stdout);
     assert!(
@@ -705,7 +705,7 @@ fn the_binarys_backtest_reports_its_own_costs_and_its_models_then_each_periods_s
     for (from, to) in [(t(), next), (next, end)] {
         assert!(
             stdout.contains(&format!(
-                "Long model scores, out of sample, from {from} to {to}\n  Model valid from: {from}"
+                "Primary long model scores, out of sample, from {from} to {to}\n  Model valid from: {from}"
             )),
             "{stdout}"
         );
@@ -739,13 +739,13 @@ fn the_binarys_backtest_stops_new_entries_on_a_model_set_failing_a_check_naming_
     );
     assert!(
         stdout.contains(&format!(
-            "Long model scores, out of sample, from {next} to {end}\n  Model valid from: none"
+            "Primary long model scores, out of sample, from {next} to {end}\n  Model valid from: none"
         )),
         "{stdout}"
     );
     assert!(
         stdout.contains(&format!(
-            "Long model scores, out of sample, from {} to {next}\n  Model valid from: {}",
+            "Primary long model scores, out of sample, from {} to {next}\n  Model valid from: {}",
             t(),
             t()
         )),

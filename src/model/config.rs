@@ -15,12 +15,18 @@
 //!   residual over the primary's `E'`, calibrated by its centered slope, the `E'` plus it held to
 //!   the margin (`store::LoadedMeta`).
 //!
+//! A `realized_vol` label, with its `band`, passes or holds a decision on the forecast volatility
+//! over one R (`RealizedVolLabel`), learned from the dataset's columns `realized_vol` and
+//! `base_vol`.
+//!
 //! Only these pairs of levels load: a primary with a per-side `margin` and no meta, or with a meta
-//! with a single `margin`. Any other pair is refused at parsing, naming the field. The keys of the
-//! earlier flat layout are refused by name, each with the place it now goes (`ModelFields`,
-//! `LevelFields`), and so is `calibration`, which no level has: a level is calibrated out of fold
-//! over its whole window (`train`). A meta section has no meta section of its own. Writing one is refused at load
-//! as an unknown field.
+//! with a single `margin`, and a primary labeled `realized_vol` with a meta with a per-side
+//! `margin`. Any other pair is refused at parsing, naming the field. A `realized_vol` label's
+//! settings are checked against the strategy's series and warmup as the section is validated
+//! (`validate_realized_vol`). The keys of the earlier flat layout are refused by name, each with
+//! the place it now goes (`ModelFields`, `LevelFields`), and so is `calibration`, which no level
+//! has: a level is calibrated out of fold over its whole window (`train`). A meta section has no
+//! meta section of its own. Writing one is refused at load as an unknown field.
 
 use std::fmt::Display;
 
@@ -36,8 +42,9 @@ use super::{
     decide::DecisionRule,
     learner::LearnerConfig,
     schedule::Retrain,
-    targets::{Side, Target, TargetConfig},
+    targets::{Side, Target, TargetConfig, VolSeries},
     train::CALIBRATION_FOLDS,
+    volatility::VolatilityForecast,
 };
 use crate::strategy::{
     TradedInstrument,
@@ -301,6 +308,59 @@ impl TryFrom<LevelFields> for LevelConfig {
 pub enum Label {
     /// The realized net R of a trade (`earnings::Example::realized`).
     NetR(NetR),
+    /// The realized volatility of the traded instrument's series over the target's limit after a
+    /// decision, relative to the trailing one before it (`realized_vol`): the dataset's columns
+    /// `realized_vol` and `base_vol` (`dataset::DatasetRow`).
+    RealizedVol(RealizedVolLabel),
+}
+
+/// The settings of a `realized_vol` label, such as
+/// `{ band = { floor = "0.5R" }, sub_intervals = 30, trailing = "24h" }`.
+///
+/// The estimator reads the traded instrument's series by the rule the target's ATR picks its
+/// series by: quotes, else trades, else the strategy's own bars of the instrument
+/// (`targets::VolSeries`).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RealizedVolLabel {
+    /// The forecast volatility over one R a decision the level passes lies in.
+    pub band: Band,
+    /// The sub-intervals `M` the limit is split into on quotes or trades, at least 2. Left out, 30
+    /// (`sub_intervals_on_ticks`). On bars alone a step is one bar, and setting it is refused.
+    #[serde(default)]
+    pub sub_intervals: Option<u32>,
+    /// The open-market time the trailing `σ_base` spans, at least the target's limit. Left out,
+    /// a day.
+    #[serde(default = "a_day")]
+    pub trailing: SignedDuration,
+}
+
+/// The forecast volatility over one R a volatility primary passes a decision in: at least the
+/// floor, positive, and at most the ceiling, above the floor, if set.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Band {
+    pub floor: R,
+    #[serde(default)]
+    pub ceiling: Option<R>,
+}
+
+impl Band {
+    /// Returns whether the band passes the decision of `forecast`: its geometric mean is at least
+    /// the floor and, if set, at most the ceiling. A forecast that is no finite number is held.
+    #[must_use]
+    pub fn passes(self, forecast: &VolatilityForecast) -> bool {
+        let volatility = forecast.geometric_mean();
+        volatility.is_finite()
+            && self.floor.as_f64() <= volatility
+            && self
+                .ceiling
+                .is_none_or(|ceiling| volatility <= ceiling.as_f64())
+    }
+}
+
+const fn a_day() -> SignedDuration {
+    SignedDuration::from_hours(24)
 }
 
 /// The settings of a `net_r` label.
@@ -471,14 +531,62 @@ pub enum Traded {
     Both,
 }
 
+impl RealizedVolLabel {
+    /// The default `sub_intervals`.
+    pub const SUB_INTERVALS: u32 = 30;
+
+    /// Returns the sub-intervals of the limit on quotes or trades: the set ones, else 30.
+    #[must_use]
+    pub fn sub_intervals_on_ticks(&self) -> u32 {
+        self.sub_intervals.unwrap_or(Self::SUB_INTERVALS)
+    }
+}
+
 impl Levels {
     /// Returns the levels of `primary` and `meta`.
     ///
     /// # Errors
     ///
     /// Returns an error if the pair is not one of those that load, naming the field: a primary
-    /// with a per-side `margin`, alone or with a meta with a single `margin`.
+    /// with a per-side `margin`, alone or with a meta with a single `margin`, or a primary labeled
+    /// `realized_vol` with a meta with a per-side `margin`.
     fn paired(primary: LevelConfig, meta: Option<LevelConfig>) -> Result<Self, String> {
+        if let Some(LevelConfig {
+            label: Label::RealizedVol(_),
+            ..
+        }) = meta
+        {
+            return Err(
+                "`model.meta.label.realized_vol`: a meta takes or picks the trade of what the \
+                 primary passes, learning its net R; volatility is learned by the primary alone, \
+                 whose label of [model.primary] it can be"
+                    .to_string(),
+            );
+        }
+
+        if let Label::RealizedVol(_) = primary.label {
+            return match meta {
+                None => Err(
+                    "`model.primary.label.realized_vol`: a volatility primary passes or holds a \
+                     decision and picks no side, so it needs a meta picking the side, \
+                     [model.meta] with `label = { net_r = { margin = { long, short } } }`"
+                        .to_string(),
+                ),
+                Some(LevelConfig {
+                    label:
+                        Label::NetR(NetR {
+                            margin: Margin::Single(_),
+                        }),
+                    ..
+                }) => Err(
+                    "`model.meta.label.net_r.margin`: a meta behind a volatility primary picks \
+                     the side of what it passes, from a per-side `margin = { long, short }`"
+                        .to_string(),
+                ),
+                meta => Ok(Self { primary, meta }),
+            };
+        }
+
         if let Label::NetR(NetR {
             margin: Margin::Single(_),
         }) = primary.label
@@ -601,6 +709,7 @@ impl ModelConfig {
     ///   (see `TargetConfig::atr_bars`).
     /// - The target's ATR warms over longer than its warmup.
     /// - A level is invalid (see `LevelConfig::validate`).
+    /// - A `realized_vol` label is invalid on the strategy's series (see `validate_realized_vol`).
     /// - The target's limit is shorter than the longest time its dataset runs take to process a
     ///   command (see `validate_latency`).
     pub fn validate(&self, requirements: &DataRequirements) -> ConfigResult<()> {
@@ -615,6 +724,10 @@ impl ModelConfig {
 
         for (level, config) in self.levels.iter() {
             config.validate(level, &self.target, &mut errors);
+
+            if let Label::RealizedVol(label) = config.label {
+                validate_realized_vol(level, &label, &self.target, requirements, &mut errors);
+            }
         }
         validate_latency(&self.target, &self.dataset, &mut errors);
         errors.into_result()?;
@@ -730,6 +843,120 @@ fn warn_unsplittable_leaves(rule: DecisionRule, target: &TargetConfig, levels: &
     }
 }
 
+impl ModelConfig {
+    /// Returns the `realized_vol` label of a level, if one has it. Only the primary can.
+    #[must_use]
+    pub fn realized_vol(&self) -> Option<&RealizedVolLabel> {
+        self.levels
+            .iter()
+            .find_map(|(_, level)| match &level.label {
+                Label::RealizedVol(label) => Some(label),
+                Label::NetR(_) => None,
+            })
+    }
+}
+
+/// Pushes onto `errors` every violation of the `realized_vol` `label` of `level` that its series
+/// of the `target`'s instrument, read from `requirements`, makes, each under its field.
+///
+/// The violations are:
+/// - A trailing window shorter than the target's limit, or than the warmup. The window counts
+///   open-market time and the warmup calendar time, so a warmup also covers the longest closure.
+/// - On quotes or trades, sub-intervals below 2, or giving steps of no whole nanosecond.
+/// - On bars alone, `sub_intervals` set, or no bars of the instrument dividing the limit at least
+///   twice (`TargetConfig::vol_series`).
+/// - A trailing window of more than `realized_vol::MAX_WINDOW` steps, refused by the estimator
+///   before it allocates its window.
+fn validate_realized_vol(
+    level: Level,
+    label: &RealizedVolLabel,
+    target: &TargetConfig,
+    requirements: &DataRequirements,
+    errors: &mut ConfigErrorCollector,
+) {
+    let field = format!("model.{}.label.realized_vol", level.name());
+    let (sub_intervals, trailing) = (
+        format!("{field}.sub_intervals"),
+        format!("{field}.trailing"),
+    );
+    let (limit, window) = (target.settles_within(), label.trailing);
+    let long_enough = window >= limit;
+    errors.check(
+        long_enough,
+        ConfigError::invalid_value(
+            &trailing,
+            format!(
+                "the trailing window {window:#} is shorter than the target's limit {limit:#}: the \
+                 baseline would be noisier than the label it divides"
+            ),
+        ),
+    );
+    errors.check(
+        window <= requirements.warmup,
+        ConfigError::invalid_value(
+            &trailing,
+            format!(
+                "the trailing window {window:#} is longer than the warmup {:#}, so the first \
+                 decisions would read a cold baseline; the warmup also covers the longest \
+                 closure, as the window counts open-market time",
+                requirements.warmup
+            ),
+        ),
+    );
+    let Some(limit_nanos) = u64::try_from(limit.as_nanos()).ok().filter(|&n| n > 0) else {
+        // A limit not positive is the target's violation
+        return;
+    };
+    let steps_fit = match target.vol_series(requirements) {
+        Err(e) => {
+            errors.push(ConfigError::invalid_value(&field, format!("{e:#}")));
+            false
+        }
+        Ok(VolSeries::Ticks(_)) => {
+            let count = label.sub_intervals_on_ticks();
+            let reason = if count < 2 {
+                Some(format!(
+                    "{count} sub-intervals of the limit are fewer than 2"
+                ))
+            } else if limit_nanos % u64::from(count) != 0 {
+                Some(format!(
+                    "the limit {limit:#} in {count} sub-intervals gives steps of no whole \
+                     nanosecond"
+                ))
+            } else {
+                None
+            };
+
+            if let Some(reason) = &reason {
+                errors.push(ConfigError::invalid_value(&sub_intervals, reason));
+            }
+            reason.is_none()
+        }
+        Ok(VolSeries::Bars(bar_type)) => {
+            errors.check(
+                label.sub_intervals.is_none(),
+                ConfigError::invalid_value(
+                    &sub_intervals,
+                    format!(
+                        "the label reads the bars {bar_type} alone, whose step is one bar, so \
+                         it takes no sub-intervals"
+                    ),
+                ),
+            );
+            true
+        }
+    };
+
+    if !(long_enough && steps_fit) {
+        return;
+    }
+
+    // The series and steps are checked above, so what is left to refuse is the trailing window's
+    if let Err(e) = target.trailing_vol(label, requirements) {
+        errors.push(ConfigError::invalid_value(&trailing, format!("{e:#}")));
+    }
+}
+
 /// Refuses a `target` limit shorter than the longest time a dataset run takes to process a command
 /// (`DatasetVenue::delay`).
 ///
@@ -768,6 +995,7 @@ impl LevelConfig {
     /// - A target's limit not shorter than the window.
     /// - A minimum number of horizons below one.
     /// - A per-side margin naming no side.
+    /// - A `realized_vol` band whose floor is not positive or whose ceiling is not above it.
     pub fn validate(&self, level: Level, target: &TargetConfig, errors: &mut ConfigErrorCollector) {
         let section = format!("model.{}", level.name());
         errors.collect(self.learner.validate().map_err(|e| {
@@ -776,17 +1004,42 @@ impl LevelConfig {
         validate_window(self.window, target, &section, errors);
         validate_min_horizons(self.min_horizons, &section, errors);
 
-        if let Label::NetR(NetR {
-            margin: Margin::PerSide(margins),
-        }) = self.label
-        {
-            errors.check(
+        match self.label {
+            Label::NetR(NetR {
+                margin: Margin::PerSide(margins),
+            }) => errors.check(
                 margins.sides().next().is_some(),
                 ConfigError::invalid_value(
                     format!("{section}.label.net_r.margin"),
                     "the per-side margin names no side to trade",
                 ),
-            );
+            ),
+            Label::NetR(NetR {
+                margin: Margin::Single(_),
+            }) => {}
+            Label::RealizedVol(RealizedVolLabel {
+                band: Band { floor, ceiling },
+                ..
+            }) => {
+                let band = format!("{section}.label.realized_vol.band");
+                errors.check(
+                    floor > R::new(0.0),
+                    ConfigError::invalid_value(
+                        format!("{band}.floor"),
+                        format!("the band's floor {floor} is not positive"),
+                    ),
+                );
+
+                if let Some(ceiling) = ceiling {
+                    errors.check(
+                        ceiling > floor,
+                        ConfigError::invalid_value(
+                            format!("{band}.ceiling"),
+                            format!("the band's ceiling {ceiling} is not above its floor {floor}"),
+                        ),
+                    );
+                }
+            }
         }
     }
 }
@@ -868,6 +1121,7 @@ mod tests {
         model::{
             dataset::DatasetVenue,
             targets::{BracketSpec, DEFAULT_ATR, Distance},
+            volatility::Smearing,
         },
         strategy::{AtrArgs, requirements::TickSeries},
     };
@@ -2135,5 +2389,321 @@ mod tests {
                 && !lines[3].contains("constant"),
             "{lines:?}"
         );
+    }
+
+    const VOLATILITY: &str = r#"
+        [primary]
+        label = { realized_vol = { band = { floor = "0.5R" } } }
+        window = "48h"
+        min_horizons = 30
+        learner = { kind = "fake" }
+    "#;
+
+    const PICKING_META: &str = r#"
+        [meta]
+        label = { net_r = { margin = { long = "0.25R", short = "0.25R" } } }
+        window = "36h"
+        min_horizons = 20
+        learner = { kind = "baseline" }
+    "#;
+
+    const DAY: SignedDuration = SignedDuration::from_hours(24);
+
+    /// The section of a volatility primary, with `line` in its `realized_vol` label's table, and a
+    /// meta picking the side.
+    fn volatility(line: &str) -> String {
+        volatility_of(SECTION, line)
+    }
+
+    /// As `volatility`, in the `[model]` table `section`.
+    fn volatility_of(section: &str, line: &str) -> String {
+        let label = format!(
+            r#"label = {{ realized_vol = {{ band = {{ floor = "0.5R" }}{} }} }}"#,
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!(", {line}")
+            }
+        );
+        format!(
+            "{section}\n{}\n{PICKING_META}",
+            replaced(VOLATILITY, &label)
+        )
+    }
+
+    fn realized_vol(config: &ModelConfig) -> RealizedVolLabel {
+        let Label::RealizedVol(label) = config.levels.primary.label else {
+            panic!("{:?}", config.levels.primary.label);
+        };
+        label
+    }
+
+    #[rstest]
+    fn a_realized_vol_label_reads_with_its_defaults() {
+        let config = load_warming(&volatility(""), DAY).unwrap();
+
+        assert_eq!(
+            realized_vol(&config),
+            RealizedVolLabel {
+                band: Band {
+                    floor: R::new(0.5),
+                    ceiling: None,
+                },
+                sub_intervals: None,
+                trailing: DAY,
+            }
+        );
+        assert_eq!(realized_vol(&config).sub_intervals_on_ticks(), 30);
+    }
+
+    #[rstest]
+    fn a_realized_vol_label_reads_its_ceiling_sub_intervals_and_trailing() {
+        let toml = volatility(r#"sub_intervals = 9, trailing = "2h""#).replace(
+            r#"band = { floor = "0.5R" }"#,
+            r#"band = { floor = "0.5R", ceiling = "2R" }"#,
+        );
+
+        let config = load_warming(&toml, SignedDuration::from_hours(2)).unwrap();
+
+        assert_eq!(
+            realized_vol(&config),
+            RealizedVolLabel {
+                band: Band {
+                    floor: R::new(0.5),
+                    ceiling: Some(R::new(2.0)),
+                },
+                sub_intervals: Some(9),
+                trailing: SignedDuration::from_hours(2),
+            }
+        );
+    }
+
+    #[rstest]
+    fn a_realized_vol_label_on_the_meta_is_refused_at_parsing_naming_its_field() {
+        let meta = META.replace(
+            r#"label = { net_r = { margin = "0.25R" } }"#,
+            r#"label = { realized_vol = { band = { floor = "0.5R" } } }"#,
+        );
+
+        let err = refused_parsing(&with_meta(&meta));
+
+        assert!(err.contains("model.meta.label.realized_vol"), "{err}");
+    }
+
+    #[rstest]
+    fn a_realized_vol_primary_without_a_meta_is_refused_at_parsing_naming_its_field() {
+        let toml = volatility("").replace(PICKING_META, "");
+
+        let err = refused_parsing(&toml);
+
+        assert!(
+            err.contains("model.primary.label.realized_vol") && err.contains("[model.meta]"),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    fn a_meta_with_a_single_margin_behind_a_realized_vol_primary_is_refused_at_parsing_naming_its_field_and_the_per_side_form()
+     {
+        let toml = volatility("").replace(
+            r#"label = { net_r = { margin = { long = "0.25R", short = "0.25R" } } }"#,
+            r#"label = { net_r = { margin = "0.25R" } }"#,
+        );
+
+        let err = refused_parsing(&toml);
+
+        assert!(
+            err.contains("model.meta.label.net_r.margin") && err.contains("{ long"),
+            "{err}"
+        );
+        assert!(!err.contains("margins"), "{err}");
+    }
+
+    #[rstest]
+    #[case::a_floor_of_nought(r#"floor = "0R""#, "model.primary.label.realized_vol.band.floor")]
+    #[case::a_negative_floor(r#"floor = "-0.5R""#, "model.primary.label.realized_vol.band.floor")]
+    #[case::a_ceiling_at_the_floor(
+        r#"floor = "0.5R", ceiling = "0.5R""#,
+        "model.primary.label.realized_vol.band.ceiling"
+    )]
+    #[case::a_ceiling_under_the_floor(
+        r#"floor = "0.5R", ceiling = "0.25R""#,
+        "model.primary.label.realized_vol.band.ceiling"
+    )]
+    fn a_band_not_above_nought_and_its_floor_is_refused_under_its_field(
+        #[case] band: &str,
+        #[case] field: &str,
+    ) {
+        let toml = volatility("").replace(
+            r#"band = { floor = "0.5R" }"#,
+            &format!("band = {{ {band} }}"),
+        );
+
+        assert_eq!(refused_fields_warming(&toml, DAY), [field]);
+    }
+
+    #[rstest]
+    #[case::one(volatility("sub_intervals = 1"))]
+    #[case::steps_of_no_whole_nanosecond(volatility("sub_intervals = 7"))]
+    fn sub_intervals_giving_no_whole_steps_are_refused_under_their_field(#[case] toml: String) {
+        assert_eq!(
+            refused_fields_warming(&toml, DAY),
+            ["model.primary.label.realized_vol.sub_intervals"]
+        );
+    }
+
+    #[rstest]
+    fn a_trailing_window_shorter_than_the_limit_is_refused_under_its_field() {
+        let toml = volatility(r#"trailing = "44m""#);
+
+        assert_eq!(
+            refused_fields_warming(&toml, DAY),
+            ["model.primary.label.realized_vol.trailing"]
+        );
+        assert!(load_warming(&volatility(r#"trailing = "45m""#), DAY).is_ok());
+    }
+
+    /// Steps of a millisecond, the limit of 45 minutes in 2,700,000.
+    #[rstest]
+    #[case::of_two_to_the_22_entries("4194304ms", true)]
+    #[case::of_one_more("4194305ms", false)]
+    fn a_trailing_window_of_more_than_two_to_the_22_entries_is_refused_under_its_field(
+        #[case] trailing: &str,
+        #[case] loads: bool,
+    ) {
+        let toml = volatility(&format!(
+            r#"sub_intervals = 2700000, trailing = "{trailing}""#
+        ));
+
+        if loads {
+            load_warming(&toml, DAY).unwrap();
+        } else {
+            assert_eq!(
+                refused_fields_warming(&toml, DAY),
+                ["model.primary.label.realized_vol.trailing"]
+            );
+        }
+    }
+
+    #[rstest]
+    fn a_warmup_shorter_than_the_trailing_window_is_refused_under_it() {
+        let config = parse(&volatility("")).unwrap();
+
+        let err = format!(
+            "{:#}",
+            config
+                .validate(&reading_gold_for(DAY - SignedDuration::from_secs(1)))
+                .unwrap_err()
+        );
+
+        assert!(
+            err.contains("model.primary.label.realized_vol.trailing") && err.contains("warmup"),
+            "{err}"
+        );
+        config.validate(&reading_gold_for(DAY)).unwrap();
+    }
+
+    /// Reads gold's bars of `bar_types` alone, warming a day.
+    fn reading_gold_bars(bar_types: &[&str]) -> DataRequirements {
+        DataRequirements {
+            warmup: DAY,
+            ..reading_gold(&[], bar_types)
+        }
+    }
+
+    fn refused_fields_reading(toml: &str, requirements: &DataRequirements) -> Vec<String> {
+        let err = parse(toml).unwrap().validate(requirements).unwrap_err();
+        match err {
+            ConfigError::Multiple { errors } => errors,
+            err => vec![err],
+        }
+        .into_iter()
+        .map(|e| match e {
+            ConfigError::InvalidValue { field, .. } => field,
+            e => panic!("unexpected config error {e:?}"),
+        })
+        .collect()
+    }
+
+    #[rstest]
+    #[case::of_15_minutes(&["XAUUSD.ICMARKETS-15-MINUTE-LAST-EXTERNAL"])]
+    #[case::of_a_minute_beside_hours(&[
+        "XAUUSD.ICMARKETS-1-HOUR-LAST-EXTERNAL",
+        "XAUUSD.ICMARKETS-1-MINUTE-LAST-EXTERNAL",
+    ])]
+    fn a_bars_only_label_loads_on_bars_dividing_the_limit_at_least_twice(#[case] bars: &[&str]) {
+        let config = parse(&volatility("")).unwrap();
+
+        config.validate(&reading_gold_bars(bars)).unwrap();
+    }
+
+    /// The section of a volatility primary on a target closing after `limit`.
+    fn volatility_closing_after(limit: &str) -> String {
+        let target = format!(
+            r#"target = {{ bracket = {{ take_profit = {{ bps = 7.5 }}, stop = {{ bps = 5 }} }}, limit = "{limit}" }}"#
+        );
+        volatility_of(&replaced(SECTION, &target), "")
+    }
+
+    #[rstest]
+    #[case::not_dividing_it("45m", &["XAUUSD.ICMARKETS-30-MINUTE-LAST-EXTERNAL"])]
+    #[case::dividing_it_once("15m", &["XAUUSD.ICMARKETS-15-MINUTE-LAST-EXTERNAL"])]
+    #[case::of_another_instrument("45m", &["EURUSD.ICMARKETS-1-MINUTE-LAST-EXTERNAL"])]
+    #[case::of_a_composite_whose_source_divides_it(
+        "45m",
+        &["XAUUSD.ICMARKETS-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL"]
+    )]
+    fn a_bars_only_label_without_bars_dividing_the_limit_at_least_twice_is_refused_under_it(
+        #[case] limit: &str,
+        #[case] bars: &[&str],
+    ) {
+        assert_eq!(
+            refused_fields_reading(&volatility_closing_after(limit), &reading_gold_bars(bars)),
+            ["model.primary.label.realized_vol"]
+        );
+    }
+
+    #[rstest]
+    fn sub_intervals_on_a_bars_only_label_are_refused_under_their_field() {
+        assert_eq!(
+            refused_fields_reading(
+                &volatility("sub_intervals = 30"),
+                &reading_gold_bars(&["XAUUSD.ICMARKETS-15-MINUTE-LAST-EXTERNAL"])
+            ),
+            ["model.primary.label.realized_vol.sub_intervals"]
+        );
+    }
+
+    #[rstest]
+    fn a_realized_vol_label_reads_the_trades_of_a_strategy_without_quotes() {
+        let config = parse(&volatility("sub_intervals = 30")).unwrap();
+
+        config
+            .validate(&DataRequirements {
+                warmup: DAY,
+                ..reading_gold(&["trades"], &[])
+            })
+            .unwrap();
+    }
+
+    /// A forecast of `ŷ` over a `base_vol` of one R, smeared by nothing.
+    fn forecast_of(calibrated: f64) -> VolatilityForecast {
+        VolatilityForecast::new(calibrated, 1.0, Smearing::fit(&[(0.0, 0.0)]).unwrap())
+    }
+
+    #[rstest]
+    #[case::overflowing_without_a_ceiling(forecast_of(1e3), None)]
+    #[case::overflowing_under_a_ceiling(forecast_of(1e3), Some(R::new(2.0)))]
+    #[case::not_a_number_without_a_ceiling(forecast_of(f64::NAN), None)]
+    fn a_band_holds_a_forecast_that_is_no_finite_number(
+        #[case] forecast: VolatilityForecast,
+        #[case] ceiling: Option<R>,
+    ) {
+        let band = Band {
+            floor: R::new(0.5),
+            ceiling,
+        };
+
+        assert!(!band.passes(&forecast));
     }
 }

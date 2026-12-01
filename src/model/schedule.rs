@@ -24,7 +24,7 @@ use nautilus_common::{
 use nautilus_core::{DurationNanos, UnixNanos};
 use serde::Deserialize;
 
-use super::{config::ModelConfig, targets::Side};
+use super::config::ModelConfig;
 
 /// The name of the timer `times` fires.
 const GRID: &str = "RETRAIN";
@@ -48,16 +48,6 @@ pub struct Schedule {
     retrain: Retrain,
     primary: SignedDuration,
     meta: Option<SignedDuration>,
-}
-
-/// A value for each model of a strategy.
-///
-/// A model the strategy lacks has `None`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Models<T> {
-    pub long: Option<T>,
-    pub short: Option<T>,
-    pub meta: Option<T>,
 }
 
 /// What a train does (`Schedule::plan`).
@@ -186,33 +176,6 @@ impl Retrain {
 impl From<SignedDuration> for Retrain {
     fn from(every: SignedDuration) -> Self {
         Self::Every(every)
-    }
-}
-
-impl<T> Models<T> {
-    /// Returns the value for the model of `side`.
-    #[must_use]
-    pub const fn side(&self, side: Side) -> Option<&T> {
-        match side {
-            Side::Long => self.long.as_ref(),
-            Side::Short => self.short.as_ref(),
-        }
-    }
-
-    /// Returns the value for the model of `side`, mutably.
-    pub const fn side_mut(&mut self, side: Side) -> Option<&mut T> {
-        match side {
-            Side::Long => self.long.as_mut(),
-            Side::Short => self.short.as_mut(),
-        }
-    }
-
-    /// Sets the value for the model of `side`.
-    pub fn set_side(&mut self, side: Side, value: T) {
-        match side {
-            Side::Long => self.long = Some(value),
-            Side::Short => self.short = Some(value),
-        }
     }
 }
 

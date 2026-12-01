@@ -158,8 +158,8 @@ fn each_period_scores_its_model_beside_that_models_own_baseline() {
         .unwrap()
         .read(start, end)
         .unwrap();
-    assert_eq!(scores.short, None);
-    let long = scores.long.unwrap();
+    assert_eq!(scores.primary.side(Side::Short), None);
+    let long = scores.primary.side(Side::Long).unwrap();
     assert_eq!(long.periods.len(), 3);
     for (period, day) in long.periods.iter().zip(0..) {
         let from = start + SignedDuration::from_hours(24 * day);

@@ -19,17 +19,19 @@ use crate::{
         blueprint::ModelBlueprint,
         calibration::{CenteredSlope, Ksplit, Line},
         config::{
-            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+            Band, Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR,
+            RealizedVolLabel, SideMargin,
         },
         dataset::DatasetVenue,
         decide::DecisionRule,
-        features::{FeatureSet, testing::last_mid},
+        features::{FeatureSet, LevelFeatures, testing::last_mid},
         learner::{LearnerConfig, TrainingSet},
         store::{
             ModelCalibration, ModelManifest, ModelRole, ModelStore, Probe, StoredLevel,
             StoredModel, StoredModelSet,
         },
         targets::{DEFAULT_ATR, Side, Target, TargetConfig},
+        volatility::Smearing,
     },
     strategy::{
         AtrArgs,
@@ -272,8 +274,7 @@ pub(crate) fn model_set_of(
 }
 
 /// A baseline of `config`'s primary model of `role` that predicts `prediction` whatever the row,
-/// probed on one row. A one-sided primary's model is calibrated by `AS_PREDICTED`, a meta's by
-/// `CALIBRATION`.
+/// probed on one row, reading the primary's features (`baseline_named`).
 pub(crate) fn baseline_for(
     features: &Rc<FeatureSet>,
     config: &ModelConfig,
@@ -281,16 +282,32 @@ pub(crate) fn baseline_for(
     prediction: f64,
 ) -> StoredModel {
     let (payoff, primary) = (config.target.payoff_names(), features.level(Level::Primary));
-    let (names, calibration) = match role {
-        ModelRole::Level | ModelRole::SideCall => (primary.pair_names(&payoff), None),
-        ModelRole::Long | ModelRole::Short => (
-            primary.side_names(&payoff),
-            Some(ModelCalibration::Line(AS_PREDICTED)),
-        ),
-        ModelRole::Meta => (
-            primary.side_names(&payoff),
-            Some(ModelCalibration::Centered(CALIBRATION)),
-        ),
+    let names = match role {
+        ModelRole::Level | ModelRole::SideCall => primary.pair_names(&payoff),
+        ModelRole::Long | ModelRole::Short | ModelRole::Meta => primary.side_names(&payoff),
+        ModelRole::Volatility => primary.names().to_vec(),
+    };
+    baseline_named(features, config, role, names, prediction)
+}
+
+/// A baseline of `config`'s model of `role` reading `names` that predicts `prediction` whatever
+/// the row, probed on one row. A one-sided primary's model is calibrated by `AS_PREDICTED`, a
+/// meta's by `CALIBRATION`, a volatility primary's by `AS_PREDICTED` and no smearing.
+pub(crate) fn baseline_named(
+    features: &Rc<FeatureSet>,
+    config: &ModelConfig,
+    role: ModelRole,
+    names: Vec<String>,
+    prediction: f64,
+) -> StoredModel {
+    let calibration = match role {
+        ModelRole::Level | ModelRole::SideCall => None,
+        ModelRole::Long | ModelRole::Short => Some(ModelCalibration::Line(AS_PREDICTED)),
+        ModelRole::Meta => Some(ModelCalibration::Centered(CALIBRATION)),
+        ModelRole::Volatility => Some(ModelCalibration::Smeared {
+            line: AS_PREDICTED,
+            smearing: Smearing::fit(&[(0.0, 0.0)]).unwrap(),
+        }),
     };
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![prediction]).unwrap();
@@ -349,4 +366,85 @@ pub(crate) fn meta_baseline(
         .save()
         .unwrap();
     meta
+}
+
+/// `config` with a volatility primary passing in `band` over a trailing window of two hours, and
+/// behind it a meta pair picking the side by the primary's per-side margin.
+pub(crate) fn behind_volatility(config: ModelConfig, band: Band) -> ModelConfig {
+    let mut config = config;
+    let picking = config.levels.primary.clone();
+    config.levels.primary.label = Label::RealizedVol(RealizedVolLabel {
+        band,
+        sub_intervals: None,
+        trailing: SignedDuration::from_hours(2),
+    });
+    config.levels.meta = Some(picking);
+    config
+}
+
+/// The volatility primary of `config` (`behind_volatility`): a fake forecasting `ŷ` by `line` from
+/// its row's first feature, with the smearing factors of `residuals`, each a calibrated forecast
+/// and its label (`Smearing::fit`).
+pub(crate) fn volatility_primary(
+    features: &Rc<FeatureSet>,
+    config: &ModelConfig,
+    line: Line,
+    residuals: &[(f64, f64)],
+) -> StoredModel {
+    let mut primary = baseline_for(features, config, ModelRole::Volatility, 0.0);
+    let width = primary.manifest.feature_names.len();
+    let set = TrainingSet::new(width, vec![0.5; width], vec![0.0]).unwrap();
+    let model = LearnerConfig::Fake {}.fit(&set).unwrap();
+    let probe = primary.manifest.probes[0].row.clone();
+    primary.manifest.learner = LearnerConfig::Fake {};
+    primary.manifest.calibration = Some(ModelCalibration::Smeared {
+        line,
+        smearing: Smearing::fit(residuals).unwrap(),
+    });
+    primary.manifest.probes = vec![Probe {
+        prediction: model.predict(&probe).unwrap(),
+        row: probe,
+    }];
+    primary.model = model.save().unwrap();
+    primary
+}
+
+/// A model set of `config` (`behind_volatility`) valid from `valid_from`: `primary`, and behind it
+/// a meta pair predicting as `meta` says whatever the row, each row then the forecast, calibrated
+/// as it is.
+pub(crate) fn volatility_set_of(
+    features: &Rc<FeatureSet>,
+    config: &ModelConfig,
+    valid_from: &str,
+    primary: StoredModel,
+    meta: Predicting,
+) -> StoredModelSet {
+    let (payoff, reads) = (config.target.payoff_names(), features.level(Level::Meta));
+    let model = |role, names, prediction| {
+        Box::new(baseline_named(
+            features,
+            config,
+            role,
+            LevelFeatures::forecast_names(names),
+            prediction,
+        ))
+    };
+    StoredModelSet {
+        valid_from: at(valid_from),
+        levels: Levels {
+            primary: StoredLevel::One(Box::new(primary)),
+            meta: Some(match meta {
+                Predicting::One(side, tenths) => StoredLevel::One(model(
+                    ModelRole::of(side),
+                    reads.side_names(&payoff),
+                    r(tenths),
+                )),
+                Predicting::Both { level, side_call } => StoredLevel::Orthogonal {
+                    level: model(ModelRole::Level, reads.pair_names(&payoff), level),
+                    side_call: model(ModelRole::SideCall, reads.pair_names(&payoff), side_call),
+                    calibration: UNCHANGED,
+                },
+            }),
+        },
+    }
 }

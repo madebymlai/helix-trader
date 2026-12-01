@@ -7,8 +7,9 @@ use rstest::rstest;
 
 use super::{
     testing::{
-        AUD, Predicting, at, baseline, blueprint_of, both_sides, config, features, meta,
-        meta_baseline, model_set_of, model_store, r, requirements, store, venue, with_meta,
+        AUD, Predicting, at, baseline, behind_volatility, blueprint_of, both_sides, config,
+        features, meta, meta_baseline, model_set_of, model_store, r, requirements, store, venue,
+        volatility_primary, volatility_set_of, with_meta,
     },
     *,
 };
@@ -16,7 +17,7 @@ use crate::{
     backtest::Commission,
     model::{
         calibration::{CenteredSlope, Ksplit, Line},
-        config::{Label, Level, LevelConfig, Margin, Margins, ModelConfig, NetR, SideMargin},
+        config::{Band, Label, Level, LevelConfig, Margin, Margins, ModelConfig, NetR, SideMargin},
         dataset::DatasetVenue,
         features::{FeatureSet, testing::MID},
         learner::{LearnerConfig, LightGbmConfig, Model, TrainingSet},
@@ -55,7 +56,9 @@ fn listed_with(models: &Path, config: &ModelConfig, primary: Predicting) -> Deci
 }
 
 fn decided(models: &mut DecidingModels, time: &str) -> Option<Taken> {
-    models.decide(at(time), &ROW, payoffs_of_one()).unwrap()
+    models
+        .decide(at(time), &ROW, payoffs_of_one(), None)
+        .unwrap()
 }
 
 fn expected(models: &mut DecidingModels, time: &str) -> Option<f64> {
@@ -347,7 +350,7 @@ fn a_model_set_failing_a_check_stops_new_entries_naming_it_and_is_used_once_it_l
     refuse(&mut refused);
     set.publish(&refused).unwrap();
     let mut models = DecidingModels::new(&set).unwrap();
-    let mut decide = |time: &str| models.decide(at(time), &ROW, payoffs_of_one());
+    let mut decide = |time: &str| models.decide(at(time), &ROW, payoffs_of_one(), None);
 
     let before = decide("2026-10-22T11:00:00Z").unwrap();
     let errors = ["2026-10-22T12:00:00Z", "2026-10-22T13:00:00Z"]
@@ -381,6 +384,7 @@ fn a_side_expected_to_clear_its_margin_is_taken_with_its_expected_r_level_and_si
                 side_call_z: 0.0,
             },
             meta_expected_r: None,
+            volatility: None,
         })
     );
 }
@@ -479,6 +483,7 @@ fn picked_in_hand(pair: &Pair, margins: Margins) -> Option<Picked> {
         &features().level(Level::Primary),
         &ROW,
         payoffs_of_one(),
+        None,
     )
     .unwrap()
 }
@@ -935,7 +940,7 @@ fn each_level_decides_on_its_own_row_of_the_decisions_features() {
     let mut models = DecidingModels::new(&store).unwrap();
 
     let taken = models
-        .decide(at(NOON), &[3.0, 0.7, 5.0], payoffs_of_one())
+        .decide(at(NOON), &[3.0, 0.7, 5.0], payoffs_of_one(), None)
         .unwrap()
         .unwrap();
 
@@ -992,8 +997,118 @@ fn a_meta_reads_the_payoff_of_the_side_picked(
         short: &[0.9, 0.23][..],
     };
 
-    let taken = models.decide(at(NOON), &[0.7], payoffs).unwrap().unwrap();
+    let taken = models
+        .decide(at(NOON), &[0.7], payoffs, None)
+        .unwrap()
+        .unwrap();
 
     assert_eq!(taken.side, side);
     near(taken.meta_expected_r.map(R::as_f64), Some(meta_expected_r));
+}
+
+/// Calibration residuals of `ln 2`, nought and `−ln 2`, so `s₂ = (4 + 1 + 1/4) / 3 = 1.75` and
+/// `s₋₁ = (1/2 + 1 + 2) / 3 = 7/6`.
+const RESIDUALS: [(f64, f64); 3] = [
+    (0.1, 0.1 + std::f64::consts::LN_2),
+    (-0.2, -0.2),
+    (0.3, 0.3 - std::f64::consts::LN_2),
+];
+
+/// A volatility primary of `band` forecasting `ŷ` as its row's first feature, and behind it a long
+/// of 0.1R.
+fn behind_volatility_of(models: &Path, band: Band) -> DecidingModels {
+    let (features, config) = (features(), behind_volatility(config(), band));
+    let line = Line {
+        alpha: 0.0,
+        beta: 1.0,
+        center: 0.0,
+        scale: 1.0,
+    };
+    let primary = volatility_primary(&features, &config, line, &RESIDUALS);
+    let store = model_store(models, &features, &config);
+    store
+        .publish(&volatility_set_of(
+            &features,
+            &config,
+            MIDNIGHT,
+            primary,
+            Predicting::One(Side::Long, 6),
+        ))
+        .unwrap();
+    DecidingModels::new(&store).unwrap()
+}
+
+/// Decides at noon on a forecast of `ŷ = ln 3` over a `base_vol` of half an R: 1.5R.
+fn decided_at_one_and_a_half_r(models: &mut DecidingModels) -> Option<Taken> {
+    models
+        .decide(at(NOON), &[3f64.ln()], payoffs_of_one(), Some(R::new(0.5)))
+        .unwrap()
+}
+
+fn band(floor: f64, ceiling: Option<f64>) -> Band {
+    Band {
+        floor: R::new(floor),
+        ceiling: ceiling.map(R::new),
+    }
+}
+
+#[rstest]
+#[case::below_its_floor(band(2.0, None))]
+#[case::above_its_ceiling(band(1.0, Some(1.4)))]
+fn a_forecast_outside_the_volatility_primarys_band_takes_no_trade(#[case] band: Band) {
+    let root = tempfile::tempdir().unwrap();
+    let mut models = behind_volatility_of(root.path(), band);
+
+    assert_eq!(decided_at_one_and_a_half_r(&mut models), None);
+}
+
+#[rstest]
+#[case::above_its_floor(band(1.0, None))]
+#[case::between_its_floor_and_its_ceiling(band(1.0, Some(2.0)))]
+fn a_forecast_inside_the_volatility_primarys_band_takes_the_metas_pick_at_its_expected_r(
+    #[case] band: Band,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let mut models = behind_volatility_of(root.path(), band);
+
+    let taken = decided_at_one_and_a_half_r(&mut models).unwrap();
+
+    assert_eq!(
+        (
+            taken.side,
+            taken.expected_r,
+            taken.expected,
+            taken.meta_expected_r
+        ),
+        (
+            Side::Long,
+            R::new(0.1),
+            Expected {
+                level: 0.1,
+                side_call: 0.0,
+                level_z: 0.1,
+                side_call_z: 0.0,
+            },
+            None
+        )
+    );
+}
+
+/// `e^ŷ · base = 3 · 0.5`, then `· √s₂`, and `e^{−ŷ} · s₋₁ / base = (1/3) · (7/6) / 0.5`.
+#[rstest]
+fn a_decision_behind_a_volatility_primary_carries_its_forecast_by_the_stored_smearing_factors() {
+    let root = tempfile::tempdir().unwrap();
+    let mut models = behind_volatility_of(root.path(), band(1.0, None));
+
+    let forecast = decided_at_one_and_a_half_r(&mut models)
+        .unwrap()
+        .volatility
+        .unwrap();
+
+    near(Some(forecast.geometric_mean()), Some(1.5));
+    near(
+        Some(forecast.root_mean_square()),
+        Some(1.5 * 1.75f64.sqrt()),
+    );
+    near(Some(forecast.inverse_mean()), Some(7.0 / 9.0));
 }

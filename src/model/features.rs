@@ -164,6 +164,7 @@ use super::{
     config::Level,
     deciding::Picked,
     targets::{BracketWidth, PerSide, Side},
+    volatility::VolatilityForecast,
 };
 use crate::{
     option_series::{OptionSeries, Rotation, SetChange},
@@ -185,6 +186,10 @@ pub use tick_rule::TickRule;
 
 /// The names of the last values of a filtering meta model's rows (`picked_values`).
 pub const PICKED_FEATURES: [&str; 3] = ["picked_side", "signed_side_call_z", "level_z"];
+
+/// The name of the last value of the rows of a meta with a per-side `margin` behind a volatility
+/// primary: the primary's forecast over one R (`VolatilityForecast::geometric_mean`).
+pub const VOLATILITY_FORECAST: &str = "volatility_forecast";
 
 /// The values of `PICKED_FEATURES` for `picked`, of side `s`, 1 a buy and -1 a sell, and the
 /// primary's standardized signals: `s`, the side call's z-score signed by `s` (`s * side_call_z`),
@@ -283,6 +288,25 @@ impl LevelFeatures {
             .chain(columns().map(|(long, short)| 0.5 * (long + short)))
             .chain(columns().map(|(long, short)| long - short))
             .collect()
+    }
+
+    /// The names of the models of a meta with a per-side `margin` behind a volatility primary:
+    /// `names`, a pair model's (`pair_names`) or a side model's (`side_names`), then
+    /// `VOLATILITY_FORECAST`.
+    #[must_use]
+    pub fn forecast_names(names: Vec<String>) -> Vec<String> {
+        names
+            .into_iter()
+            .chain([VOLATILITY_FORECAST.to_string()])
+            .collect()
+    }
+
+    /// A row of a meta with a per-side `margin` behind a volatility primary: `row`, a pair
+    /// model's (`pair_row`) or a side model's (`side_row`), then the primary's `forecast`
+    /// over one R, as `forecast_names` names them.
+    #[must_use]
+    pub fn forecast_row(row: Vec<f64>, forecast: &VolatilityForecast) -> Vec<f64> {
+        row.into_iter().chain([forecast.geometric_mean()]).collect()
     }
 
     /// The names of a filtering meta model's features: its own, then the target's `payoff` names,

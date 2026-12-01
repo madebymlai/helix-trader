@@ -20,13 +20,21 @@
 //! Each uses the names its model store checks (`store::ModelLevel::feature_names`). The meta's
 //! single `margin` gives it one model.
 //!
+//! A `realized_vol` primary gives it one model, which regresses `y = ln(max(realized_vol /
+//! base_vol, 0.1))` (`volatility::label`) on the primary's features, calibrated by its level line
+//! and read with the smearing factors of the residuals of its calibrated out-of-fold predictions
+//! (`volatility::Smearing`). The meta behind it picks the side with its per-side `margin`, a pair as
+//! a `net_r` primary's, each row then holding the primary's forecast too
+//! (`features::LevelFeatures::forecast_row`).
+//!
 //! A train publishes the models as one model set (`store::StoredModelSet`) valid from its time, or
 //! publishes nothing. A decision uses the primary and meta of one train together.
 //!
 //! The schedule's plan (`schedule::Schedule::plan`) decides what a train at `t` does:
 //! - If the store holds a model set valid exactly from `t`, the train keeps it and replays nothing.
 //! - Otherwise it trains a model set. The primary is fitted as of `t`. The meta is fitted at `t` on
-//!   the picks of an out-of-fold pair, which is fitted as of `t` less the meta's window.
+//!   the picks or passes of an out-of-fold primary, which is fitted as of `t` less the meta's
+//!   window.
 //!
 //! The train reads nothing else from the store.
 //!
@@ -55,7 +63,9 @@
 //!   predictions and the long's R less the short's (`calibration::Ksplit`). A one-sided pair's
 //!   model is calibrated by its level line on its predictions and its label (`calibration::Line`),
 //!   and a meta's by a slope centered on its mean prediction, with no intercept, on its predictions
-//!   and its label (`calibration::CenteredSlope`).
+//!   and its label (`calibration::CenteredSlope`). A volatility primary's model is calibrated by
+//!   its level line, and its smearing factors are fitted on the residuals of the calibrated
+//!   predictions against its label, unweighted (`volatility::Smearing`).
 //!
 //! There is no holdout and no gate. Out-of-sample evidence comes from a backtest
 //! (`walk::WalkForward::scores`). A train fails, and publishes nothing, when:
@@ -63,14 +73,16 @@
 //!   minimum (`LevelConfig::min_horizons`).
 //! - A level's learner refuses a training set, as Ridge refuses a window holding an infinite
 //!   feature (`learner::LearnerConfig::fit`).
-//! - A model predicts no finite number on a row of its window, or a calibration is no finite
-//!   number.
+//! - A model predicts no finite number on a row of its window, or a calibration or a smearing
+//!   factor is no finite number.
+//! - A row of a `realized_vol` label lacks its columns.
 //! - A model reloaded from what it saved does not predict its probes as fitted. A reader makes this
 //!   check before use (`store::StoredModel`).
 //!
 //! Otherwise the model set publishes whole (`store::ModelStore::publish`). It holds:
 //! - The primary's models: a two-sided pair's level and side-call models with their calibration,
-//!   or a one-sided pair's model with its level line.
+//!   a one-sided pair's model with its level line, or a volatility model with its level line and
+//!   smearing factors.
 //! - Each model's baseline: the uniqueness-weighted training mean of its label on the rows of its
 //!   window, and the meta's that of the R of its picks.
 //! - A manifest that probes each model on rows spread across its window.
@@ -96,6 +108,14 @@
 //! pair's time (`store::ModelManifest::out_of_fold`). The pair is not published: the model set
 //! ships the primary fitted as of `t`. Every model set of a strategy with a meta holds a meta.
 //!
+//! Behind a volatility primary, the train fits an out-of-fold volatility primary as of `t - Wm` in
+//! the same way, held to the primary's minimum and named if it fails. The decisions of `[t - Wm, t)`
+//! settled by `t` that it passes (`deciding::DecidingModels::passes`, `meta::passes`) are the meta's
+//! rows. The meta's pair is fitted and calibrated out of fold on them as a `net_r` primary's pair
+//! is, under the meta's window and minimum, each row then the out-of-fold primary's forecast, and
+//! its manifests record that primary's time. It regresses R itself, as a primary pair does: a
+//! volatility primary expects no R for it to take the residual over.
+//!
 //! A train never errors. A failure is an outcome with its reason (`Failure`). It publishes nothing,
 //! and the current model set keeps deciding. `Reached` holds the figures the train reached, whether
 //! it failed or not: the days read, the rows of each window and of its smallest fold's training
@@ -111,7 +131,7 @@ use nautilus_core::UnixNanos;
 use super::{
     blueprint::Stored,
     calibration::{CenteredSlope, Expected, Ksplit, Line},
-    config::{Label, Levels, Margin, Margins, NetR, Traded},
+    config::{Band, Label, Levels, Margin, Margins, NetR, Traded},
     dataset::{Dataset, DatasetRow, DaysRead, SchemaMismatch},
     deciding::{DecidingModels, MetaVerdict, Picked},
     earnings::Example,
@@ -125,6 +145,7 @@ use super::{
         ModelStore, Pair, Probe, StoredLevel, StoredModel, StoredModelSet,
     },
     targets::{Side, TargetConfig, TargetRow},
+    volatility::{self, Smearing, VolatilityForecast, VolatilityModel},
 };
 use crate::strategy::risk::R;
 
@@ -158,6 +179,20 @@ struct Fitting {
 struct PairFit {
     pair: Pair,
     stored: StoredLevel,
+}
+
+/// The decisions a meta's pair behind a volatility primary is fitted on: the forecast of each, in
+/// the window's order, by the out-of-fold primary fitted as of `out_of_fold`.
+#[derive(Clone, Copy)]
+struct Behind<'a> {
+    forecasts: &'a [VolatilityForecast],
+    out_of_fold: Timestamp,
+}
+
+/// A volatility primary fitted on its window: as a decision uses it, and as it is published.
+struct VolatilityFit {
+    model: VolatilityModel,
+    stored: StoredModel,
 }
 
 /// A fold of a window's rows: the rows it holds, and the rows its models are fitted on.
@@ -219,7 +254,7 @@ pub struct Reached {
     pub days: Option<DaysRead>,
     /// The rows of the primary fitted as of its time.
     pub primary: Option<Rows>,
-    /// The rows of the out-of-fold pair, if the strategy has a meta.
+    /// The rows of the out-of-fold primary, if the strategy has a meta.
     pub out_of_fold: Option<Rows>,
     /// The rows of the meta.
     pub meta: Option<Rows>,
@@ -241,7 +276,8 @@ pub struct Rows {
     pub min_horizons: usize,
     /// The rows of the window whose out-of-fold predictions, calibrated, the level's rule picks:
     /// a pair's when it picks a side (`Picked::among`), a meta's when it takes the trade
-    /// (`MetaVerdict::of`). `None` until the level's calibration is fitted and finite.
+    /// (`MetaVerdict::of`), a volatility primary's when its band passes the forecast
+    /// (`config::Band::passes`). `None` until the level's calibration is fitted and finite.
     pub picked: Option<usize>,
 }
 
@@ -331,41 +367,90 @@ impl Training {
         let at = fits.at;
         let (rows, days) = self.dataset.settled(fits.replay_from(), at, replay)?;
         reached.days = Some(days);
-        let Label::NetR(NetR {
-            margin: Margin::PerSide(margins),
-        }) = self.levels.primary.label
-        else {
-            unreachable!("a primary with a single `margin` is refused at load")
-        };
-        let meta = match (&self.levels.meta, fits.out_of_fold) {
+        let primary = &self.levels.primary;
+        let levels = match (
+            primary.label,
+            self.levels.meta.as_ref().map(|meta| (meta, meta.label)),
+            fits.out_of_fold,
+        ) {
             (
-                Some(
-                    level @ Fitting {
-                        label:
-                            Label::NetR(NetR {
-                                margin: Margin::Single(margin),
-                            }),
-                        ..
-                    },
-                ),
+                Label::NetR(NetR {
+                    margin: Margin::PerSide(margins),
+                }),
+                None,
+                _,
+            ) => Levels {
+                primary: self
+                    .pair(
+                        primary,
+                        margins,
+                        &in_fit(&rows, fits.primary),
+                        None,
+                        &mut reached.primary,
+                    )?
+                    .stored,
+                meta: None,
+            },
+            (
+                Label::NetR(NetR {
+                    margin: Margin::PerSide(margins),
+                }),
+                Some((
+                    meta,
+                    Label::NetR(NetR {
+                        margin: Margin::Single(margin),
+                    }),
+                )),
                 Some(out_of_fold),
             ) => {
-                let meta = self.meta(level, *margin, margins, out_of_fold, at, &rows, reached)?;
-                Some(StoredLevel::One(Box::new(meta)))
+                let meta = self.meta(meta, margin, margins, out_of_fold, at, &rows, reached)?;
+                Levels {
+                    primary: self
+                        .pair(
+                            primary,
+                            margins,
+                            &in_fit(&rows, fits.primary),
+                            None,
+                            &mut reached.primary,
+                        )?
+                        .stored,
+                    meta: Some(StoredLevel::One(Box::new(meta))),
+                }
             }
-            (Some(_), _) => unreachable!(
-                "a meta behind a primary has a single `margin`, or is refused at load, and its \
-                 train fits out of fold (`Schedule::plan`)"
+            (
+                Label::RealizedVol(label),
+                Some((
+                    meta,
+                    Label::NetR(NetR {
+                        margin: Margin::PerSide(margins),
+                    }),
+                )),
+                Some(out_of_fold),
+            ) => {
+                let meta = self.picking_meta(
+                    label.band,
+                    (meta, margins),
+                    out_of_fold,
+                    at,
+                    &rows,
+                    reached,
+                )?;
+                Levels {
+                    primary: StoredLevel::One(Box::new(
+                        self.volatility(label.band, fits.primary, &rows, &mut reached.primary)?
+                            .stored,
+                    )),
+                    meta: Some(meta),
+                }
+            }
+            (primary, meta, _) => unreachable!(
+                "a primary labeled {primary:?} and a meta {meta:?} are refused at load, and a \
+                 train with a meta fits out of fold (`Schedule::plan`)"
             ),
-            _ => None,
         };
-        let primary = self.pair(margins, fits.primary, &rows, &mut reached.primary)?;
         self.models.publish(&StoredModelSet {
             valid_from: at,
-            levels: Levels {
-                primary: primary.stored,
-                meta,
-            },
+            levels,
         })
     }
 
@@ -392,8 +477,15 @@ impl Training {
         rows: &[DatasetRow],
         reached: &mut Reached,
     ) -> anyhow::Result<StoredModel> {
+        let primary = &self.levels.primary;
         let pair = self
-            .pair(margins, out_of_fold, rows, &mut reached.out_of_fold)
+            .pair(
+                primary,
+                margins,
+                &in_fit(rows, out_of_fold),
+                None,
+                &mut reached.out_of_fold,
+            )
             .with_context(|| format!("fitting the out-of-fold pair as of {}", out_of_fold.at))?
             .pair;
         let window = in_fit(
@@ -403,9 +495,15 @@ impl Training {
                 at,
             },
         );
-        let primary = &self.levels.primary.features;
         let examples = meta::examples(&window, &level.features, |row| {
-            DecidingModels::pick_among(&pair, margins, primary, &row.features, row.payoffs())
+            DecidingModels::pick_among(
+                &pair,
+                margins,
+                &primary.features,
+                &row.features,
+                row.payoffs(),
+                None,
+            )
         })
         .context("making the meta model's rows")?;
         let spans: Vec<Span> = examples
@@ -451,34 +549,176 @@ impl Training {
         .context("checking the meta model")
     }
 
-    /// Fits the primary's pair of the sides `margins` trade on the window of `fit` in `rows`, and
+    /// Learns the meta pair of `level`, trading the sides of `margins`, at `at` from the decisions
+    /// on `rows` that the out-of-fold volatility primary passes by `band`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The out-of-fold primary's fit fails, naming it.
+    /// - A row lacks its volatility columns, or a model fails to predict.
+    /// - The meta pair's fit, calibration or a model's check fails, naming the meta.
+    fn picking_meta(
+        &self,
+        band: Band,
+        (level, margins): (&Fitting, Margins),
+        out_of_fold: Fit,
+        at: Timestamp,
+        rows: &[DatasetRow],
+        reached: &mut Reached,
+    ) -> anyhow::Result<StoredLevel> {
+        let primary = self
+            .volatility(band, out_of_fold, rows, &mut reached.out_of_fold)
+            .with_context(|| format!("fitting the out-of-fold primary as of {}", out_of_fold.at))?
+            .model;
+        let window = in_fit(
+            rows,
+            Fit {
+                from: out_of_fold.at,
+                at,
+            },
+        );
+        let reads = &self.levels.primary.features;
+        let (passed, forecasts): (Vec<&DatasetRow>, Vec<VolatilityForecast>) =
+            meta::passes(&window, |row| {
+                let base_vol = row.volatility()?.base_vol;
+                let (forecast, passed) =
+                    DecidingModels::passes(&primary, band, &reads.row(&row.features), base_vol)?;
+                Ok(passed.then_some(forecast))
+            })
+            .context("making the meta's rows")?
+            .into_iter()
+            .unzip();
+        Ok(self
+            .pair(
+                level,
+                margins,
+                &passed,
+                Some(Behind {
+                    forecasts: &forecasts,
+                    out_of_fold: out_of_fold.at,
+                }),
+                &mut reached.meta,
+            )
+            .context("fitting the meta's pair")?
+            .stored)
+    }
+
+    /// Fits the primary's volatility model on the window of `fit` in `rows`, calibrates it out of
+    /// fold by its level line (`Fitting::cross_fit_one`), and fits its smearing factors on the
+    /// residuals of its calibrated out-of-fold predictions. Its picks are the rows of the window
+    /// whose out-of-fold forecast `band` passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a row lacks its volatility columns, the fit or its calibration fails, a
+    /// smearing factor is no finite number, or the model fails its check.
+    fn volatility(
+        &self,
+        band: Band,
+        fit: Fit,
+        rows: &[DatasetRow],
+        reached: &mut Option<Rows>,
+    ) -> anyhow::Result<VolatilityFit> {
+        let level = &self.levels.primary;
+        let window = in_fit(rows, fit);
+        let columns = window
+            .iter()
+            .map(|row| row.volatility())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let labels: Vec<f64> = columns
+            .iter()
+            .map(|&columns| volatility::label(columns))
+            .collect();
+        let rows: Vec<Vec<f64>> = window
+            .iter()
+            .map(|row| level.features.row(&row.features))
+            .collect();
+        let role = ModelRole::Volatility;
+        let (refit, line) = level.cross_fit_one(
+            &spans_of(&window),
+            Labeled {
+                name: role.name(),
+                rows: &rows,
+                labels: &labels,
+            },
+            reached,
+        )?;
+        let calibrated: Vec<f64> = refit
+            .out_of_fold
+            .iter()
+            .map(|&prediction| line.apply(prediction))
+            .collect();
+        let smearing = Smearing::fit(
+            &calibrated
+                .iter()
+                .copied()
+                .zip(labels.iter().copied())
+                .collect::<Vec<_>>(),
+        )
+        .context("fitting the smearing factors on the out-of-fold residuals")?;
+        record_picks(
+            reached,
+            calibrated
+                .iter()
+                .zip(&columns)
+                .filter(|&(&calibrated, columns)| {
+                    band.passes(&VolatilityForecast::new(
+                        calibrated,
+                        columns.base_vol.as_f64(),
+                        smearing,
+                    ))
+                })
+                .count(),
+        );
+        let stored = self.stored(
+            level,
+            &refit,
+            role,
+            Some(ModelCalibration::Smeared { line, smearing }),
+            None,
+        )?;
+        Ok(VolatilityFit {
+            model: VolatilityModel::new(
+                LoadedModel::new(refit.model, line, refit.baseline),
+                smearing,
+            ),
+            stored,
+        })
+    }
+
+    /// Fits the pair of `level` of the sides `margins` trade on `window`, in time order, and
     /// calibrates it out of fold (`Fitting::cross_fit_orthogonal`, `Fitting::cross_fit_one`).
+    ///
+    /// A meta's pair behind a volatility primary is fitted on the decisions it passes, each row then
+    /// its forecast (`Behind`), and its manifests record the out-of-fold primary's time.
     ///
     /// # Errors
     ///
     /// Returns an error if the fit, its calibration or a model's check fails.
     fn pair(
         &self,
+        level: &Fitting,
         margins: Margins,
-        fit: Fit,
-        rows: &[DatasetRow],
+        window: &[&DatasetRow],
+        behind: Option<Behind>,
         reached: &mut Option<Rows>,
     ) -> anyhow::Result<PairFit> {
-        let level = &self.levels.primary;
-        let window = in_fit(rows, fit);
-        let spans: Vec<Span> = window
-            .iter()
-            .map(|row| Span {
-                start: row.ts_event,
-                end: row.settled_at,
-            })
-            .collect();
+        let spans = spans_of(window);
+        let with_forecast = |i: usize, row: Vec<f64>| match behind {
+            Some(Behind { forecasts, .. }) => LevelFeatures::forecast_row(row, &forecasts[i]),
+            None => row,
+        };
+        let out_of_fold = behind.map(|behind| behind.out_of_fold);
 
         match margins.traded() {
             Traded::Both => {
                 let rows: Vec<Vec<f64>> = window
                     .iter()
-                    .map(|row| level.features.pair_row(&row.features, row.payoffs()))
+                    .enumerate()
+                    .map(|(i, row)| {
+                        with_forecast(i, level.features.pair_row(&row.features, row.payoffs()))
+                    })
                     .collect();
                 let (means, differences): (Vec<f64>, Vec<f64>) = window
                     .iter()
@@ -521,14 +761,14 @@ impl Training {
                         &level_fit,
                         ModelRole::Level,
                         None,
-                        None,
+                        out_of_fold,
                     )?),
                     side_call: Box::new(self.stored(
                         level,
                         &side_call_fit,
                         ModelRole::SideCall,
                         None,
-                        None,
+                        out_of_fold,
                     )?),
                     calibration,
                 };
@@ -544,10 +784,14 @@ impl Training {
             Traded::One(side) => {
                 let rows: Vec<Vec<f64>> = window
                     .iter()
-                    .map(|row| {
-                        level
-                            .features
-                            .side_row(&row.features, row.payoffs().of(side))
+                    .enumerate()
+                    .map(|(i, row)| {
+                        with_forecast(
+                            i,
+                            level
+                                .features
+                                .side_row(&row.features, row.payoffs().of(side)),
+                        )
                     })
                     .collect();
                 let labels: Vec<f64> = window
@@ -581,7 +825,7 @@ impl Training {
                     &refit,
                     role,
                     Some(ModelCalibration::Line(line)),
-                    None,
+                    out_of_fold,
                 )?));
                 Ok(PairFit {
                     pair: Pair::OneSide {
@@ -595,8 +839,8 @@ impl Training {
     }
 
     /// Returns `refit`, the model of `role` of `level`, as published with its own `calibration`,
-    /// if it has one, and the time of the out-of-fold pair it learned from, if a meta, checked as a
-    /// reader checks it (`StoredModel::checked`).
+    /// if it has one, and the time of the out-of-fold primary it learned from, if a meta's, checked
+    /// as a reader checks it (`StoredModel::checked`).
     ///
     /// # Errors
     ///
@@ -1046,6 +1290,17 @@ fn finite<T: std::fmt::Debug>(calibration: T, values: &[f64]) -> anyhow::Result<
     Ok(calibration)
 }
 
+/// The span of each of `window`'s rows, from its decision to its settlement.
+fn spans_of(window: &[&DatasetRow]) -> Vec<Span> {
+    window
+        .iter()
+        .map(|row| Span {
+            start: row.ts_event,
+            end: row.settled_at,
+        })
+        .collect()
+}
+
 fn in_fit(rows: &[DatasetRow], Fit { from, at }: Fit) -> Vec<&DatasetRow> {
     let (start, end) = (UnixNanos::from(from), UnixNanos::from(at));
     rows.iter()
@@ -1144,11 +1399,11 @@ mod tests {
         backtest::Commission,
         model::{
             blueprint::ModelBlueprint,
-            config::{Level, LevelConfig, Margins, ModelConfig, SideMargin},
+            config::{Level, LevelConfig, Margins, ModelConfig, RealizedVolLabel, SideMargin},
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
             deciding::testing::UNCHANGED,
-            features::FeatureSet,
+            features::{FeatureSet, LevelFeatures},
             learner::{
                 LearnerConfig, LightGbmConfig, LightGbmObjective, PerpetualConfig,
                 PerpetualObjective, RidgeConfig,
@@ -1156,8 +1411,8 @@ mod tests {
             schedule::Retrain,
             store::{LoadedLevel, ModelStore},
             targets::{
-                BracketSpec, Distance, Exit, Outcome as TargetOutcome, Outcomes, PerSide, Target,
-                TargetRow,
+                BracketSpec, Distance, Exit, Outcome as TargetOutcome, Outcomes, PerSide,
+                RealizedVolColumns, Target, TargetRow,
             },
         },
         strategy::{
@@ -1392,6 +1647,7 @@ mod tests {
                 short: outcome(short_wins),
             },
             settled_at: UnixNanos::from(at(time) + after),
+            volatility: None,
         }
     }
 
@@ -1540,6 +1796,7 @@ mod tests {
                         short: outcome(short_r),
                     },
                     settled_at: UnixNanos::from(t + SignedDuration::from_mins(30)),
+                    volatility: None,
                 }
             })
             .collect();
@@ -1616,6 +1873,7 @@ mod tests {
                         short: outcome(-m - 0.05),
                     },
                     settled_at: UnixNanos::from(t + SignedDuration::from_mins(15)),
+                    volatility: None,
                 }
             })
             .collect();
@@ -2123,6 +2381,7 @@ mod tests {
                         short: outcome(-m - 0.25),
                     },
                     settled_at: UnixNanos::from(t + SignedDuration::from_mins(15)),
+                    volatility: None,
                 }
             })
             .collect();
@@ -3192,5 +3451,250 @@ mod tests {
         for fact in facts {
             assert!(text.contains(fact), "{fact}: {text}");
         }
+    }
+
+    /// A volatility primary passing from 1.5R, up to `ceiling` if set, and a meta of a day behind
+    /// it picking either side from nought.
+    fn volatility_meta(ceiling: Option<R>) -> ModelConfig {
+        let mut config = day_meta();
+        config.levels.primary.label = Label::RealizedVol(RealizedVolLabel {
+            band: Band {
+                floor: R::new(1.5),
+                ceiling,
+            },
+            sub_intervals: None,
+            trailing: SignedDuration::from_hours(24),
+        });
+        config.levels.meta = Some(level(
+            24,
+            NetR {
+                margin: Margin::PerSide(Margins {
+                    long: Some(SideMargin::AtLeast(R::new(0.0))),
+                    short: Some(SideMargin::AtLeast(R::new(0.0))),
+                }),
+            },
+        ));
+        config
+    }
+
+    /// The decision at `time` on a mid of `mid`, its `base_vol` `base` R and its label `y`, settled
+    /// at the end of its horizon of 2 hours. The long wins if `long_wins`, and the short loses.
+    fn volatility_row(time: &str, mid: f64, base: f64, y: f64, long_wins: bool) -> TargetRow {
+        let mut row = row_of(
+            time,
+            vec![mid],
+            (long_wins, false),
+            SignedDuration::from_hours(2),
+        );
+        row.volatility = Some(RealizedVolColumns {
+            realized_vol: R::new(base * y.exp()),
+            base_vol: R::new(base),
+        });
+        row
+    }
+
+    /// The 7th's decisions, as `(mid, base_vol, y)`.
+    const SEVENTH: [(&str, f64, f64, f64); 6] = [
+        ("2026-01-07T01:00:00Z", 1.0, 1.0, 0.0),
+        ("2026-01-07T03:00:00Z", 0.0, 1.0, 0.0),
+        ("2026-01-07T05:00:00Z", 0.0, 2.0, 0.0),
+        ("2026-01-07T13:00:00Z", 0.0, 1.0, 0.0),
+        ("2026-01-07T15:00:00Z", 0.5, 4.0, 1.0),
+        ("2026-01-07T17:00:00Z", 1.0, 1.0, 0.5),
+    ];
+
+    /// The fake predicts the mid whatever it is fitted on, so its out-of-fold predictions are the
+    /// mids themselves. The 6th's labels are `0.25 + 0.5 mid` with no noise, which its level line
+    /// keeps whole, so the out-of-fold primary, fitted as of the 7th, forecasts
+    /// `base_vol · e^(0.25 + 0.5 mid)` over the 7th: 2.12R, 1.28R, 2.57R, 1.28R, 6.59R and 2.12R.
+    /// Each held row's long loses, and each passed row's long wins but at 15:00.
+    fn volatility_days() -> Vec<TargetRow> {
+        let wins = [true, false, true, false, false, true];
+        [
+            volatility_row("2026-01-06T02:00:00Z", 0.0, 1.0, 0.25, true),
+            volatility_row("2026-01-06T13:00:00Z", 0.0, 1.0, 0.25, true),
+            volatility_row("2026-01-06T15:00:00Z", 0.5, 1.0, 0.5, true),
+            volatility_row("2026-01-06T17:00:00Z", 1.0, 1.0, 0.75, true),
+        ]
+        .into_iter()
+        .chain(
+            SEVENTH
+                .iter()
+                .zip(wins)
+                .map(|(&(time, mid, base, y), wins)| volatility_row(time, mid, base, y, wins)),
+        )
+        .collect()
+    }
+
+    fn primary_model_of(model_set: &StoredModelSet) -> &StoredModel {
+        let StoredLevel::One(primary) = &model_set.levels.primary else {
+            panic!("{model_set:?}");
+        };
+        primary
+    }
+
+    /// The meta's level and side-call models.
+    fn meta_models_of(model_set: &StoredModelSet) -> [&StoredModel; 2] {
+        let Some(StoredLevel::Orthogonal {
+            level, side_call, ..
+        }) = &model_set.levels.meta
+        else {
+            panic!("{model_set:?}");
+        };
+        [level, side_call]
+    }
+
+    /// The primary's line, fitted on the 7th's out-of-fold predictions, the mids, and its labels,
+    /// smears its residuals there.
+    #[rstest]
+    fn a_train_of_a_volatility_primary_publishes_its_line_and_smearing_factors_with_probes_that_reload()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let eighth = at("2026-01-08T00:00:00Z");
+
+        let (models, trained, _) =
+            at_the_eighth(dir.path(), volatility_meta(None), volatility_days());
+
+        assert_eq!(
+            trained.outcome,
+            Outcome::Published {
+                model_set: models.directory().join(eighth.to_string())
+            },
+            "{trained:?}"
+        );
+        assert_eq!(
+            published_files(&models, eighth),
+            [
+                "meta/level.json",
+                "meta/side_call.json",
+                "primary/volatility.json"
+            ]
+        );
+        let model_set = models.read(eighth).unwrap();
+        let manifest = &primary_model_of(&model_set).manifest;
+        assert_eq!(
+            (manifest.feature_names.as_slice(), manifest.role),
+            (&["mid_0".to_string()][..], ModelRole::Volatility)
+        );
+        let Some(ModelCalibration::Smeared { line, smearing }) = manifest.calibration else {
+            panic!("{manifest:?}");
+        };
+        let residuals: Vec<f64> = SEVENTH
+            .iter()
+            .map(|&(_, mid, _, y)| y - line.apply(mid))
+            .collect();
+        let mean = |values: Vec<f64>| values.iter().sum::<f64>() / 6.0;
+        let unit = VolatilityForecast::new(0.0, 1.0, smearing);
+        close(
+            unit.root_mean_square().powi(2),
+            mean(residuals.iter().map(|e| (2.0 * e).exp()).collect()),
+        );
+        close(
+            unit.inverse_mean(),
+            mean(residuals.iter().map(|e| (-e).exp()).collect()),
+        );
+        assert!(
+            manifest
+                .probes
+                .iter()
+                .all(|probe| probe.prediction == probe.row[0]),
+            "{:?}",
+            manifest.probes
+        );
+        let loaded = models.swap().at(eighth, &[eighth]).map(|set| set.is_some());
+        assert!(matches!(loaded, Ok(true)), "{loaded:?}");
+    }
+
+    #[rstest]
+    fn a_meta_behind_a_volatility_primary_names_the_forecast_after_its_pairs_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = volatility_meta(None);
+        let names = LevelFeatures::forecast_names(
+            features()
+                .level(Level::Meta)
+                .pair_names(&config.target.payoff_names()),
+        );
+
+        let (models, _, _) = at_the_eighth(dir.path(), config, volatility_days());
+
+        let model_set = models.read(at("2026-01-08T00:00:00Z")).unwrap();
+        for model in meta_models_of(&model_set) {
+            assert_eq!(
+                model.manifest.feature_names, names,
+                "{:?}",
+                model.manifest.role
+            );
+            assert_eq!(
+                model.manifest.out_of_fold,
+                Some(at("2026-01-07T00:00:00Z")),
+                "{:?}",
+                model.manifest.role
+            );
+        }
+    }
+
+    /// The passes of the 7th are those from 1.5R: 01:00, 05:00, 15:00 and 17:00, and under a
+    /// ceiling of 3R, 15:00 is held too. The out-of-fold primary passes 2 of the 6th's 4 rows, those
+    /// at 1.65R and 2.12R.
+    #[rstest]
+    #[case::from_the_floor_alone(None, 4)]
+    #[case::up_to_a_ceiling(Some(R::new(3.0)), 3)]
+    fn a_metas_rows_behind_a_volatility_primary_are_the_passes_of_its_out_of_fold_primary(
+        #[case] ceiling: Option<R>,
+        #[case] passes: usize,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+
+        let (_, trained, _) =
+            at_the_eighth(dir.path(), volatility_meta(ceiling), volatility_days());
+
+        assert!(trained.succeeded(), "{trained:?}");
+        let rows = |rows: Option<Rows>| rows.map(|rows| (rows.window.rows, rows.picked));
+        assert_eq!(rows(trained.reached.out_of_fold), Some((4, Some(2))));
+        assert_eq!(
+            rows(trained.reached.meta).map(|(rows, _)| rows),
+            Some(passes)
+        );
+        assert_eq!(rows(trained.reached.primary).map(|(rows, _)| rows), Some(6));
+    }
+
+    /// The 7th's 03:00 sees no movement over its horizon, so its label is `ln 0.1`, and the
+    /// primary's baseline, the mean label of its disjoint rows, holds it.
+    #[rstest]
+    fn a_horizon_without_movement_is_labeled_at_a_tenth_of_its_base_vol() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = volatility_days();
+        let closed = &mut rows[5];
+        closed.volatility = closed.volatility.map(|columns| RealizedVolColumns {
+            realized_vol: R::new(0.0),
+            ..columns
+        });
+
+        let (models, trained, _) = at_the_eighth(dir.path(), volatility_meta(None), rows);
+
+        assert!(trained.succeeded(), "{trained:?}");
+        let model_set = models.read(at("2026-01-08T00:00:00Z")).unwrap();
+        close(
+            primary_model_of(&model_set).manifest.baseline,
+            (0.1f64.ln() + 1.5) / 6.0,
+        );
+    }
+
+    #[rstest]
+    fn a_row_without_its_volatility_columns_fails_the_train_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = volatility_days();
+        rows[7].volatility = None;
+
+        let (models, trained, _) = at_the_eighth(dir.path(), volatility_meta(None), rows);
+
+        let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
+            panic!("{trained:?}");
+        };
+        assert!(
+            why.contains("realized_vol") && why.contains("2026-01-07T13:00:00"),
+            "{why}"
+        );
+        assert_eq!(models.model_sets().unwrap(), []);
     }
 }

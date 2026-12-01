@@ -18,11 +18,12 @@ use helix_trader::{
         blueprint::ModelBlueprint,
         calibration::{CenteredSlope, Line},
         config::{
-            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR,
+            RealizedVolLabel, SideMargin,
         },
         dataset::DatasetVenue,
         decide::{self, DecisionRule, FeatureRow},
-        features::{Feature, FeatureSet, FeatureSetBuilder},
+        features::{Feature, FeatureSet, FeatureSetBuilder, LevelFeatures},
         handle::{Decision, Mode, ModelHandle, SettledRows},
         learner::{LearnerConfig, TrainingSet},
         store::{
@@ -30,6 +31,7 @@ use helix_trader::{
             StoredModelSet,
         },
         targets::{BracketSpec, Distance, Side, Target, TargetConfig, TargetRow},
+        volatility::Smearing,
     },
     strategy::{
         Declared, IndicatorArgs, IndicatorsConfig, Series,
@@ -86,6 +88,10 @@ pub(crate) struct Record {
 
     /// Each entry filled, with the risk its tags say it takes (`orders::entry_risk`).
     pub entries: Vec<(UnixNanos, Quantity, Option<EntryRisk>)>,
+
+    /// Each order filled whose tags carry the expected R of its decision, with that R
+    /// (`orders::entry_expected_r`).
+    pub expected: Vec<(UnixNanos, R)>,
 }
 
 nautilus_strategy!(ModelProbe, {
@@ -98,10 +104,15 @@ nautilus_strategy!(ModelProbe, {
     }
 
     fn on_order_filled(&mut self, event: &OrderFilled) {
-        let risk = self
-            .cache()
-            .order(&event.client_order_id)
-            .and_then(|order| orders::entry_risk(&order));
+        let order = self.cache().order(&event.client_order_id);
+        let risk = order.as_ref().and_then(orders::entry_risk);
+        if let Some(expected) = order.as_ref().and_then(orders::entry_expected_r) {
+            self.record
+                .borrow_mut()
+                .expected
+                .push((event.ts_event, expected));
+        }
+
         if risk.is_some() {
             self.record
                 .borrow_mut()
@@ -231,6 +242,16 @@ pub(crate) fn level(window: SignedDuration, rule: NetR) -> LevelConfig {
         .min_horizons(1)
         .learner(LearnerConfig::Fake {})
         .build()
+}
+
+/// Returns `config` with a volatility primary labeled `label`, and a meta picking the side behind
+/// it, as the levels of a `realized_vol` label load.
+pub(crate) fn labeled(config: ModelConfig, label: RealizedVolLabel) -> ModelConfig {
+    let mut config = config;
+    let picking = config.levels.primary.clone();
+    config.levels.primary.label = Label::RealizedVol(label);
+    config.levels.meta = Some(picking);
+    config
 }
 
 /// Returns `config` with its primary trading the sides of `margins`.
@@ -607,7 +628,8 @@ fn stored_baseline(
 }
 
 /// Builds a model of `role` that predicts the mean of its labels, its manifest's baseline, whatever
-/// the row. A meta is calibrated by `CALIBRATION`, a one-sided primary's model by `AS_PREDICTED`.
+/// the row. A meta is calibrated by `CALIBRATION`, a one-sided primary's model by `AS_PREDICTED`,
+/// a volatility primary's by `AS_PREDICTED` with no residual to smear.
 pub(crate) fn baseline_stored(
     fingerprint: String,
     feature_names: Vec<String>,
@@ -619,10 +641,15 @@ pub(crate) fn baseline_stored(
     let model = LearnerConfig::Baseline {}.fit(set).unwrap();
     let probe = vec![0.5; width];
     let prediction = model.predict(&probe).unwrap();
-    let calibration = Some(match role {
-        ModelRole::Meta => ModelCalibration::Centered(CALIBRATION),
-        _ => ModelCalibration::Line(AS_PREDICTED),
-    });
+    let calibration = match role {
+        ModelRole::Meta => Some(ModelCalibration::Centered(CALIBRATION)),
+        ModelRole::Long | ModelRole::Short => Some(ModelCalibration::Line(AS_PREDICTED)),
+        ModelRole::Volatility => Some(ModelCalibration::Smeared {
+            line: AS_PREDICTED,
+            smearing: Smearing::fit(&[(0.0, 0.0)]).unwrap(),
+        }),
+        ModelRole::Level | ModelRole::SideCall => None,
+    };
     StoredModel {
         manifest: ModelManifest {
             fingerprint,
@@ -639,5 +666,62 @@ pub(crate) fn baseline_stored(
             }],
         },
         model: model.save().unwrap(),
+    }
+}
+
+/// Builds a volatility primary of the probe forecasting `ŷ = y` whatever the row, its line
+/// `ŷ = y + 0 · f̂`, with no residual to smear.
+pub(crate) fn volatility_baseline_of(
+    features: &Rc<FeatureSet>,
+    config: &ModelConfig,
+    y: f64,
+) -> StoredModel {
+    let names = features.level(Level::Primary).names().to_vec();
+    let width = names.len();
+    let set = TrainingSet::new(width, vec![0.5; width], vec![0.0]).unwrap();
+    let mut primary = stored_baseline(features, config, names, ModelRole::Volatility, &set);
+    primary.manifest.calibration = Some(ModelCalibration::Smeared {
+        line: Line {
+            alpha: y,
+            beta: 0.0,
+            center: 0.0,
+            scale: 0.0,
+        },
+        smearing: Smearing::fit(&[(0.0, 0.0)]).unwrap(),
+    });
+    primary
+}
+
+/// Builds a baseline model of a one-sided meta pair trading `side` behind a volatility primary,
+/// predicting an R of `r(tenths)` whatever the row, each row then the forecast.
+pub(crate) fn forecast_baseline_of(
+    features: &Rc<FeatureSet>,
+    config: &ModelConfig,
+    side: Side,
+    tenths: usize,
+) -> StoredModel {
+    let names = LevelFeatures::forecast_names(
+        features
+            .level(Level::Meta)
+            .side_names(&config.target.payoff_names()),
+    );
+    let width = names.len();
+    let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
+    stored_baseline(features, config, names, ModelRole::of(side), &set)
+}
+
+/// Returns the model set of a volatility primary valid from `valid_from`: `primary`, and behind it
+/// the one-sided meta pair's `meta`.
+pub(crate) fn volatility_model_set(
+    valid_from: Timestamp,
+    primary: StoredModel,
+    meta: StoredModel,
+) -> StoredModelSet {
+    StoredModelSet {
+        valid_from,
+        levels: Levels {
+            primary: StoredLevel::One(Box::new(primary)),
+            meta: Some(StoredLevel::One(Box::new(meta))),
+        },
     }
 }

@@ -2,11 +2,23 @@
 
 Released on TBD (UTC).
 
+### Enhancements
+
+- Added the `realized_vol` label of `[model.primary]`, behind a meta with a per-side `margin`; its datasets hold `realized_vol` and `base_vol` in units of one R
+- Added decisions behind a `realized_vol` primary in backtests and live runs, each carrying its `VolatilityForecast` in `Decision::volatility` to size by
+
 ### Breaking Changes
 
 - Changed calibration's Horseshoe prior global scale from 1 to 2; train again
 - Changed the store version to 19 and `PICKED_FEATURES` to `picked_side`, `signed_side_call_z` and `level_z`; train again
 - Changed `Line`, `CenteredSlope` and `Expected` to carry `center`, `scale`, `level_z` and `side_call_z`; update struct literals
+- Changed the store version to 20; train again
+- Changed the dataset version to 14, so every dataset and model store is keyed anew; build the datasets and train again
+- Changed `TargetSetter::at` to take the decision's time and return `DecisionTargets`; read its `sides`
+- Changed `DatasetRow` and `TargetRow` to hold a `realized_vol` label's columns, and `TargetSetter::sharing` to take the label; pass `None` without one
+- Changed `DecidingModels::decide` to take the decision's `base_vol`; pass `None` without a `realized_vol` label
+- Changed `Pair::expect` and `DecidingModels::pick_among` to take a volatility primary's forecast; pass `None` for a pair behind none
+- Changed `walk::Scores` to hold each level's scores in `Levels` (`LevelScores`), a backtest's report naming each model by its level; read `Primary long model`
 
 ### Fixes
 

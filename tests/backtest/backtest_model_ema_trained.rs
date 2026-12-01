@@ -358,7 +358,7 @@ fn a_backtest_on_an_empty_store_is_refused_naming_its_retrain_time_and_the_train
 }
 
 fn section(stdout: &str, from: Timestamp, to: Timestamp) -> &str {
-    let heading = format!("Short model scores, out of sample, from {from} to {to}\n");
+    let heading = format!("Primary short model scores, out of sample, from {from} to {to}\n");
     let (_, rest) = stdout
         .split_once(&heading)
         .unwrap_or_else(|| panic!("no {heading:?}: {stdout}"));

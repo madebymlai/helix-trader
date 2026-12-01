@@ -8,17 +8,21 @@
 //! (`ic::edge_quotes`). The probe's one feature, `cheap`, is 1 at the bottom of the hour and 0 at
 //! the top. So the long learns a high R at the bottom and the short at the top. The two sides are
 //! calibrated together and published, and each model reloads to its probes.
+//!
+//! A volatility primary trains on a random walk of gold (`dataset::walk`), with the meta pair
+//! behind it, and both levels reload to their probes.
 
 use std::{path::Path, rc::Rc};
 
 use helix_trader::{
     model::{
         config::{
-            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+            Band, Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR,
+            RealizedVolLabel, SideMargin,
         },
         features::{Feature, FeatureSet},
         learner::{LearnerConfig, LightGbmConfig},
-        store::{ModelRole, StoredLevel, StoredModelSet},
+        store::{ModelCalibration, ModelRole, StoredLevel, StoredModelSet},
         train::{Outcome, Training},
     },
     strategy::{Declared, IndicatorArgs, Series, risk::R},
@@ -30,7 +34,9 @@ use rstest::rstest;
 use tempfile::TempDir;
 
 use crate::common::{
-    dataset::{blueprint, replay_on, rule, target, venue},
+    dataset::{
+        self, MID, blueprint, labeled, mid_tables, replay_of, replay_on, rule, target, venue, walk,
+    },
     features::tables,
     ic,
 };
@@ -214,4 +220,85 @@ fn train_at_t_publishes_a_level_and_a_side_call_model_whose_probes_reload_to_ide
             );
         }
     }
+}
+
+/// The mid, its warmup the 3 hours that the trailing volatility's 2 hours need.
+fn mid_warming() -> Rc<FeatureSet> {
+    FeatureSet::builder()
+        .feature(
+            &[Series::quotes(InstrumentId::from(ic::INSTRUMENT_ID))],
+            MID,
+            &mid_tables(),
+        )
+        .warmup(SignedDuration::from_hours(3))
+        .build()
+        .unwrap()
+}
+
+/// A volatility primary over 2 hours of open-market time, passing from 0.5R, and the meta picking
+/// the side behind it. Each level's LightGBM fits leaves of 10 rows on a window of 46 hours.
+fn volatility_config() -> ModelConfig {
+    let mut config = labeled(
+        dataset::config(),
+        RealizedVolLabel {
+            band: Band {
+                floor: R::new(0.5),
+                ceiling: None,
+            },
+            sub_intervals: None,
+            trailing: SignedDuration::from_hours(2),
+        },
+    );
+    let learner = LearnerConfig::LightGbm(
+        LightGbmConfig::builder()
+            .min_sum_hessian_in_leaf(5.0)
+            .build(),
+    );
+    config.levels.primary.learner = learner.clone();
+    config.levels.meta.as_mut().unwrap().learner = learner;
+    config
+}
+
+/// The train at `t` reads the out-of-fold primary's window from 46 hours before its own.
+#[rstest]
+fn a_volatility_primary_and_its_meta_publish_and_reload_to_their_probes() {
+    let catalog = walk(
+        ic::at("00:00:00") - SignedDuration::from_hours(48),
+        t() + SignedDuration::from_hours(1),
+    );
+    let models = tempfile::tempdir().unwrap();
+    let config = volatility_config();
+    let blueprint = blueprint(mid_warming(), config.clone());
+
+    let trained = blueprint
+        .training(catalog.path(), models.path())
+        .unwrap()
+        .train_at(t(), |from, to| {
+            replay_of(&catalog, mid_warming(), &config, from, to)
+        });
+
+    let store = blueprint.model_store(models.path()).unwrap();
+    assert_eq!(
+        trained.outcome,
+        Outcome::Published {
+            model_set: store.directory().join(t().to_string())
+        },
+        "{trained:?}"
+    );
+    let model_set = store.read(t()).unwrap();
+    let StoredLevel::One(primary) = &model_set.levels.primary else {
+        panic!("{:?}", model_set.levels.primary);
+    };
+    assert!(matches!(
+        primary.manifest.calibration,
+        Some(ModelCalibration::Smeared { .. })
+    ));
+    assert!(!primary.manifest.probes.is_empty());
+    assert!(
+        matches!(model_set.levels.meta, Some(StoredLevel::Orthogonal { .. })),
+        "{:?}",
+        model_set.levels.meta
+    );
+    let loaded = store.swap().at(t(), &[t()]).map(|set| set.is_some());
+    assert!(matches!(loaded, Ok(true)), "{loaded:?}");
 }
