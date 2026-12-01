@@ -67,11 +67,12 @@ impl LearnerConfig {
     /// # Errors
     ///
     /// Returns an error if the settings are ones the library would not honor (see
-    /// `LightGbmConfig::validate`).
+    /// `LightGbmConfig::validate` and `PerpetualConfig::validate`).
     pub fn validate(&self) -> anyhow::Result<()> {
         match self {
             Self::LightGbm(config) => config.validate(),
-            Self::Perpetual(_) | Self::Baseline {} => Ok(()),
+            Self::Perpetual(config) => config.validate(),
+            Self::Baseline {} => Ok(()),
             #[cfg(feature = "test-support")]
             Self::Fake {} => Ok(()),
         }

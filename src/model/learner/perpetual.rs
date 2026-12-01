@@ -14,14 +14,16 @@ use super::{Learner, Predictor, SavedModel, TrainingSet};
 pub struct PerpetualConfig {
     /// The memory a fit may take, in GB.
     ///
-    /// Required, because unbounded a fit grows past 8 GB on a modest set. A fit refuses zero or
-    /// less, which makes the library panic.
+    /// Required, because unbounded a fit grows past 8 GB on a modest set. Must be a positive
+    /// finite number; zero or less makes the library panic.
     pub memory_limit: f32,
-    /// How far boosting goes. A higher budget fits more and finer trees.
+    /// How far boosting goes. A higher budget fits more and finer trees. Must be a positive finite
+    /// number.
     #[serde(default = "default_budget")]
     #[builder(default = default_budget())]
     pub budget: f32,
-    /// The most boosting rounds, applied below the budget's own stop. No limit if unset.
+    /// The most boosting rounds, applied below the budget's own stop. Must be positive if set; no
+    /// limit if unset.
     pub iteration_limit: Option<usize>,
     /// The seed for every draw.
     #[serde(default = "default_seed")]
@@ -41,6 +43,33 @@ const fn default_seed() -> u64 {
 const WIDTH: &str = "width";
 
 impl PerpetualConfig {
+    /// Checks the settings PerpetualBooster would not honor or would panic on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `memory_limit` is not a positive finite number (zero or less makes the library panic, and
+    ///   a non-finite limit leaves memory unbounded).
+    /// - `budget` is not a positive finite number.
+    /// - `iteration_limit` is set to zero.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.memory_limit.is_finite() && self.memory_limit > 0.0,
+            "memory_limit {} is not a positive finite number",
+            self.memory_limit
+        );
+        anyhow::ensure!(
+            self.budget.is_finite() && self.budget > 0.0,
+            "budget {} is not a positive finite number",
+            self.budget
+        );
+
+        if let Some(limit) = self.iteration_limit {
+            anyhow::ensure!(limit > 0, "iteration_limit must be positive, was 0");
+        }
+        Ok(())
+    }
+
     /// Builds a booster of squared loss.
     ///
     /// It fits on one thread, as LightGBM does, so results do not depend on the cores. Its splits
@@ -59,11 +88,6 @@ impl PerpetualConfig {
 
 impl Learner for PerpetualConfig {
     fn fit(&self, set: &TrainingSet) -> anyhow::Result<Box<dyn Predictor>> {
-        anyhow::ensure!(
-            self.memory_limit > 0.0,
-            "a memory limit of {} GB leaves PerpetualBooster nothing to fit in",
-            self.memory_limit
-        );
         let width = set.width();
         let rows: Vec<&[f64]> = set.rows().collect();
 
@@ -255,19 +279,70 @@ mod tests {
     }
 
     #[rstest]
-    #[case::of_nought(0.0, "0 GB")]
-    #[case::below_nought(-1.0, "-1 GB")]
-    fn a_memory_limit_of_nothing_is_refused_at_fit(#[case] memory_limit: f32, #[case] limit: &str) {
-        let config = PerpetualConfig::builder()
-            .memory_limit(memory_limit)
-            .build();
-
+    #[case::memory_limit_zero(PerpetualConfig::builder().memory_limit(0.0).build(), "memory_limit")]
+    #[case::memory_limit_negative(
+        PerpetualConfig::builder().memory_limit(-1.0).build(),
+        "memory_limit"
+    )]
+    #[case::memory_limit_nan(
+        PerpetualConfig::builder().memory_limit(f32::NAN).build(),
+        "memory_limit"
+    )]
+    #[case::memory_limit_infinity(
+        PerpetualConfig::builder().memory_limit(f32::INFINITY).build(),
+        "memory_limit"
+    )]
+    #[case::memory_limit_neg_infinity(
+        PerpetualConfig::builder().memory_limit(f32::NEG_INFINITY).build(),
+        "memory_limit"
+    )]
+    #[case::budget_zero(
+        PerpetualConfig::builder().memory_limit(1.0).budget(0.0).build(),
+        "budget"
+    )]
+    #[case::budget_negative(
+        PerpetualConfig::builder().memory_limit(1.0).budget(-0.5).build(),
+        "budget"
+    )]
+    #[case::budget_nan(
+        PerpetualConfig::builder().memory_limit(1.0).budget(f32::NAN).build(),
+        "budget"
+    )]
+    #[case::budget_infinity(
+        PerpetualConfig::builder().memory_limit(1.0).budget(f32::INFINITY).build(),
+        "budget"
+    )]
+    #[case::budget_neg_infinity(
+        PerpetualConfig::builder().memory_limit(1.0).budget(f32::NEG_INFINITY).build(),
+        "budget"
+    )]
+    #[case::iteration_limit_zero(
+        PerpetualConfig::builder().memory_limit(1.0).iteration_limit(0).build(),
+        "iteration_limit"
+    )]
+    fn an_invalid_setting_is_refused_at_validation(
+        #[case] config: PerpetualConfig,
+        #[case] field: &str,
+    ) {
         let err = LearnerConfig::Perpetual(config)
-            .fit(&missing_is_one())
+            .validate()
             .unwrap_err()
             .to_string();
 
-        assert!(err.contains(limit), "{err}");
+        assert!(err.contains(field), "{err}");
+    }
+
+    #[rstest]
+    #[case::by_default(PerpetualConfig::builder().memory_limit(1.0).build())]
+    #[case::with_budget_and_iteration_limit(
+        PerpetualConfig::builder()
+            .memory_limit(2.5)
+            .budget(1.0)
+            .iteration_limit(1)
+            .build()
+    )]
+    fn positive_finite_settings_are_valid(#[case] config: PerpetualConfig) {
+        LearnerConfig::Perpetual(config).validate().unwrap();
     }
 
     // PerpetualBooster draws only on a large set, where each tree fits a sample of the rows, and

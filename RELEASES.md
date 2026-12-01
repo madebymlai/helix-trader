@@ -80,6 +80,7 @@ Released on TBD (UTC).
 - Fixed a model entry's `EXPECTED_R:` tag holding the primary's expected R when a meta took its trade; it holds the meta's
 - Fixed `entry_cost` mixing the round trip's spread with one fill's commission, so one value held different drags on a time-only target
 - Fixed a calibration slope clipped at 1.5, which held a regularized learner's expected R under what its predictions foresee
+- Fixed `PerpetualConfig` skipping validation, now refusing non-positive or non-finite `memory_limit` or `budget` and `iteration_limit` of 0 at load
 
 ### Internal Improvements
 
