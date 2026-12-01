@@ -625,7 +625,7 @@ impl ModelConfig {
 /// Warns when a LightGBM level's window cannot hold enough rows or (for a time-only target)
 /// enough independent horizons for two leaves even at full density.
 ///
-/// Only exact mathematical upper bounds trigger a warning:
+/// Without bagging, only exact mathematical upper bounds trigger a warning:
 /// - A window of length `W` on a grid of spacing `every` holds at most `ceil(W / every)`
 ///   decisions, so the smallest of `CALIBRATION_FOLDS` contiguous folds trains on at most
 ///   `max_window_rows - ceil(max_window_rows / CALIBRATION_FOLDS)` rows, and (since every
@@ -633,6 +633,11 @@ impl ModelConfig {
 /// - For a time-only target (`bracket.is_none()`), every settled trade lasts at least `limit`, so
 ///   by Lebesgue measure the window holds at most `W / limit` independent horizons. Bracket
 ///   targets are excluded from the `limit` bound because stops or take profits can settle sooner.
+///
+/// While LightGBM bags (`LightGbmConfig::bag`), each tree grows on a bag drawn row by row with the
+/// chance `bagging_fraction`, so a bag's size varies and the bounds are a bag's on average: those
+/// of the fold scaled by `bagging_fraction`, its rows floored. A bag larger than average can
+/// split, so the warning is that most trees cannot.
 fn warn_unsplittable_leaves(rule: DecisionRule, target: &TargetConfig, levels: &Levels) {
     let DecisionRule::Every(every) = rule;
     let Ok(every_ns) = u128::try_from(every.as_nanos()) else {
@@ -654,14 +659,36 @@ fn warn_unsplittable_leaves(rule: DecisionRule, target: &TargetConfig, levels: &
         };
         let section = format!("model.{}", level.name());
         let max_window_rows = window_ns.div_ceil(every_ns);
-        let max_fold_rows = max_window_rows - max_window_rows.div_ceil(folds);
+        let bag = lgb.bag();
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a count of rows, floored at a share of itself"
+        )]
+        let max_fold_rows =
+            ((max_window_rows - max_window_rows.div_ceil(folds)) as f64 * bag).floor() as u128;
+        let (fold, window, outcome, raise) = if bag < 1.0 {
+            (
+                format!("a fold's bag of bagging_fraction={bag} holds on average"),
+                format!("a bag of bagging_fraction={bag} of a time-only window holds on average"),
+                "most of LightGBM's trees cannot split any leaf",
+                ", raise bagging_fraction",
+            )
+        } else {
+            (
+                "a fold can hold".to_string(),
+                "a time-only window can hold".to_string(),
+                "LightGBM cannot split any leaf and will fit a constant model",
+                "",
+            )
+        };
         let min_rows = 2 * u128::from(lgb.min_data_in_leaf);
 
         if max_fold_rows < min_rows {
             log::warn!(
-                "{section}: a fold can hold at most {max_fold_rows} rows (fewer than 2 * \
-                 min_data_in_leaf = {min_rows}), so LightGBM cannot split any leaf and will fit \
-                 a constant model; lower min_data_in_leaf or lengthen window"
+                "{section}: {fold} at most {max_fold_rows} rows (fewer than 2 * min_data_in_leaf \
+                 = {min_rows}), so {outcome}; lower min_data_in_leaf{raise} or lengthen window"
             );
         }
 
@@ -677,7 +704,7 @@ fn warn_unsplittable_leaves(rule: DecisionRule, target: &TargetConfig, levels: &
                 limit_ns.filter(|&ns| ns > 0).map(|ns| {
                     #[allow(clippy::cast_precision_loss, reason = "duration ratio")]
                     {
-                        window_ns as f64 / ns as f64
+                        window_ns as f64 / ns as f64 * bag
                     }
                 })
             })
@@ -687,17 +714,16 @@ fn warn_unsplittable_leaves(rule: DecisionRule, target: &TargetConfig, levels: &
             time_only_horizons.filter(|&h| h < threshold && h <= fold_row_horizons)
         {
             log::warn!(
-                "{section}: a time-only window can hold at most {max_window_horizons:.2} \
-                 independent horizons (fewer than 2 * min_sum_hessian_in_leaf = \
-                 {min_horizons:.2}), so LightGBM cannot split any leaf and will fit a constant \
-                 model; lower min_sum_hessian_in_leaf or lengthen window"
+                "{section}: {window} at most {max_window_horizons:.2} independent horizons \
+                 (fewer than 2 * min_sum_hessian_in_leaf = {min_horizons:.2}), so {outcome}; \
+                 lower min_sum_hessian_in_leaf{raise} or lengthen window"
             );
         } else if fold_row_horizons < threshold {
             log::warn!(
-                "{section}: a fold can hold at most {max_fold_rows} rows and therefore at most \
+                "{section}: {fold} at most {max_fold_rows} rows and therefore at most \
                  {max_fold_rows} independent horizons (fewer than 2 * min_sum_hessian_in_leaf = \
-                 {min_horizons:.2}), so LightGBM cannot split any leaf and will fit a constant \
-                 model; lower min_sum_hessian_in_leaf or lengthen window"
+                 {min_horizons:.2}), so {outcome}; lower min_sum_hessian_in_leaf{raise} or \
+                 lengthen window"
             );
         }
     }
@@ -1807,6 +1833,14 @@ mod tests {
         r#"learner = { kind = "lightgbm", min_sum_hessian_in_leaf = 0.0 }"#,
         &["model.meta.learner"]
     )]
+    #[case::bagging_fraction_at_no_bagging_freq(
+        r#"learner = { kind = "lightgbm", bagging_fraction = 0.8 }"#,
+        &["model.meta.learner"]
+    )]
+    #[case::perpetual_memory_limit(
+        r#"learner = { kind = "perpetual", memory_limit = 0.0 }"#,
+        &["model.meta.learner"]
+    )]
     fn a_metas_violation_is_refused_under_its_table(#[case] line: &str, #[case] fields: &[&str]) {
         let toml = with_meta(&replaced(META, line));
 
@@ -2057,6 +2091,39 @@ mod tests {
             lines[2].contains("WARN")
                 && lines[2].contains("model.meta")
                 && lines[2].contains("min_data_in_leaf"),
+            "{lines:?}"
+        );
+
+        // 5. Bracket target on a 720h window: 576 max fold rows hold 2 * 250 horizons, but a bag
+        //    of 0.8 of them holds 460 on average: MUST warn naming the bag.
+        let bagged = |learner: &str| {
+            format!(
+                "{}\n{}",
+                replaced(
+                    SECTION,
+                    r#"target = { bracket = { take_profit = { bps = 7.5 }, stop = { bps = 5 } }, limit = "24h" }"#
+                ),
+                replaced(&replaced(PRIMARY, r#"window = "720h""#), learner)
+            )
+        };
+        load(&bagged(
+            r#"learner = { kind = "lightgbm", min_sum_hessian_in_leaf = 250.0 }"#,
+        ))
+        .unwrap();
+        assert_eq!(crate::log_capture::lines().len(), 3);
+        load(&bagged(
+            r#"learner = { kind = "lightgbm", min_sum_hessian_in_leaf = 250.0, bagging_fraction = 0.8, bagging_freq = 1 }"#,
+        ))
+        .unwrap();
+        let lines = crate::log_capture::lines();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines[3].contains("model.primary")
+                && lines[3].contains("bagging_fraction=0.8")
+                && lines[3].contains("460 rows")
+                && lines[3].contains("min_sum_hessian_in_leaf")
+                && lines[3].contains("most of LightGBM's trees")
+                && !lines[3].contains("constant"),
             "{lines:?}"
         );
     }

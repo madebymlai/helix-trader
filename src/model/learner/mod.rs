@@ -6,17 +6,18 @@
 //! adapter module and one variant. The adapters:
 //!
 //! - `lightgbm`: gradient-boosted trees under L2 regression, with defaults regularized for a weak
-//!   signal.
-//! - `perpetual`: gradient-boosted trees on squared loss, stopped by a budget. It needs a memory
-//!   limit, fits far slower than LightGBM and saves models many times larger.
+//!   signal, or under Huber's loss where its `objective` says so.
+//! - `perpetual`: gradient-boosted trees on squared loss, or a Huber loss where its `objective`
+//!   says so, stopped by a budget. It needs a memory limit, fits far slower than LightGBM and
+//!   saves models many times larger.
 //! - `baseline`: the training mean, the benchmark every score is read against.
 //! - `fake`: the row's first feature, to steer predictions in tests. It is behind the
 //!   `test-support` feature.
 //!
-//! Labels are real values fitted on squared error, each row weighted by its weight in the set
-//! (`TrainingSet::weighted`), which each adapter hands its library. The model predicts a row's
-//! expected label from
-//! features in the order it was fitted on. NaN means missing in every adapter. The port, not the
+//! Labels are real values fitted on squared error, or on a Huber loss where a learner's
+//! `objective` sets one, each row weighted by its weight in the set (`TrainingSet::weighted`),
+//! which each adapter hands its library. The model predicts a row's expected label, or under a
+//! Huber loss a value its tails pull less, from features in the order it was fitted on. NaN means missing in every adapter. The port, not the
 //! adapter, checks a row's width before predicting. A wrong width is therefore an error, never a
 //! library panic nor a prediction from shifted columns.
 //!
@@ -37,8 +38,8 @@ mod fake;
 
 use std::fmt::Debug;
 
-pub use lightgbm::LightGbmConfig;
-pub use perpetual::PerpetualConfig;
+pub use lightgbm::{LightGbmConfig, LightGbmObjective};
+pub use perpetual::{PerpetualConfig, PerpetualObjective};
 use serde::{Deserialize, Serialize};
 
 /// The learner of a strategy's model, loaded from TOML.
@@ -67,11 +68,12 @@ impl LearnerConfig {
     /// # Errors
     ///
     /// Returns an error if the settings are ones the library would not honor (see
-    /// `LightGbmConfig::validate`).
+    /// `LightGbmConfig::validate` and `PerpetualConfig::validate`).
     pub fn validate(&self) -> anyhow::Result<()> {
         match self {
             Self::LightGbm(config) => config.validate(),
-            Self::Perpetual(_) | Self::Baseline {} => Ok(()),
+            Self::Perpetual(config) => config.validate(),
+            Self::Baseline {} => Ok(()),
             #[cfg(feature = "test-support")]
             Self::Fake {} => Ok(()),
         }
@@ -464,9 +466,52 @@ mod tests {
         LearnerConfig::LightGbm(LightGbmConfig::builder().feature_fraction(0.5).build()),
         "LightGBM"
     );
+    // Bags and extra trees draw rows and thresholds, so the contract pins those draws too
+    contract!(
+        lightgbm_bagged_extra_trees,
+        LearnerConfig::LightGbm(
+            LightGbmConfig::builder()
+                .min_sum_hessian_in_leaf(50.0)
+                .lambda_l2(200.0)
+                .bagging_fraction(0.8)
+                .bagging_freq(1)
+                .extra_trees(true)
+                .build()
+        ),
+        "LightGBM"
+    );
+    contract!(
+        lightgbm_huber,
+        LearnerConfig::LightGbm(
+            LightGbmConfig::builder()
+                .objective(LightGbmObjective::Huber { alpha: 0.5 })
+                .build()
+        ),
+        "LightGBM"
+    );
     contract!(
         perpetual,
         LearnerConfig::Perpetual(PerpetualConfig::builder().memory_limit(1.0).build()),
+        "PerpetualBooster"
+    );
+    contract!(
+        perpetual_huber,
+        LearnerConfig::Perpetual(
+            PerpetualConfig::builder()
+                .memory_limit(1.0)
+                .objective(PerpetualObjective::HuberLoss { delta: 0.5 })
+                .build()
+        ),
+        "PerpetualBooster"
+    );
+    contract!(
+        perpetual_adaptive_huber,
+        LearnerConfig::Perpetual(
+            PerpetualConfig::builder()
+                .memory_limit(1.0)
+                .objective(PerpetualObjective::AdaptiveHuberLoss { quantile: 0.9 })
+                .build()
+        ),
         "PerpetualBooster"
     );
     contract!(baseline, LearnerConfig::Baseline {}, "baseline");
@@ -533,6 +578,13 @@ mod tests {
             min_data_in_leaf: 20,
             min_sum_hessian_in_leaf: 200.0,
             feature_fraction: 0.5,
+            lambda_l2: 0.0,
+            bagging_fraction: 1.0,
+            bagging_freq: 0,
+            extra_trees: false,
+            min_gain_to_split: 0.0,
+            max_depth: None,
+            objective: LightGbmObjective::L2,
             seed: 1,
         })
     )]
@@ -545,8 +597,38 @@ mod tests {
             min_data_in_leaf: 50,
             min_sum_hessian_in_leaf: 40.0,
             feature_fraction: 1.0,
+            lambda_l2: 0.0,
+            bagging_fraction: 1.0,
+            bagging_freq: 0,
+            extra_trees: false,
+            min_gain_to_split: 0.0,
+            max_depth: None,
+            objective: LightGbmObjective::L2,
             seed: 1,
         })
+    )]
+    #[case::lightgbm_setting_its_regularization_and_huber(
+        r#"learner = { kind = "lightgbm", min_sum_hessian_in_leaf = 50.0, lambda_l2 = 200.0, bagging_fraction = 0.8, bagging_freq = 1, extra_trees = true, min_gain_to_split = 0.5, max_depth = 3, objective = { huber = { alpha = 2.0 } } }"#,
+        LearnerConfig::LightGbm(LightGbmConfig {
+            num_iterations: 100,
+            learning_rate: 0.05,
+            num_leaves: 7,
+            min_data_in_leaf: 20,
+            min_sum_hessian_in_leaf: 50.0,
+            feature_fraction: 1.0,
+            lambda_l2: 200.0,
+            bagging_fraction: 0.8,
+            bagging_freq: 1,
+            extra_trees: true,
+            min_gain_to_split: 0.5,
+            max_depth: Some(3),
+            objective: LightGbmObjective::Huber { alpha: 2.0 },
+            seed: 1,
+        })
+    )]
+    #[case::lightgbm_at_l2(
+        r#"learner = { kind = "lightgbm", objective = "l2" }"#,
+        LearnerConfig::LightGbm(LightGbmConfig::builder().build())
     )]
     #[case::perpetual_with_defaults(
         r#"learner = { kind = "perpetual", memory_limit = 2.5 }"#,
@@ -555,7 +637,30 @@ mod tests {
             budget: 0.5,
             iteration_limit: None,
             seed: 1,
+            objective: PerpetualObjective::SquaredLoss,
         })
+    )]
+    #[case::perpetual_at_huber_loss(
+        r#"learner = { kind = "perpetual", memory_limit = 1.0, objective = { huber_loss = { delta = 2.0 } } }"#,
+        LearnerConfig::Perpetual(
+            PerpetualConfig::builder()
+                .memory_limit(1.0)
+                .objective(PerpetualObjective::HuberLoss { delta: 2.0 })
+                .build()
+        )
+    )]
+    #[case::perpetual_at_adaptive_huber_loss(
+        r#"learner = { kind = "perpetual", memory_limit = 1.0, objective = { adaptive_huber_loss = { quantile = 0.9 } } }"#,
+        LearnerConfig::Perpetual(
+            PerpetualConfig::builder()
+                .memory_limit(1.0)
+                .objective(PerpetualObjective::AdaptiveHuberLoss { quantile: 0.9 })
+                .build()
+        )
+    )]
+    #[case::perpetual_at_squared_loss(
+        r#"learner = { kind = "perpetual", memory_limit = 1.0, objective = "squared_loss" }"#,
+        LearnerConfig::Perpetual(PerpetualConfig::builder().memory_limit(1.0).build())
     )]
     fn a_learner_loads_from_toml_its_unset_settings_at_their_defaults(
         #[case] toml: &str,
@@ -572,6 +677,22 @@ mod tests {
     #[case::an_unknown_kind(r#"learner = { kind = "xgboost" }"#, "xgboost")]
     #[case::a_misspelt_setting(r#"learner = { kind = "lightgbm", num_leafs = 7 }"#, "num_leafs")]
     #[case::a_setting_of_the_baseline(r#"learner = { kind = "baseline", seed = 7 }"#, "seed")]
+    #[case::an_unknown_lightgbm_objective(
+        r#"learner = { kind = "lightgbm", objective = "quantile" }"#,
+        "quantile"
+    )]
+    #[case::a_huber_without_its_alpha(
+        r#"learner = { kind = "lightgbm", objective = { huber = {} } }"#,
+        "alpha"
+    )]
+    #[case::a_misspelt_huber_setting(
+        r#"learner = { kind = "lightgbm", objective = { huber = { alpha = 2.0, delta = 1.0 } } }"#,
+        "delta"
+    )]
+    #[case::a_lightgbm_objective_named_as_perpetual_names_it(
+        r#"learner = { kind = "perpetual", memory_limit = 1.0, objective = { huber = { alpha = 2.0 } } }"#,
+        "huber"
+    )]
     fn a_learner_is_rejected_at_load_naming_the_key_at_fault(
         #[case] toml: &str,
         #[case] key: &str,
