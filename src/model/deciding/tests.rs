@@ -376,7 +376,9 @@ fn a_side_expected_to_clear_its_margin_is_taken_with_its_expected_r_level_and_si
             expected_r: R::new(0.1),
             expected: Expected {
                 level: 0.1,
-                side_call: 0.0
+                side_call: 0.0,
+                level_z: 0.1,
+                side_call_z: 0.0,
             },
             meta_expected_r: None,
         })
@@ -458,9 +460,12 @@ fn pair_in_hand() -> Pair {
             level: Line {
                 alpha: 0.1,
                 beta: 0.5,
+                center: 0.0,
+                scale: 1.0,
             },
             side_call: CenteredSlope {
                 center: 0.0,
+                scale: 1.0,
                 beta: 1.5,
             },
         },
@@ -520,8 +525,17 @@ fn pair_calibrated_to(alpha: f64, beta: f64) -> Pair {
         level: in_hand(0.25),
         side_call: in_hand(-0.1),
         calibration: Ksplit {
-            level: Line { alpha, beta: 0.0 },
-            side_call: CenteredSlope { center: 0.0, beta },
+            level: Line {
+                alpha,
+                beta: 0.0,
+                center: 0.0,
+                scale: 1.0,
+            },
+            side_call: CenteredSlope {
+                center: 0.0,
+                scale: 1.0,
+                beta,
+            },
         },
     }
 }
@@ -564,6 +578,8 @@ fn a_one_sided_pair_in_hand_expects_its_level_line_and_no_side_call() {
             Line {
                 alpha: 0.25,
                 beta: 0.5,
+                center: 0.0,
+                scale: 1.0,
             },
             0.5,
         ),
@@ -585,6 +601,8 @@ fn a_one_sided_pair_in_hand_expects_its_level_line_and_no_side_call() {
             expected: Expected {
                 level: 0.5,
                 side_call: 0.0,
+                level_z: 0.5,
+                side_call_z: 0.0,
             },
         })
     );
@@ -654,7 +672,9 @@ fn a_meta_model_from_its_margin_takes_the_side_picked_at_the_primarys_expected_r
             R::new(0.1),
             Expected {
                 level: 0.1,
-                side_call: 0.0
+                side_call: 0.0,
+                level_z: 0.1,
+                side_call_z: 0.0,
             }
         )
     );
@@ -696,6 +716,7 @@ fn a_meta_of_slope_nought_expects_the_primarys_expected_r(
     };
     meta.manifest.calibration = Some(ModelCalibration::Centered(CenteredSlope {
         center: 0.3,
+        scale: 1.0,
         beta: 0.0,
     }));
     let mut models = published_with(root.path(), &config, primary, Some(meta));
@@ -747,24 +768,16 @@ fn lightgbm_meta() -> LevelConfig {
 }
 
 /// Fits a meta with at least 300 rows on each side of a split, where LightGBM's leaves need 200
-/// horizons by default. Its rows are the mid, the payoff, the side picked, an expected R and a
-/// level of nought, and a side call signed by the side from 0.2 to 0.8: it learns that a buy whose
-/// signed side call is 0.5 or more wins, and every other pick loses.
+/// horizons by default. Its rows are the mid, the payoff, the side picked, a signed side-call
+/// z-score from 0.2 to 0.8 and a level z-score of nought: it learns that a buy whose signed
+/// side-call z-score is 0.5 or more wins, and every other pick loses.
 fn learned_meta(config: &ModelConfig) -> StoredModel {
     let (mut rows, mut labels) = (vec![], vec![]);
 
     for side in [1.0, -1.0] {
         for hundredths in 20..80 {
             for _ in 0..10 {
-                rows.extend([
-                    0.7,
-                    0.03,
-                    0.23,
-                    side,
-                    0.0,
-                    f64::from(hundredths) / 100.0,
-                    0.0,
-                ]);
+                rows.extend([0.7, 0.03, 0.23, side, f64::from(hundredths) / 100.0, 0.0]);
                 labels.push(if side > 0.0 && hundredths >= 50 {
                     1.0
                 } else {
@@ -775,7 +788,7 @@ fn learned_meta(config: &ModelConfig) -> StoredModel {
     }
     let learner = &config.levels.meta.as_ref().unwrap().learner;
     let fitted = learner
-        .fit(&TrainingSet::new(7, rows, labels).unwrap())
+        .fit(&TrainingSet::new(6, rows, labels).unwrap())
         .unwrap();
     let mut meta = meta_baseline(&features(), config, 5);
     meta.manifest.learner = learner.clone();
@@ -840,6 +853,8 @@ fn predicting_nan(mut meta: StoredModel) -> StoredModel {
             expected: Expected {
                 level: 0.0,
                 side_call: 0.6,
+                level_z: 0.0,
+                side_call_z: 0.6,
             },
         },
     );

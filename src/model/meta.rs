@@ -4,8 +4,8 @@
 //! `deciding` picks the side by each side's calibrated expected R from the primary's pair
 //! (`store::Pair::expect`, `payoff::pick`). The meta decides only when a side is picked. Its
 //! input is the features it reads (`features::LevelFeatures`), then the picked side's payoff
-//! features, then the side picked, its calibrated expected R, the calibrated side call signed by
-//! the side and the decision's calibrated level (`PICKED_FEATURES`).
+//! features, then the side picked, the standardized side call signed by the side and the
+//! standardized level (`PICKED_FEATURES`).
 //!
 //! The meta learns, as a regression, the residual of the realized net R of the trade on the side
 //! picked over the primary's `E'` of it. That R is the trade's net P&L over its unit. The meta
@@ -104,6 +104,8 @@ mod tests {
             expected: Expected {
                 level: 0.4,
                 side_call: 0.0,
+                level_z: 0.0,
+                side_call_z: 0.0,
             },
         }
     }

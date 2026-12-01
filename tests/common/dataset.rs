@@ -530,6 +530,7 @@ pub(crate) fn missing() -> FeatureSetBuilder {
 /// `E'` plus it.
 pub(crate) const CALIBRATION: CenteredSlope = CenteredSlope {
     center: 0.1,
+    scale: 1.0,
     beta: 0.5,
 };
 
@@ -542,6 +543,8 @@ pub(crate) fn r(tenths: usize) -> f64 {
 pub(crate) const AS_PREDICTED: Line = Line {
     alpha: 0.0,
     beta: 1.0,
+    center: 0.0,
+    scale: 1.0,
 };
 
 /// The model set of a one-sided primary, its model `primary`, and `meta` if any.

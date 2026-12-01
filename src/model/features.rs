@@ -85,7 +85,7 @@
 //!   payoff features, then the long's less the short's (`LevelFeatures::pair_names`,
 //!   `LevelFeatures::pair_row`).
 //! - A filtering meta model reads them, then the picked side's payoff features, then the side
-//!   picked, its expected R, the side call signed by it and the decision's level
+//!   picked, the side call's z-score signed by it and the level's z-score
 //!   (`LevelFeatures::meta_names`, `LevelFeatures::meta_row`).
 //!
 //! The set does not know the model's levels. The blueprint refuses a feature of the meta alone in
@@ -160,6 +160,7 @@ use nautilus_model::{
 use sha2::{Digest, Sha256};
 
 use super::{
+    calibration::Expected,
     config::Level,
     deciding::Picked,
     targets::{BracketWidth, PerSide, Side},
@@ -183,31 +184,29 @@ pub use last_value::{LastValue, LastValueArgs, ReadCustom};
 pub use tick_rule::TickRule;
 
 /// The names of the last values of a filtering meta model's rows (`picked_values`).
-pub const PICKED_FEATURES: [&str; 4] = ["picked_side", "expected_r", "signed_side_call", "level"];
+pub const PICKED_FEATURES: [&str; 3] = ["picked_side", "signed_side_call_z", "level_z"];
 
-/// The values of `PICKED_FEATURES` for `picked`, of side `s`, 1 a buy and -1 a sell, level `C'`
-/// and side call `D'`: `s`, its expected R `C' + s D'/2`, `s D'` and `C'`.
+/// The values of `PICKED_FEATURES` for `picked`, of side `s`, 1 a buy and -1 a sell, and the
+/// primary's standardized signals: `s`, the side call's z-score signed by `s` (`s * side_call_z`),
+/// and the level's z-score (`level_z`).
 ///
-/// `D'` is positive where the long is favored, so `s D'` is positive where the side picked is: a
-/// tree reads the conviction and the trade's expected R at a threshold each, where `D'` alone
-/// would need a split on the side first. A one-sided primary has `D' = 0`, so `s D' = 0` and the
-/// expected R is `C'`.
-fn picked_values(picked: Picked) -> [f64; 4] {
+/// The primary's signals are standardized on each primary's own calibration window rather than
+/// multiplied by its shrunk calibration slope `beta`, so a meta trained on an out-of-fold primary
+/// and evaluated beside a freshly refit primary sees the same feature scale across retrains.
+/// `side_call_z` is positive where the long is favored, so `s * side_call_z` is positive where the
+/// side picked is. A one-sided primary has `side_call_z = 0` and carries its conviction in
+/// `level_z`.
+fn picked_values(picked: Picked) -> [f64; 3] {
     let side = match picked.side {
         Side::Long => 1.0,
         Side::Short => -1.0,
     };
-    let Picked {
-        expected_r,
-        expected,
+    let Expected {
+        level_z,
+        side_call_z,
         ..
-    } = picked;
-    [
-        side,
-        expected_r.as_f64(),
-        side * expected.side_call,
-        expected.level,
-    ]
+    } = picked.expected;
+    [side, side * side_call_z, level_z]
 }
 
 /// The features one model level reads (`FeatureSet::level`): those of both levels and its own, in

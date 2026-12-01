@@ -1950,23 +1950,23 @@ fn a_filtering_metas_names_are_its_levels_features_then_the_payoffs_then_the_pic
                 "QuoteTick of GBP/USD.SIM:last"
             ][..],
             &payoff_names.iter().map(String::as_str).collect::<Vec<_>>(),
-            &["picked_side", "expected_r", "signed_side_call", "level"],
+            &["picked_side", "signed_side_call_z", "level_z"],
         ]
         .concat()
     );
 }
 
-/// A pick of level `C' = 0.25`. Two-sided, the side call is `D' = 0.5` towards the long, or
-/// `-0.5` towards the short, and the side picked expects `0.25 + 0.5 / 2 = 0.5`; one-sided, `D' =
-/// 0` and it expects `C'`.
+/// A pick of standardized level `level_z = 0.25`. Two-sided, `side_call_z` is `1.5` towards the
+/// long or `-1.5` towards the short, so `signed_side_call_z` is `1.5` for either side; one-sided,
+/// `side_call_z = 0`.
 #[rstest]
-#[case::a_long(Side::Long, 0.5, 0.5, &[1.5, 2.0, 0.125, 0.25], &[1.0, 0.5, 0.5, 0.25])]
-#[case::a_short(Side::Short, -0.5, 0.5, &[1.25, 2.5, 0.125, 0.5], &[-1.0, 0.5, 0.5, 0.25])]
-#[case::a_one_sided_long(Side::Long, 0.0, 0.25, &[1.5, 2.0, 0.125, 0.25], &[1.0, 0.25, 0.0, 0.25])]
-#[case::a_one_sided_short(Side::Short, 0.0, 0.25, &[1.25, 2.5, 0.125, 0.5], &[-1.0, 0.25, 0.0, 0.25])]
+#[case::a_long(Side::Long, 1.5, 0.5, &[1.5, 2.0, 0.125, 0.25], &[1.0, 1.5, 0.25])]
+#[case::a_short(Side::Short, -1.5, 0.5, &[1.25, 2.5, 0.125, 0.5], &[-1.0, 1.5, 0.25])]
+#[case::a_one_sided_long(Side::Long, 0.0, 0.25, &[1.5, 2.0, 0.125, 0.25], &[1.0, 0.0, 0.25])]
+#[case::a_one_sided_short(Side::Short, 0.0, 0.25, &[1.25, 2.5, 0.125, 0.5], &[-1.0, 0.0, 0.25])]
 fn a_filtering_metas_row_is_its_features_the_picked_sides_payoff_and_its_signed_expectations(
     #[case] side: Side,
-    #[case] side_call: f64,
+    #[case] side_call_z: f64,
     #[case] expected_r: f64,
     #[case] payoff: &[f64],
     #[case] picked_values: &[f64],
@@ -1977,7 +1977,9 @@ fn a_filtering_metas_row_is_its_features_the_picked_sides_payoff_and_its_signed_
         expected_r: R::new(expected_r),
         expected: Expected {
             level: 0.25,
-            side_call,
+            side_call: 0.5,
+            level_z: 0.25,
+            side_call_z,
         },
     };
     let payoffs = PerSide {

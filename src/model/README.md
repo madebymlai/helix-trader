@@ -385,11 +385,10 @@ A train at `t` with a meta of window `Wm` fits an out-of-fold pair: the primary'
 A meta's row holds its level's features (see [Features and data](#features-and-data)), the picked side's target payoff features in the target's payoff names and order, then the picked features:
 
 - `picked_side`, `s`: 1 for a buy and -1 for a sell.
-- `expected_r`: the pick's calibrated expected R, `E' = C' + s D'/2`.
-- `signed_side_call`: `s D'`.
-- `level`: `C'`.
+- `signed_side_call_z`: `s * side_call_z`, the primary side-call model's standardized signal signed by `s`.
+- `level_z`: the primary level model's standardized signal.
 
-`D'` favors the long when positive, so `s D'` favors the side picked when positive. A shallow tree then reads the pick's expectation and conviction at a threshold each, where `D'` alone would need a split on the side first to mean either. A one-sided primary has `D' = 0`, so its picks have a `signed_side_call` of 0 and an `expected_r` of `C'`. The decision, the train's meta replay and walk-forward scoring build this row through one function (`LevelFeatures::meta_row`, see [`features.rs`](features.rs)).
+Each standardized signal is `(x - center) / scale` over that primary's calibration window (0 when its slope shrank to 0 or its predictions did not vary), rather than the `beta`-scaled `C'` or `D'`. Because the meta regresses the residual `Y - E'` and adds it to `E'` outside the meta, standardizing removes the scale jump between the out-of-fold primary (`t−Wm`) and the freshly refit primary (`t`) when one draws a tiny calibration slope. `side_call_z` favors the long when positive, so `s * side_call_z` favors the side picked when positive; a one-sided primary has `side_call_z = 0` and carries its conviction in `level_z`. The decision, the train's meta replay and walk-forward scoring build this row through one function (`LevelFeatures::meta_row`, see [`features.rs`](features.rs)).
 
 #### The residual target
 

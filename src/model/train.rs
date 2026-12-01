@@ -570,6 +570,8 @@ impl Training {
                         refit.out_of_fold.iter().map(|&prediction| Expected {
                             level: line.apply(prediction),
                             side_call: 0.0,
+                            level_z: line.z(prediction),
+                            side_call_z: 0.0,
                         }),
                         margins,
                     ),
@@ -656,7 +658,7 @@ impl Fitting {
         let ([refit], window) = self.cross_fit(spans, [labeled], reached)?;
         let line = Line::fit(&refit.out_of_fold, labeled.labels, &window)
             .context("calibrating on the out-of-fold predictions")?;
-        finite(line, &[line.alpha, line.beta])?;
+        finite(line, &[line.alpha, line.beta, line.center, line.scale])?;
         Ok((refit, line))
     }
 
@@ -679,7 +681,7 @@ impl Fitting {
         let ([mut refit], window) = self.cross_fit(spans, [labeled], reached)?;
         let slope = CenteredSlope::fit(&refit.out_of_fold, labeled.labels, &window)
             .context("calibrating on the out-of-fold predictions")?;
-        finite(slope, &[slope.center, slope.beta])?;
+        finite(slope, &[slope.center, slope.beta, slope.scale])?;
         let rows: Vec<usize> = (0..spans.len()).collect();
         refit.baseline = self.baseline(
             &Labeled {
@@ -719,7 +721,15 @@ impl Fitting {
         let Ksplit { level, side_call } = calibration;
         finite(
             calibration,
-            &[level.alpha, level.beta, side_call.center, side_call.beta],
+            &[
+                level.alpha,
+                level.beta,
+                level.center,
+                level.scale,
+                side_call.center,
+                side_call.beta,
+                side_call.scale,
+            ],
         )?;
         Ok((level_fit, side_call_fit, calibration))
     }
@@ -2589,6 +2599,8 @@ mod tests {
     const META_LINE: Line = Line {
         alpha: -23.0,
         beta: 50.0,
+        center: 0.465,
+        scale: 0.025,
     };
 
     /// The meta's centered slope, on the 7th's shorts: their R, `50 mid_0 - 23`, less the
@@ -2597,6 +2609,7 @@ mod tests {
     /// -1.7 at 0.44, of mean -0.575.
     const META_SLOPE: CenteredSlope = CenteredSlope {
         center: 0.465,
+        scale: 0.025,
         beta: 45.0,
     };
 
@@ -2637,7 +2650,7 @@ mod tests {
             [
                 &["mid_0"][..],
                 &PAYOFF,
-                &["picked_side", "expected_r", "signed_side_call", "level"]
+                &["picked_side", "signed_side_call_z", "level_z"]
             ]
             .concat()
         );
@@ -2646,6 +2659,7 @@ mod tests {
             panic!("{:?}", meta.manifest.calibration);
         };
         close(slope.center, META_SLOPE.center);
+        close(slope.scale, META_SLOPE.scale);
         close(slope.beta, META_SLOPE.beta);
         let probes: Vec<(&Vec<f64>, f64)> = meta
             .manifest
@@ -2654,23 +2668,19 @@ mod tests {
             .map(|p| (&p.row, p.prediction))
             .collect();
         let short_payoff = [1.3, 1.2, 0.05, 0.08];
+        let oof_scale = 0.0496_f64.sqrt();
         assert_eq!(probes.len(), 4, "{probes:?}");
-        for ((row, prediction), (mid, level)) in
-            probes
-                .into_iter()
-                .zip([(0.49, 0.95), (0.44, 0.7), (0.44, 0.7), (0.49, 0.95)])
-        {
+        for ((row, prediction), mid) in probes.into_iter().zip([0.49, 0.44, 0.44, 0.49]) {
             assert_eq!(
-                (row[0], &row[1..5], row[5], row[7], prediction),
+                (row[0], &row[1..5], row[5], row[6], prediction),
                 (mid, &short_payoff[..], -1.0, 0.0, mid)
             );
-            close(row[6], level);
-            close(row[8], level);
+            close(row[7], (mid - 0.42) / oof_scale);
         }
         let model = LearnerConfig::Fake {}.load(&meta.model).unwrap();
         close(
             model
-                .predict(&[f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.6, 0.0, 0.6])
+                .predict(&[f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.0, 0.6])
                 .unwrap(),
             -0.575,
         );
@@ -2812,7 +2822,7 @@ mod tests {
             [
                 &["mid_0", "mid_1"][..],
                 &PAYOFF,
-                &["picked_side", "expected_r", "signed_side_call", "level"]
+                &["picked_side", "signed_side_call_z", "level_z"]
             ]
             .concat()
         );
@@ -2829,7 +2839,7 @@ mod tests {
                 [0.49, 9.0, -1.0]
             ]
         );
-        assert!(probe_rows(&meta).iter().all(|row| row.len() == 10));
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 9));
     }
 
     #[rstest]
@@ -2849,7 +2859,7 @@ mod tests {
             [
                 &["mid_0"][..],
                 &PAYOFF,
-                &["picked_side", "expected_r", "signed_side_call", "level"]
+                &["picked_side", "signed_side_call_z", "level_z"]
             ]
             .concat()
         );
@@ -2861,7 +2871,7 @@ mod tests {
             probes,
             [[0.49, -1.0], [0.44, -1.0], [0.44, -1.0], [0.49, -1.0]]
         );
-        assert!(probe_rows(&meta).iter().all(|row| row.len() == 9));
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 8));
     }
 
     /// The baseline is the mean R of the 7th's shorts, 0.25, not the mean of their residual over
@@ -3079,18 +3089,14 @@ mod tests {
         let meta = meta_of_the_eighth(&models);
         let probes: Vec<&Vec<f64>> = meta.manifest.probes.iter().map(|p| &p.row).collect();
         let long_payoff = [1.4, 1.1, 0.05, 0.07];
+        let oof_scale = 0.0496_f64.sqrt();
         assert_eq!(probes.len(), 4, "{probes:?}");
-        for (row, (mid, level)) in
-            probes
-                .into_iter()
-                .zip([(0.49, 0.95), (0.44, 0.7), (0.44, 0.7), (0.49, 0.95)])
-        {
+        for (row, mid) in probes.into_iter().zip([0.49, 0.44, 0.44, 0.49]) {
             assert_eq!(
-                (row[0], &row[1..5], row[5], row[7]),
+                (row[0], &row[1..5], row[5], row[6]),
                 (mid, &long_payoff[..], 1.0, 0.0)
             );
-            close(row[6], level);
-            close(row[8], level);
+            close(row[7], (mid - 0.42) / oof_scale);
         }
     }
 
@@ -3116,7 +3122,7 @@ mod tests {
         .map(|(time, p)| {
             (
                 DatasetRow::of(&row_of(time, vec![p], (true, true), hour())),
-                vec![p, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0, 0.65],
+                vec![p, 1.3, 1.2, 0.05, 0.08, -1.0, 0.0, 0.65],
             )
         })
         .collect();

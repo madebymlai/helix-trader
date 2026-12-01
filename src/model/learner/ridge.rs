@@ -3,7 +3,7 @@
 //!
 //! Each feature is standardized to the weighted mean and population standard deviation of its
 //! values present in the set. A missing value (NaN) sits at the mean, and a feature of one value
-//! or none present has no slope: neither moves a prediction. The loss is averaged over the set's
+//! (within floating-point rounding noise) or none present has no slope: neither moves a prediction. The loss is averaged over the set's
 //! total weight, so the penalty `lambda` weighs alike whatever the count of rows or of independent
 //! horizons; the intercept is not penalized.
 //!
@@ -216,9 +216,14 @@ impl Standardized {
     }
 }
 
+/// A column whose standard deviation is at most this share of its mean's magnitude holds only
+/// floating-point rounding noise and is dropped as constant (`moments`).
+const ROUNDING_NOISE: f64 = 1e-12;
+
 /// The weighted mean and population standard deviation of a column over its present values, the
 /// deviations summed about the mean, or noughts for a column of no value present. A column of one
-/// value has its value as its mean and no deviation, whatever the rounding of a weighted sum.
+/// value, or varying only within `ROUNDING_NOISE` of its mean, has no deviation, whatever the
+/// rounding of a weighted sum.
 fn moments(set: &TrainingSet, column: usize) -> (f64, f64) {
     let present: Vec<(f64, f64)> = set
         .rows()
@@ -244,7 +249,11 @@ fn moments(set: &TrainingSet, column: usize) -> (f64, f64) {
         .map(|(value, weight)| weight * (value - mean).powi(2))
         .sum::<f64>()
         / total;
-    (mean, variance.sqrt())
+    let scale = variance.sqrt();
+    if scale <= ROUNDING_NOISE * mean.abs() {
+        return (mean, 0.0);
+    }
+    (mean, scale)
 }
 
 /// Adds a row's weighted outer product to the upper triangle of `gram` and its weighted `target`
@@ -853,5 +862,37 @@ mod tests {
             .unwrap_err();
 
         assert!(format!("{err:#}").contains(fault), "{err:#}");
+    }
+
+    /// A column varying only by IEEE-754 rounding noise around its mean (`-0.03 ± 5e-16`) is
+    /// treated as constant so out-of-sample drift never extrapolates by `1e10`, while a zero-mean
+    /// feature at tiny magnitude (`±1e-100`) keeps its line.
+    #[rstest]
+    #[case::l2(ridge(1.0))]
+    #[case::huber(LearnerConfig::Ridge(huber_config(1.0, 2.0)))]
+    fn a_feature_varying_only_by_rounding_noise_is_dropped(#[case] learner: LearnerConfig) {
+        let features = vec![
+            -0.03,
+            -1e-100,
+            -0.03 + 5e-16,
+            1e-100,
+            -0.03,
+            -1e-100,
+            -0.03 + 5e-16,
+            1e-100,
+        ];
+        let labels = vec![-1.0, 1.0, -1.0, 1.0];
+        let model = learner
+            .fit(&TrainingSet::new(2, features, labels).unwrap())
+            .unwrap();
+
+        let at_mean = model.predict(&[-0.03, 0.0]).unwrap();
+        let moved_const = model.predict(&[-0.02, 0.0]).unwrap();
+        let moved_tiny = model.predict(&[-0.03, 1e-100]).unwrap();
+        assert!(
+            (moved_const - at_mean).abs() < 1e-12,
+            "{moved_const} != {at_mean}"
+        );
+        assert!(moved_tiny > at_mean + 0.2, "{moved_tiny} <= {at_mean}");
     }
 }

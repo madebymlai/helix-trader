@@ -40,6 +40,10 @@ const FULL_LEVERAGE: f64 = 1.0 - 1e-12;
 /// Residuals of at most this share of the variance of R are a fit with no noise.
 const NOISELESS: f64 = 1e-30;
 
+/// Predictions whose standard deviation is at most this share of their mean's magnitude hold only
+/// floating-point rounding noise and fit no slope.
+const ROUNDING_NOISE: f64 = 1e-12;
+
 /// The quadrature drops the part of `[0, 1]` where the Horseshoe's exponential factor is below
 /// `e^-30` of its largest, `t^2 (1 - s^2) / 2 > 30`.
 const TAIL: f64 = 60.0;
@@ -64,11 +68,17 @@ const GAUSS_LEGENDRE: [(f64, f64); 12] = [
     (0.995_187_219_997_021_3, 0.012_341_229_799_988_69),
 ];
 
-/// A line, `alpha + beta x`.
+/// A line, `alpha + beta x`, with the mean and population standard deviation of the predictions it
+/// was fitted on (`z`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Line {
     pub alpha: f64,
     pub beta: f64,
+    /// The mean of the predictions it was fitted on.
+    pub center: f64,
+    /// The population standard deviation of the predictions it was fitted on, or nought where they
+    /// never vary past floating-point rounding.
+    pub scale: f64,
 }
 
 impl Line {
@@ -79,10 +89,12 @@ impl Line {
     ///
     /// Returns an error if there is no row, or the slices and `spans` differ in length.
     pub fn fit(predictions: &[f64], realized: &[f64], spans: &Spans) -> anyhow::Result<Self> {
-        let (x_mean, beta, y_mean) = fit_rows(predictions, realized, spans)?;
+        let (center, scale, beta, y_mean) = fit_rows(predictions, realized, spans)?;
         Ok(Self {
-            alpha: beta.mul_add(-x_mean, y_mean),
+            alpha: beta.mul_add(-center, y_mean),
             beta,
+            center,
+            scale,
         })
     }
 
@@ -91,15 +103,30 @@ impl Line {
     pub fn apply(&self, x: f64) -> f64 {
         self.beta.mul_add(x, self.alpha)
     }
+
+    /// The prediction `x` standardized on its calibration window, `(x - center) / scale`, or
+    /// nought where the slope or spread is nought.
+    #[must_use]
+    pub fn z(&self, x: f64) -> f64 {
+        if self.beta > 0.0 && self.scale > 0.0 {
+            (x - self.center) / self.scale
+        } else {
+            0.0
+        }
+    }
 }
 
-/// A slope through the mean of its predictions, `beta (x - center)`.
+/// A slope through the mean of its predictions, `beta (x - center)`, with their population
+/// standard deviation (`z`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CenteredSlope {
     /// The mean of the predictions it was fitted on.
     pub center: f64,
     /// The shrunk slope, at least nought.
     pub beta: f64,
+    /// The population standard deviation of the predictions it was fitted on, or nought where they
+    /// never vary past floating-point rounding.
+    pub scale: f64,
 }
 
 impl CenteredSlope {
@@ -110,14 +137,29 @@ impl CenteredSlope {
     ///
     /// Returns an error if there is no row, or the slices and `spans` differ in length.
     pub fn fit(predictions: &[f64], realized: &[f64], spans: &Spans) -> anyhow::Result<Self> {
-        let (center, beta, _) = fit_rows(predictions, realized, spans)?;
-        Ok(Self { center, beta })
+        let (center, scale, beta, _) = fit_rows(predictions, realized, spans)?;
+        Ok(Self {
+            center,
+            beta,
+            scale,
+        })
     }
 
     /// The slope at `x`.
     #[must_use]
     pub fn apply(&self, x: f64) -> f64 {
         self.beta * (x - self.center)
+    }
+
+    /// The prediction `x` standardized on its calibration window, `(x - center) / scale`, or
+    /// nought where the slope or spread is nought.
+    #[must_use]
+    pub fn z(&self, x: f64) -> f64 {
+        if self.beta > 0.0 && self.scale > 0.0 {
+            (x - self.center) / self.scale
+        } else {
+            0.0
+        }
     }
 }
 
@@ -131,11 +173,14 @@ pub struct Ksplit {
     pub side_call: CenteredSlope,
 }
 
-/// A decision's calibrated level `C'` and side call `D'`.
+/// A decision's calibrated level `C'` and side call `D'`, beside their standardized raw signals
+/// (`level_z`, `side_call_z`) on their calibration window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Expected {
     pub level: f64,
     pub side_call: f64,
+    pub level_z: f64,
+    pub side_call_z: f64,
 }
 
 impl Expected {
@@ -157,6 +202,8 @@ impl Ksplit {
         Expected {
             level: self.level.apply(level),
             side_call: self.side_call.apply(side_call),
+            level_z: self.level.z(level),
+            side_call_z: self.side_call.z(side_call),
         }
     }
 }
@@ -170,7 +217,7 @@ fn fit_rows(
     predictions: &[f64],
     realized: &[f64],
     spans: &Spans,
-) -> anyhow::Result<(f64, f64, f64)> {
+) -> anyhow::Result<(f64, f64, f64, f64)> {
     let rows = predictions.len();
     anyhow::ensure!(rows > 0, "no row to calibrate on");
     anyhow::ensure!(
@@ -182,11 +229,12 @@ fn fit_rows(
     Ok(fit_shrunk_slope(predictions, realized, spans))
 }
 
-/// Returns the means of `x` and `y` and the least-squares slope of `y` on `x`, shrunk by its
-/// t-statistic, as `(x mean, slope, y mean)`. Row `i` spans `spans`' span `i`.
+/// Returns the mean and population standard deviation of `x`, the least-squares slope of `y` on
+/// `x` shrunk by its t-statistic, and the mean of `y`, as `(x mean, x scale, slope, y mean)`. Row
+/// `i` spans `spans`' span `i`.
 ///
 /// The slope is nought where it is not positive or cannot be judged:
-/// - An `x` that never varies, to the bit.
+/// - An `x` that never varies, to the bit or within `ROUNDING_NOISE` of its mean.
 /// - A covariance not above nought, or a sum or the shrunk slope that is not finite.
 /// - A row of full leverage, which fits its own residual, as each of two rows does.
 /// - Spans overlapping so much that they count two rows or fewer (`EffectiveCount`).
@@ -197,13 +245,27 @@ fn fit_rows(
 /// parameters, keeping the relative meat `meat / S_xy^2` invariant across scales. Its weight is
 /// the Horseshoe's at `t^2 = (N_eff - 2) / (N_eff * meat_rel)`, or 1 for residuals of nought.
 #[allow(clippy::many_single_char_names, reason = "the estimator's own symbols")]
-fn fit_shrunk_slope(x: &[f64], y: &[f64], spans: &Spans) -> (f64, f64, f64) {
+fn fit_shrunk_slope(x: &[f64], y: &[f64], spans: &Spans) -> (f64, f64, f64, f64) {
     let (x_mean, y_mean) = (mean(x.iter().copied()), mean(y.iter().copied()));
-    let none = (x_mean, 0.0, y_mean);
+    let constant = (x_mean, 0.0, 0.0, y_mean);
     if !varies(x.iter().copied()) {
-        return none;
+        return constant;
     }
+    #[allow(clippy::cast_precision_loss, reason = "a count of rows")]
+    let n = x.len() as f64;
     let x: Vec<f64> = x.iter().map(|x| x - x_mean).collect();
+    let x_max = x.iter().fold(0.0_f64, |largest, x| largest.max(x.abs()));
+    let x_scale = if x_max > 0.0 {
+        let sum_sq: f64 = x.iter().map(|x| (x / x_max).powi(2)).sum();
+        x_max * (sum_sq / n).sqrt()
+    } else {
+        0.0
+    };
+
+    if !x_scale.is_finite() || x_scale <= ROUNDING_NOISE * x_mean.abs() {
+        return constant;
+    }
+    let none = (x_mean, x_scale, 0.0, y_mean);
     let y: Vec<f64> = y.iter().map(|y| y - y_mean).collect();
     let s_xx: f64 = x.iter().map(|x| x * x).sum();
     let s_xy: f64 = x.iter().zip(&y).map(|(x, y)| x * y).sum();
@@ -211,8 +273,6 @@ fn fit_shrunk_slope(x: &[f64], y: &[f64], spans: &Spans) -> (f64, f64, f64) {
         return none;
     }
     let ols = s_xy / s_xx;
-    #[allow(clippy::cast_precision_loss, reason = "a count of rows")]
-    let n = x.len() as f64;
     let e: Vec<f64> = x.iter().zip(&y).map(|(x, y)| ols.mul_add(-x, *y)).collect();
     let h: Vec<f64> = x.iter().map(|x| x * x / s_xx + n.recip()).collect();
     if h.iter().any(|&h| h >= FULL_LEVERAGE) {
@@ -248,7 +308,7 @@ fn fit_shrunk_slope(x: &[f64], y: &[f64], spans: &Spans) -> (f64, f64, f64) {
     if !beta.is_finite() {
         return none;
     }
-    (x_mean, beta, y_mean)
+    (x_mean, x_scale, beta, y_mean)
 }
 
 /// The Horseshoe's posterior share of a slope of t-statistic `t^2`, at global scale `tau = 2`
@@ -614,15 +674,16 @@ mod tests {
     /// 0.1's does over 24, 30, 37 and 50 rows, whose mean R is `(i mod 3 + 0.4) / 2` over the
     /// rows. Two rows fit none however they vary.
     #[rstest]
-    #[case::never_varying_over_24_rows(never_varying(24), 0.7, 0.0)]
-    #[case::never_varying_over_30_rows(never_varying(30), 0.7, 0.0)]
-    #[case::never_varying_over_37_rows(never_varying(37), (36.0 / 37.0 + 0.4) / 2.0, 0.0)]
-    #[case::never_varying_over_50_rows(never_varying(50), 0.69, 0.0)]
-    #[case::two_rows(two_rows(), 0.55, 0.25)]
+    #[case::never_varying_over_24_rows(never_varying(24), 0.7, 0.0, 0.0)]
+    #[case::never_varying_over_30_rows(never_varying(30), 0.7, 0.0, 0.0)]
+    #[case::never_varying_over_37_rows(never_varying(37), (36.0 / 37.0 + 0.4) / 2.0, 0.0, 0.0)]
+    #[case::never_varying_over_50_rows(never_varying(50), 0.69, 0.0, 0.0)]
+    #[case::two_rows(two_rows(), 0.55, 0.25, 0.25)]
     fn predictions_that_never_vary_or_two_rows_fit_no_slope(
         #[case] rows: PairRows,
         #[case] mean_r: f64,
         #[case] center: f64,
+        #[case] scale: f64,
     ) {
         let spans = disjoint(rows.cs.len());
 
@@ -631,7 +692,72 @@ mod tests {
 
         assert_eq!(level.beta, 0.0);
         near(level.alpha, mean_r);
-        assert_eq!(side_call, CenteredSlope { center, beta: 0.0 });
+        assert_eq!(level.z(rows.cs[0]), 0.0);
+        assert_eq!(
+            side_call,
+            CenteredSlope {
+                center,
+                scale,
+                beta: 0.0,
+            }
+        );
+        assert_eq!(side_call.z(rows.ds[0]), 0.0);
+    }
+
+    /// Standardizing a prediction against its calibration window's mean and standard deviation is
+    /// invariant to rescaling the raw predictions, and returns nought when the calibration shrank
+    /// its slope to nought or saw no variation.
+    #[rstest]
+    fn z_is_invariant_to_prediction_scale_and_nought_when_slope_is_nought() {
+        let (xs, ys) = noisy_line(2.0);
+        let scaled_xs: Vec<f64> = xs.iter().map(|x| x * 100.0 + 7.0).collect();
+        let spans = disjoint(xs.len());
+
+        let line = Line::fit(&xs, &ys, &spans).unwrap();
+        let scaled_line = Line::fit(&scaled_xs, &ys, &spans).unwrap();
+        let slope = CenteredSlope::fit(&xs, &ys, &spans).unwrap();
+        let scaled_slope = CenteredSlope::fit(&scaled_xs, &ys, &spans).unwrap();
+        let flat_line = Line {
+            alpha: 0.2,
+            beta: 0.0,
+            center: 1.0,
+            scale: 0.5,
+        };
+        let zero_scale_slope = CenteredSlope {
+            center: 1.0,
+            scale: 0.0,
+            beta: 1.0,
+        };
+
+        assert!(line.beta > 0.0);
+        assert!(slope.beta > 0.0);
+        near(line.z(3.0), scaled_line.z(307.0));
+        near(slope.z(3.0), scaled_slope.z(307.0));
+        assert_eq!(flat_line.z(3.0), 0.0);
+        assert_eq!(zero_scale_slope.z(3.0), 0.0);
+    }
+
+    /// A prediction varying only by IEEE-754 rounding noise around a nonzero level fits no slope
+    /// and yields z-score nought.
+    #[rstest]
+    fn predictions_varying_only_by_rounding_noise_fit_no_slope() {
+        let xs: Vec<f64> = (0..40)
+            .map(|i| -0.03 + if i % 2 == 0 { 1e-16 } else { -1e-16 })
+            .collect();
+        let ys: Vec<f64> = (0..40)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let spans = disjoint(xs.len());
+
+        let line = Line::fit(&xs, &ys, &spans).unwrap();
+        let slope = CenteredSlope::fit(&xs, &ys, &spans).unwrap();
+
+        assert_eq!(line.beta, 0.0);
+        assert_eq!(line.scale, 0.0);
+        assert_eq!(line.z(-0.03), 0.0);
+        assert_eq!(slope.beta, 0.0);
+        assert_eq!(slope.scale, 0.0);
+        assert_eq!(slope.z(-0.03), 0.0);
     }
 
     /// A trend over the window moves every long's R by `drift` and every short's by `-drift`, and
