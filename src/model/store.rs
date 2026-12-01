@@ -1933,10 +1933,6 @@ mod tests {
         perpetual(PerpetualObjective::SquaredLoss),
         perpetual(PerpetualObjective::HuberLoss { delta: 2.0 })
     )]
-    #[case::perpetual_adaptive_huber_loss(
-        perpetual(PerpetualObjective::HuberLoss { delta: 0.9 }),
-        perpetual(PerpetualObjective::AdaptiveHuberLoss { quantile: 0.9 })
-    )]
     fn a_learner_setting_its_regularization_or_objective_keys_another_store(
         #[case] learner: LearnerConfig,
         #[case] other: LearnerConfig,

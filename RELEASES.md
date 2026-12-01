@@ -30,7 +30,7 @@ Released on TBD (UTC).
 - Added `LevelFeatures::pair_names` and `pair_row`: a two-sided primary's row of its features, then `mean_<p>` and `diff_<p>` of the sides' payoffs
 - Added `"any"` as a side's margin in `[model.primary]`'s per-side `margin` (`SideMargin::Any`), which any finite expected R clears
 - Added LightGBM's `lambda_l2`, `bagging_fraction`, `bagging_freq`, `extra_trees`, `min_gain_to_split` and `max_depth`, each off by default
-- Added an opt-in Huber `objective` to LightGBM (`huber`) and PerpetualBooster (`huber_loss`, `adaptive_huber_loss`); squared loss stays the default
+- Added an opt-in Huber `objective` to LightGBM (`huber`) and PerpetualBooster (`huber_loss`); squared loss stays the default
 - Added load-time checks of PerpetualBooster's `memory_limit`, `budget` and `objective`, refused under the level's `learner`
 - Added an average bag's rows and horizons to the LightGBM warnings of a level that cannot split, while it bags
 

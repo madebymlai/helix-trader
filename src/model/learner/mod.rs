@@ -504,16 +504,6 @@ mod tests {
         ),
         "PerpetualBooster"
     );
-    contract!(
-        perpetual_adaptive_huber,
-        LearnerConfig::Perpetual(
-            PerpetualConfig::builder()
-                .memory_limit(1.0)
-                .objective(PerpetualObjective::AdaptiveHuberLoss { quantile: 0.9 })
-                .build()
-        ),
-        "PerpetualBooster"
-    );
     contract!(baseline, LearnerConfig::Baseline {}, "baseline");
     contract!(fake, LearnerConfig::Fake {}, "fake");
 
@@ -646,15 +636,6 @@ mod tests {
             PerpetualConfig::builder()
                 .memory_limit(1.0)
                 .objective(PerpetualObjective::HuberLoss { delta: 2.0 })
-                .build()
-        )
-    )]
-    #[case::perpetual_at_adaptive_huber_loss(
-        r#"learner = { kind = "perpetual", memory_limit = 1.0, objective = { adaptive_huber_loss = { quantile = 0.9 } } }"#,
-        LearnerConfig::Perpetual(
-            PerpetualConfig::builder()
-                .memory_limit(1.0)
-                .objective(PerpetualObjective::AdaptiveHuberLoss { quantile: 0.9 })
                 .build()
         )
     )]

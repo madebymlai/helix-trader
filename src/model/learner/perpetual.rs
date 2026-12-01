@@ -54,12 +54,6 @@ pub enum PerpetualObjective {
         /// above nought.
         delta: f64,
     },
-    /// Huber's loss at a `delta` of the `quantile` of the rows' absolute errors, drawn again at
-    /// each round.
-    AdaptiveHuberLoss {
-        /// The quantile of the absolute errors that sets `delta`, strictly between nought and 1.
-        quantile: f64,
-    },
 }
 
 impl PerpetualObjective {
@@ -71,9 +65,6 @@ impl PerpetualObjective {
         match self {
             Self::SquaredLoss => Objective::SquaredLoss,
             Self::HuberLoss { delta } => Objective::HuberLoss { delta: Some(delta) },
-            Self::AdaptiveHuberLoss { quantile } => Objective::AdaptiveHuberLoss {
-                quantile: Some(quantile),
-            },
         }
     }
 
@@ -84,12 +75,6 @@ impl PerpetualObjective {
             (Self::HuberLoss { delta }, Objective::HuberLoss { delta: Some(saved) }) => {
                 delta.to_bits() == saved.to_bits()
             }
-            (
-                Self::AdaptiveHuberLoss { quantile },
-                Objective::AdaptiveHuberLoss {
-                    quantile: Some(saved),
-                },
-            ) => quantile.to_bits() == saved.to_bits(),
             _ => false,
         }
     }
@@ -114,7 +99,6 @@ impl PerpetualConfig {
     /// Returns an error if:
     /// - `memory_limit` or `budget` is not a positive finite number.
     /// - A Huber `delta` is not a positive finite number.
-    /// - An adaptive Huber `quantile` is not a finite number strictly between nought and 1.
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.memory_limit.is_finite() && self.memory_limit > 0.0,
@@ -132,11 +116,6 @@ impl PerpetualConfig {
             PerpetualObjective::HuberLoss { delta } => anyhow::ensure!(
                 delta.is_finite() && delta > 0.0,
                 "the huber_loss objective's delta {delta} is not a positive finite number"
-            ),
-            PerpetualObjective::AdaptiveHuberLoss { quantile } => anyhow::ensure!(
-                quantile.is_finite() && quantile > 0.0 && quantile < 1.0,
-                "the adaptive_huber_loss objective's quantile {quantile} is not a finite number \
-                 strictly between 0 and 1"
             ),
         }
         Ok(())
@@ -403,18 +382,6 @@ mod tests {
         at(PerpetualObjective::HuberLoss { delta: f64::INFINITY }),
         "delta"
     )]
-    #[case::an_adaptive_quantile_of_nought(
-        at(PerpetualObjective::AdaptiveHuberLoss { quantile: 0.0 }),
-        "quantile"
-    )]
-    #[case::an_adaptive_quantile_of_1(
-        at(PerpetualObjective::AdaptiveHuberLoss { quantile: 1.0 }),
-        "quantile"
-    )]
-    #[case::an_adaptive_quantile_not_a_number(
-        at(PerpetualObjective::AdaptiveHuberLoss { quantile: f64::NAN }),
-        "quantile"
-    )]
     fn a_setting_perpetual_would_not_honor_is_refused_at_load(
         #[case] config: PerpetualConfig,
         #[case] setting: &str,
@@ -430,7 +397,6 @@ mod tests {
     #[rstest]
     #[case::defaults(config())]
     #[case::huber(at(PerpetualObjective::HuberLoss { delta: 2.0 }))]
-    #[case::adaptive_huber(at(PerpetualObjective::AdaptiveHuberLoss { quantile: 0.9 }))]
     fn a_setting_perpetual_honors_is_taken(#[case] config: PerpetualConfig) {
         LearnerConfig::Perpetual(config).validate().unwrap();
     }
@@ -464,10 +430,6 @@ mod tests {
     #[case::huber_by_another_delta(
         PerpetualObjective::HuberLoss { delta: 2.0 },
         PerpetualObjective::HuberLoss { delta: 1.0 }
-    )]
-    #[case::adaptive_by_huber_loss(
-        PerpetualObjective::AdaptiveHuberLoss { quantile: 0.9 },
-        PerpetualObjective::HuberLoss { delta: 0.9 }
     )]
     fn a_model_of_another_loss_is_refused_at_load(
         #[case] fitted: PerpetualObjective,
