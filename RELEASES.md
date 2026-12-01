@@ -31,7 +31,7 @@ Released on TBD (UTC).
 - Added `"any"` as a side's margin in `[model.primary]`'s per-side `margin` (`SideMargin::Any`), which any finite expected R clears
 - Added LightGBM's `lambda_l2`, `bagging_fraction`, `bagging_freq`, `extra_trees`, `min_gain_to_split` and `max_depth`, each off by default
 - Added an opt-in Huber `objective` to LightGBM (`huber`) and PerpetualBooster (`huber_loss`); squared loss stays the default
-- Added load-time checks of PerpetualBooster's `memory_limit`, `budget`, `iteration_limit` and `objective` under the level's `learner`, not at fit
+- Added load-time checks of PerpetualBooster's `memory_limit`, `budget`, `iteration_limit` and `objective`, and of any learner's at `LearnerConfig::fit`
 - Added an average bag's rows and horizons to the LightGBM warnings of a level that cannot split, while it bags
 
 ### Breaking Changes

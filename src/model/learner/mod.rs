@@ -81,10 +81,15 @@ impl LearnerConfig {
 
     /// Fits a model on `set`.
     ///
+    /// It checks the settings by `validate` first, as a config load does, so a config built in
+    /// code never reaches a library that would ignore a setting or panic on it. This is the one
+    /// place a fit is checked: no learner's own fit validates.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the library fails to fit, such as on settings it refuses.
+    /// Returns an error if `validate` refuses the settings, or if the library fails to fit.
     pub fn fit(&self, set: &TrainingSet) -> anyhow::Result<Model> {
+        self.validate()?;
         Ok(Model::new(self.kind(), self.learner().fit(set)?))
     }
 
@@ -506,6 +511,27 @@ mod tests {
     );
     contract!(baseline, LearnerConfig::Baseline {}, "baseline");
     contract!(fake, LearnerConfig::Fake {}, "fake");
+
+    /// A config built in code reaches `fit` without passing a config load, so `fit` checks it as
+    /// the load does, before the library sees a setting it would ignore or panic on.
+    #[rstest]
+    #[case::lightgbm_bagging_fraction_at_no_bagging_freq(
+        LearnerConfig::LightGbm(LightGbmConfig::builder().bagging_fraction(0.8).build()),
+        "bagging_freq"
+    )]
+    #[case::perpetual_memory_limit_of_nought(
+        LearnerConfig::Perpetual(PerpetualConfig::builder().memory_limit(0.0).build()),
+        "0 GB"
+    )]
+    fn a_setting_refused_at_load_is_refused_at_fit(
+        #[case] learner: LearnerConfig,
+        #[case] setting: &str,
+    ) {
+        let err = learner.fit(&synthetic()).unwrap_err().to_string();
+
+        assert!(err.contains(setting), "{err}");
+        assert_eq!(err, learner.validate().unwrap_err().to_string());
+    }
 
     #[rstest]
     #[case::without_rows(2, vec![], vec![], &["needs a row"])]
