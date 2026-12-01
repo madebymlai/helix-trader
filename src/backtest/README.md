@@ -2,7 +2,7 @@
 
 Backtest runs one strategy in a Nautilus `BacktestNode` over the configured catalog. See the [root quick start](../../README.md), the command's `--help` and [architecture](../../docs/architecture.md) for process constraints.
 
-A commission (fixed per order, a rate on each fill's value, or an amount per unit of each fill's quantity) and a starting balance are required. Choose values appropriate to the venue and instrument. Seed strategy randomness.
+A commission (fixed per order, a rate on each fill's value, or an amount per unit of each fill's quantity) and a starting balance are required. Choose values appropriate to the venue and instrument.
 
 ## Replay and data
 

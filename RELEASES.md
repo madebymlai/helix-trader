@@ -2,6 +2,10 @@
 
 Released on TBD (UTC).
 
+### Documentation Updates
+
+- Removed the backtest guide's advice to seed strategy randomness, which no option of helix acts on
+
 ---
 
 # Helix Trader 0.3.0
