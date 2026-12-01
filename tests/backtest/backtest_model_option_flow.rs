@@ -66,7 +66,7 @@ const CONFIG: &str = r#"
 
     [model.primary]
     window = "46h"
-    label = { net_r = { margin = { long = "-1e9R" } } }
+    label = { net_r = { margin = { long = "any" } } }
     min_horizons = 1
     learner = { kind = "fake" }
 "#;
@@ -263,7 +263,7 @@ mod on_october_s_future {
 
         [model.primary]
         window = "46h"
-        label = { net_r = { margin = { long = "-1e9R" } } }
+        label = { net_r = { margin = { long = "any" } } }
         min_horizons = 1
         learner = { kind = "fake" }
     "#;
