@@ -1,6 +1,6 @@
 # Helix Trader 0.3.0
 
-Released on TBD (UTC).
+Released on 2026-12-01 (UTC).
 
 ### Enhancements
 
@@ -115,6 +115,7 @@ Released on TBD (UTC).
 - Changed the model guide's warmup to state the closure rule alone, each example config working out its own warmup in a comment
 - Changed the model guide to describe a two-sided primary's level and side-call models, their payoff row, calibration, roles and files
 - Added a `Learners` section to the model guide on linear vs. tree learners and squared vs. Huber loss, linked from the strategy guide
+- Changed the module READMEs into short sections and lists, each fact in one home, probe results and capture history removed
 
 ---
 

@@ -1,47 +1,168 @@
 # Backtesting
 
-Backtest runs one strategy in a Nautilus `BacktestNode` over the configured catalog. See the [root quick start](../../README.md), command `--help`, and [architecture](../../docs/architecture.md) for process constraints. A commission (fixed per order, a rate on each fill's value, or an amount per unit of each fill's quantity) and starting balance are required; choose values appropriate to the venue and instrument. Seed strategy randomness.
+Backtest runs one strategy in a Nautilus `BacktestNode` over the configured catalog. See the [root quick start](../../README.md), the command's `--help` and [architecture](../../docs/architecture.md) for process constraints.
+
+A commission (fixed per order, a rate on each fill's value, or an amount per unit of each fill's quantity) and a starting balance are required. Choose values appropriate to the venue and instrument. Seed strategy randomness.
 
 ## Replay and data
 
-The inclusive `[start, end]` window is the entire replay: a backtest makes no warmup request. Start early enough for indicators to initialize. An off-boundary start can produce a partial first bar. Catalog series feed both the strategy's bars and the venue's fills; declared tick and custom series are replayed too, each custom series (`Backtest::custom`, a `Custom:<type name>` entry of the strategy's `[data].series`, such as an LSE reference series) by its data type's identifier over its slices of the window, one over the whole window but on a root, where each contract's series is read over the slice it stands for the root, as the root's other series are (`DataRequirements::custom_slices`), routed to the strategy by its data type, a row stored under the identifier as another data type, of other metadata, failing the run naming both, since Nautilus would publish it under the stored one, each row at the time its values are known: an LSE daily row at its date's end, so that a day's close reaches the strategy at the next day's 00:00 UTC. A custom series of a type with no row of the routing table, the catalog's, written into it from outside helix, is replayed as any other. A custom series the catalog holds nothing of over a slice is warned of as Nautilus' `BacktestNode` warns of any other series it reads nothing of, `No data found for config: DataType(...)`, per contract on a root, as a root's other series are one data config per contract, and the run goes on: no series has a coverage check. A custom type is decoded by its registered name: helix registers every custom type it compiles once as the process starts (`venues::register_custom_data`), and a config naming a type Nautilus has no registration of is refused as it loads. Stored book depth and funding are included where applicable. Roots expand into dated-contract slices; see [rolls](../rolls/README.md) for boundaries and continuous-bar restrictions.
+### Window
 
-The catalog is not checked for completeness before a run. Missing instruments can fail the node, but missing series may only produce a warning; partial coverage and gaps replay as quiet periods. Stored intervals are request bookkeeping, not proof of completeness. Inspect coverage before trusting results, including the earlier data needed for model dataset warmup. No data for an hour means no bar, not a synthetic flat bar.
+The inclusive `[start, end]` window is the entire replay. A backtest makes no warmup request, so start early enough for indicators to initialize. An off-boundary start can produce a partial first bar.
 
-Ordinary replay streams data in chunks. A run with custom data loads **all** series for the window at once because Nautilus' streaming node cannot retain the preloaded custom data across chunks. Large depth histories can therefore exhaust memory; reduce the window or data volume.
+Catalog series feed both the strategy's bars and the venue's fills. Declared tick and custom series are replayed too, and stored book depth and funding are included where applicable. Roots expand into dated-contract slices; see [rolls](../rolls/README.md) for boundaries and continuous-bar restrictions.
+
+### Custom series
+
+A custom series is a `Custom:<type name>` entry of the strategy's `[data].series`, such as an LSE reference series. The slice mechanics are documented in [`mod.rs`](mod.rs) and [`node.rs`](node.rs); the behavior to rely on:
+
+- It is replayed by its data type's identifier over the window: one slice, or one per contract on a root.
+- It reaches the strategy by its data type. A row stored under the identifier as another data type fails the run, naming both.
+- Each row is replayed at the time its values are known. An LSE daily row is known at its date's end, so a day's close reaches the strategy at the next day's 00:00 UTC.
+- A type with no row in the routing table, written into the catalog from outside helix, is replayed as any other.
+- Nautilus decodes a custom type by its registered name. A config naming a type with no registration is refused at load.
+
+### Catalog coverage
+
+The catalog is not checked for completeness before a run. Missing instruments can fail the node. Missing series, custom series included, only warn, and gaps replay as quiet periods: no data for an hour means no bar, not a synthetic flat bar. Inspect coverage before trusting results, including the earlier data a model's dataset warmup needs. What stored intervals do and do not prove is in [catalog](../catalog/README.md#fill-paths).
+
+### Memory
+
+Ordinary replay streams data in chunks. A run with custom data loads all series for the window at once, because Nautilus' streaming node cannot retain preloaded custom data across chunks. Large depth histories can exhaust memory; reduce the window or the data volume.
 
 ## Fills and costs
 
-The default fill model adds no slippage. External LAST bars, including IB minute TRADES bars and OKX candles, drive fills without a quoted spread. A market order on a decision bar can fill at the last minute's close; the assumed open-high-low-close sequence determines which resting order fills first within a minute. This is not observed intrabar order and can be optimistic. Minute volume can limit the amount filled at the close, with the remainder one tick worse; thin or zero-volume periods are especially unreliable.
+### Fill model and its limits
 
-On quotes, buys fill at the ask and sells at the bid of the last quote. Resting orders are checked on each replayed quote, external bar and trade tick (Nautilus' `bar_execution` and `trade_execution`, both on by default), so a crossing between them can be missed. A gap can leave a stale quote in use; without an earlier quote an order is rejected. Quote sizes may be nominal rather than observed depth, and liquidity is not consumed across orders. Tick quotes give more detail than minute bars but do not remove these limitations.
+The default fill model adds no slippage.
 
-Without `--latency`, an order command reaches the venue as it is sent, so a market order fills on the quote it was sent on. `--latency <duration>`, such as `150ms` (read as the config's durations are), delays each submit, modify and cancel by that much: Nautilus' `StaticLatencyModel` of that base latency, with no extra per kind of command, as Nautilus' guides configure it (`backtest::Latency`). A delayed command is processed at the first settlement point at or after its arrival: a quote or trade of its instrument, after the venue has taken it in, or a timer (Nautilus' `concepts/backtesting/execution-flow.md`, "Latency-delayed commands"). A market order then fills on the first quote of its instrument at or after send plus latency, not on the one it was sent on; between quotes, on the last quote at the next timer. Only the command's way to the venue is delayed: the venue's fills and other events reach the strategy as they occur. One latency applies to every venue of the run; a model strategy's dataset runs are at their config's (`[model] dataset`).
+- Bars: external LAST bars, including IB minute TRADES bars and OKX candles, drive fills without a quoted spread. A market order on a decision bar can fill at the last minute's close. The assumed open-high-low-close sequence decides which resting order fills first within a minute; it is not the observed intrabar order and can be optimistic. Minute volume can limit the amount filled at the close, with the remainder one tick worse. Thin or zero-volume periods are especially unreliable.
+- Quotes: buys fill at the ask and sells at the bid of the last quote. Tick quotes give more detail than minute bars and leave the other limits in this list in place.
+- Resting orders are checked on each replayed quote, external bar and trade tick (Nautilus' `bar_execution` and `trade_execution`, both on by default), so a crossing between them can be missed.
+- A gap can leave a stale quote in use. With no earlier quote, an order is rejected.
+- Quote sizes may be nominal rather than observed depth, and liquidity is not consumed across orders.
 
-Fixed commission is charged on an order's first fill; a rate and an amount per unit of quantity are charged on every fill, the latter rounded to the currency's precision a fill, a half cent to the even cent, as Nautilus rounds money (`--commission-per-quantity`, Pepperstone's per-lot charges: see [Pepperstone](../venues/pepperstone/README.md#margins-and-costs)). None combines a rate with a minimum, so choose the approximation carefully for IB orders. The commission is the run's one cost source (`backtest::Commission`): the venues' fee model is made from it; a model strategy's dataset runs and targets are at its config's (`[model] dataset`, see [targets](../model/README.md#targets-and-datasets)). Stored OKX funding is settled on open positions; absent funding is not checked or settled. The simulated settlement price and timing can differ from OKX, including orders placed at a funding boundary. See [OKX funding](../venues/okx/README.md#funding-and-margins) for availability.
+### Latency
+
+Without `--latency`, an order command reaches the venue as it is sent, so a market order fills on the quote it was sent on. `--latency <duration>`, such as `150ms`, delays each submit, modify and cancel by that much. It is Nautilus' `StaticLatencyModel` of that base latency, with no extra per kind of command (`backtest::Latency`; the flag's description is in `--help`).
+
+- A delayed command is processed at the first settlement point at or after its arrival; Nautilus' [execution flow](https://github.com/nautechsystems/nautilus_trader/blob/067cfa2022336651a674e0d28a08ab4dd6e64cc6/docs/concepts/backtesting/execution-flow.md#latency-delayed-commands) lists the points.
+- A market order fills on the first quote of its instrument at or after send plus latency, not on the quote it was sent on. Between quotes, it fills on the last quote at the next timer.
+- Only the command's way to the venue is delayed. The venue's fills and other events reach the strategy as they occur.
+- One latency applies to every venue of the run.
+
+### Commission
+
+The commission is the run's one cost source (`backtest::Commission`), and the venues' fee model is made from it. The flags and their forms are in `--help`; for Pepperstone's per-lot charges see [Pepperstone](../venues/pepperstone/README.md#margins-and-costs).
+
+- A fixed commission is charged on an order's first fill.
+- A rate and an amount per unit of quantity are charged on every fill. The per-quantity charge is rounded per fill to the currency's precision, half to even, as Nautilus rounds money.
+- No kind combines a rate with a minimum, so choose the approximation carefully for IB orders.
+
+### Funding
+
+Stored OKX funding is settled on open positions; absent funding is not checked or settled. The simulated settlement price and timing can differ from OKX's, including for orders placed at a funding boundary. See [OKX funding](../venues/okx/README.md#funding-and-margins) for availability.
 
 ## Leverage and venues
 
-`Backtest::run` takes each simulated venue's position mode from its broker through `venues::oms_type`: IC Markets and Pepperstone hedge; IB and OKX net. `Backtest::run_dataset` instead sets every venue to hedging so its long and short targets can settle independently. Callers choose the run, not a position mode.
+### Venues and accounts
 
-Each venue a broker trades starts with the specified balance unless it is read only for the pairs of `[trade] conversions` (see below). A venue no broker trades, only read, such as `LSEDGE`, starts with nothing in the balance's currency and uses Nautilus' default position mode in a trading run, so that it adds no money: a run reading its series ends with the balances and return statistics of the run without them, its empty account aside, which the report lists. Dataset accounts stay frozen at their starting balances and require no margin (see [dataset runs](../model/README.md#targets-and-datasets)). The same leverage and fee model apply to every venue in a multi-venue run. A trade is sized on the equity converted into its instrument's P&L currency through the pairs of `[trade] conversions` (see [orders](../strategy/README.md#orders-and-positions)): a balance in another currency than a traded instrument's P&L is accepted, on a broker whose account has a base currency (see below), when its currency reaches each traded P&L currency through the pairs, as the catalog defines them, by Nautilus' own exchange-rate path search (`nautilus_common::xrate::get_exchange_rate`, each pair at a rate of 1), and refused before the run otherwise, naming both currencies; without conversions, a balance must be in each traded P&L currency. Fill the pairs with fill-catalog over the backtest's window: the run replays them as the data requirements carry them, a cTrader pair's quotes, an IB pair's 1-minute BID and ASK bars, which its rates are read from; a pair on a venue the run reads nothing else on, IDEALPRO's for GLBX traded through IB, is simulated with its broker's position mode but starts with nothing in the balance's currency, as a venue no broker trades does, so that the run's money and its returns are those of the other venues alone; the report lists its empty account. A pair the strategy also trades, EURUSD on IC traded on a balance in EUR, is one of its instruments: its venue starts with the balance. A simulated venue keeps the account its broker keeps live (`venues::has_base_currency`): a cTrader broker's account, IC Markets' or Pepperstone's, has the balance's currency as its base, as the live account has its deposit currency, so Nautilus books its margins, commissions and P&L in that currency, converting at the rates of the pairs on the traded instrument's venue; IB's and OKX's accounts have none, each currency held apart, and Nautilus books such an account's fills only in a currency it holds: a loss or a commission in a currency the account does not hold is not booked, while a gain is (`AccountsManager::update_balance_multi_currency` in Nautilus' portfolio crate, its branches "intentionally asymmetric until cross-currency equity tracking is implemented", [at the pinned revision](https://github.com/nautechsystems/nautilus_trader/blob/2d844b3598a117e2677415934e0914c4b409aa62/crates/portfolio/src/manager.rs#L1144-L1150); no upstream issue tracks it). So a backtest refuses before its run a balance in another currency than the P&L currency of an instrument traded whose broker's account has no base currency (`venues::has_base_currency`), naming the instrument, its venue and both currencies, rather than count the trades' wins and lose their losses: gold on GLBX, traded through IB, is backtested on a balance in USD, where its conversions convert nothing. A commission its accounts cannot book is refused before the run too, naming it, the instrument and both currencies, since Nautilus would book none of its fills: on IB and OKX one in another currency than the balance's, unless it is zero; on a cTrader broker one that no pair on the traded instrument's venue converts into the balance's, as `--commission "3 EUR"` on gold in USD needs `EURUSD.ICMARKETS` (`AccountsManager::update_balance_single_currency`). A dataset run, whose account is frozen and books nothing, takes a dataset balance in any currency the pairs reach, and a live run is not refused, its broker booking its account. Dataset runs have no base currency.
+Each simulated venue takes the position mode its broker has live, as [live](../live/README.md#startup-and-routing) lists them (`venues::oms_type`). A dataset run sets every venue to hedging, so its long and short targets settle independently. Callers choose the run, not a position mode.
 
-Backtests run unleveraged under Nautilus' default margin model, so a position locks its notional times its instrument's margin, which holds the account's: IC and Pepperstone instruments carry the broker's margin, and OKX instruments the account's leverage when their definitions were filled (see [OKX](../venues/okx/README.md#funding-and-margins)). IB instruments have zero margins and lock no margin in this simulation. Orders exceeding free initial margin can be denied, but liquidation is disabled; the simulation does not reproduce venue liquidations.
+- Each venue a broker trades starts with the specified balance, unless it is read only for the pairs of `[trade] conversions`.
+- A venue no broker trades, only read, such as `LSEDGE`, starts with nothing in the balance's currency and uses Nautilus' default position mode in a trading run. It adds no money: the run ends with the balances and return statistics of the run without it, its empty account aside, which the report lists.
+- A conversion pair on a venue the run reads nothing else on, such as IDEALPRO for GLBX traded through IB, is the same: simulated with its broker's position mode, empty at the start, listed in the report.
+- A pair the strategy also trades, such as EURUSD on IC with a balance in EUR, is one of its instruments, and its venue starts with the balance.
+- The same leverage and fee model apply to every venue in a multi-venue run.
+- A dataset run's account is frozen at its starting balance, requires no margin and has no base currency (see [dataset runs](../model/README.md#targets-and-datasets)). It takes a dataset balance in any currency the pairs reach, and a live run is not refused on it, its broker booking its account.
+
+A simulated venue keeps the account its broker keeps live:
+
+- A cTrader broker (IC Markets, Pepperstone) keeps a base-currency account (`venues::has_base_currency`). The balance's currency is its base, and Nautilus books margins, commissions and P&L in it, converting at the rates of the pairs on the traded instrument's venue.
+- IB and OKX accounts have no base currency and hold each currency apart.
+
+### Currencies
+
+A trade is sized on the equity converted into its instrument's P&L currency through the pairs of `[trade] conversions`; the conversion rules are in [orders](../strategy/README.md#orders-and-positions). A backtest refuses before its run, naming both currencies:
+
+- A balance whose currency the pairs do not reach a traded instrument's P&L currency from. Without conversions, the balance must be in each traded P&L currency. Nautilus' exchange-rate path search reads the pairs, each at a rate of 1.
+- On a broker with no base currency, a balance in another currency than the P&L currency of a traded instrument, naming the instrument, its venue and both currencies. Nautilus books such an account's fills only in a currency it holds: a loss or a commission in a currency the account does not hold is not booked while a gain is (`update_balance_multi_currency`, whose branches are ["intentionally asymmetric until cross-currency equity tracking is implemented"](https://github.com/nautechsystems/nautilus_trader/blob/067cfa2022336651a674e0d28a08ab4dd6e64cc6/crates/portfolio/src/manager.rs#L1160-L1166)). Gold on GLBX, traded through IB, is backtested on a balance in USD, where its conversions convert nothing.
+- A commission the accounts cannot book, naming it, the instrument and both currencies, since Nautilus would book none of its fills. On IB and OKX that is a commission in another currency than the balance's, unless it is zero. On a cTrader broker it is one that no pair on the traded instrument's venue converts into the balance's: `--commission "3 EUR"` on gold in USD needs `EURUSD.ICMARKETS`.
+
+A model strategy's dataset balance (`[model] dataset`) passes the same reach check, refused before any build, naming its currency. On a broker with no base currency only the backtest's balance must be in the traded P&L currency.
+
+Fill the pairs with fill-catalog over the backtest's window. The run replays them as the data requirements carry them: a cTrader pair's quotes, an IB pair's 1-minute BID and ASK bars, which its rates are read from.
+
+### Margins
+
+Backtests run unleveraged under Nautilus' default margin model, so a position locks its notional times its instrument's margin.
+
+- IC Markets and Pepperstone instruments carry the broker's margin.
+- OKX instruments carry the account's leverage when their definitions were filled (see [OKX](../venues/okx/README.md#funding-and-margins)).
+- IB instruments have zero margins and lock none in this simulation.
+
+Orders exceeding the free initial margin can be denied. Liquidation is disabled, and the simulation does not reproduce venue liquidations.
 
 ## Report
 
-PnL is realized and after commissions, including funding; open positions can leave unrealized PnL outside that figure. Costs are derived from fills, the last quote at or before each fill and the commissions the run's accounts booked. After the run the report reads the replayed quotes from the catalog again, a batch at a time, so it holds no quote history in memory. Spread is the fill's distance from the quote mid, times quantity and multiplier; with no replayed quotes it is `n/a`, not zero proven spread. Cost per trade divides total commission and measured spread by fills. Gross PnL adds both back to realized PnL, so an open position's opening spread makes it too high. A currency's commission is what the accounts booked in it, which its `PnL (total)`, the change of its balances, nets: a cTrader account books each commission converted into its base currency at the rate of its fill, so `--commission "3 EUR"` on a balance in USD is listed in USD. A currency's spread and fills are those of the fills its accounts book in it, each spread converted at the rate Nautilus books its fill at (`Cache::get_xrate` on the fill's venue, over the replayed quotes at or before it), so every figure of a currency, its gross PnL included, is in that currency alone. Inverse instruments are refused by this calculation. Max drawdown is a negative fraction; some statistics can be unavailable with insufficient observations.
+Each figure of the report:
+
+- PnL is realized and after commissions, including funding. Open positions can leave unrealized PnL outside it.
+- Costs derive from fills, the last quote at or before each fill, and the commissions the run's accounts booked.
+- Spread is the fill's distance from the quote mid, times quantity and multiplier. With no replayed quotes it is `n/a`, not zero.
+- Cost per trade is total commission plus measured spread, over fills.
+- Gross PnL adds commission and spread back to realized PnL, so an open position's opening spread makes it too high.
+- A currency's commission is what the accounts booked in it, which its `PnL (total)`, the change of its balances, nets. A cTrader account books each commission converted into its base currency at the rate of its fill, so `--commission "3 EUR"` on a balance in USD is listed in USD.
+- A currency's spread and fills are those of the fills its accounts book in it, each spread converted at the rate Nautilus books its fill at. Every figure of a currency, its gross PnL included, is in that currency alone.
+- Inverse instruments are refused by this calculation.
+- Max drawdown is a negative fraction. Some statistics can be unavailable with insufficient observations.
+
+The calculation is in [`report.rs`](report.rs).
 
 ## Trades file
 
-`--trades <path>` writes each position of the run to a Parquet file, one row each, after the report, through Nautilus' Parquet writer, creating its directory and replacing a file already there. The rows are the positions Nautilus' own positions report reads: every position in the cache, and every closed cycle Nautilus archived as a snapshot before a fill reopened its ID, on a netting or a hedging venue, under that ID and a UUID. They come in the order their opening fills were initialized (`ts_init`), the order Nautilus' writer declares the file sorted in, with the columns of Nautilus' display encoder of positions (`encode_positions`), then `is_snapshot`, true on an archived cycle, as Nautilus' positions report marks it, to tell the cycles apart by rather than the ID. The file is written at the path as given, whatever its name holds. A position still open at the end has no close (`ts_closed`, `avg_px_close` and `closing_order_id` are null) and its realized P&L so far. Five columns follow `is_snapshot`, read from the opening entry's tags: `r_amount` and `r_currency`, the R in money its trade was sent at; `expected_r`, the expected net R the model decision that sent it was gated on, the meta's when it has one (see [model strategies](../model/README.md#reference-stake-and-the-strategys-stake)), null for a trade no decision sent; and `entry_bid` and `entry_ask`, the bid and ask of the instrument's latest quote in Nautilus' cache when the entry was sent, the spread the trade faced at its decision, null when the cache held no quote of it, as on a run replaying its bars alone. A position's net R is `realized_pnl_amount` over `r_amount`; Nautilus nets a commission into a position's P&L only when it is charged in the position's settlement currency, so one charged in another is in no `realized_pnl_amount`. The five are null on a position holding no one trade whole: on a netting venue, one that another entry added to, or the cycle the rest of a flipping entry opened. The rows are the trades of the run, at its stake and costs; a model strategy's out-of-sample scores are on its dataset's rows instead (see [model scoring](../model/README.md#scores)). See [`trades.rs`](trades.rs).
+`--trades <path>` writes one Parquet row per position of the run, after the report, through Nautilus' Parquet writer. It creates the path's directory and replaces a file already there. The column semantics are in [`trades.rs`](trades.rs).
+
+- Rows are the positions in the cache plus each closed cycle Nautilus archived as a snapshot before a fill reopened its ID, on a netting or a hedging venue. A snapshot's `position_id` is the position's ID and a UUID, so tell cycles apart by `is_snapshot`.
+- Rows come in the order their opening fills were initialized (`ts_init`), with the columns of Nautilus' `encode_positions`, then `is_snapshot`.
+- A position still open at the end has null `ts_closed`, `avg_px_close` and `closing_order_id`, and its realized P&L so far.
+- The rows are the trades of the run, at its stake and costs. A model strategy's out-of-sample scores are on its dataset's rows instead (see [model scoring](../model/README.md#scores)).
+
+Five columns follow `is_snapshot`, read from the opening entry's tags:
+
+| Column                   | Meaning                                                                                                                                                                 | Null when                                                  |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `r_amount`, `r_currency` | The R in money its trade was sent at.                                                                                                                                   | Below.                                                     |
+| `expected_r`             | The expected net R of the model decision that sent it, the meta's when it has one (see [model strategies](../model/README.md#reference-stake-and-the-strategys-stake)). | No decision sent the trade.                                |
+| `entry_bid`, `entry_ask` | The bid and ask of the instrument's latest quote in the cache when the entry was sent.                                                                                  | The cache held no quote, as on a run replaying bars alone. |
+
+All five are null on a position that holds no one trade whole: on a netting venue, one that another entry added to, or the cycle the rest of a flipping entry opened.
+
+A position's net R is `realized_pnl_amount` over `r_amount`. Nautilus nets a commission into a position's P&L only when it is charged in the position's settlement currency, so a commission charged in another is in no `realized_pnl_amount`.
 
 ## Model retraining
 
-For model strategies, `--models` selects the shared store, and the target-generating dataset runs are at the commission, balance and latency the config declares (`[model] dataset`), not the backtest's: `--commission`, `--balance` and `--latency` are the simulated account's alone, so backtests at any account size, commission or latency trade the one model of the config, and the report names the run's costs (`Run at:`) and those its models were trained at (`Models trained at:`), each with its latency when it has one. The dataset balance is the equity the model's reference stake is of (`[trade] risk` of it: see [reference stake](../model/README.md#reference-stake-and-the-strategys-stake)). A dataset run's account is frozen at that balance and margins nothing (see [dataset runs](../model/README.md#targets-and-datasets)). The backtest's balance and the dataset balance must each reach the traded instrument's P&L currency through the config's conversions, by one check, each refused before any build otherwise, naming its currency, and on a broker whose account has no base currency the backtest's balance must be in that currency, which the dataset balance need not be (see [leverage and venues](#leverage-and-venues)); the dataset balance is converted at each decision's rate (see [reference stake](../model/README.md#reference-stake-and-the-strategys-stake)). A backtest trains nothing: its models are those `train` published, over the span or at its times (see [scheduling](../model/README.md#scheduling)), so that it never trains over the range it judges. Before any replay it refuses a store holding no model set to trade on at its start, none valid by then, as a live start warns of it: it names the retrain time at its start, the last on the grid not after it, or the start itself never retrained, and the `train` command filling it, at that time or over the backtest's span. Otherwise it builds the dataset days of its span missing, for its scores, in its own process, each dataset run a Nautilus node of its own, disposed before the next starts, then runs; a failed dataset build stops the backtest.
+For model strategies, `--models` selects the shared store. Dataset runs use the commission, balance and latency of the config's `[model] dataset` (see [targets and datasets](../model/README.md#targets-and-datasets)), so `--commission`, `--balance` and `--latency` charge, stake and delay the simulated account alone, and backtests at any account size, commission or latency trade the one model of the config. The report names the run's costs (`Run at:`) and those its models were trained at (`Models trained at:`), each with its latency when it has one. The dataset balance is the equity of the model's reference stake (see [reference stake](../model/README.md#reference-stake-and-the-strategys-stake)); [Currencies](#currencies) holds its currency check.
 
-Each decision uses the latest valid model set, the models one train published, subject to their checks, as live does: a retrain time the store lacks leaves the model set before it deciding through its period, and a model set failing its checks takes no trade until it loads (see [store](../model/README.md#store-validity-and-versions)). Scores after the report compare out-of-sample predictions and economics against baselines for each side and, where configured, the meta model. Periods without a model or enough observations have unavailable statistics. See [model scoring](../model/README.md#scores) for the metrics and their populations. Backtest models are valid from their scheduled training time, whereas live models become valid only after training finishes, introducing some optimism. See [model guidance](../model/README.md) for datasets, validity and authoring, and [live operations](../live/README.md) for live retraining.
+A backtest trains nothing: it runs on the model sets `train` published, so it never trains over the range it judges (see [scheduling](../model/README.md#scheduling)). Each decision uses the latest valid model set, as live does (see [store](../model/README.md#store-validity-and-versions)):
+
+- A retrain time the store lacks leaves the earlier model set deciding through its period.
+- A model set failing its checks takes no trade until it loads.
+
+Before any replay, a backtest refuses a store with no valid model set at its start, as a live start warns of it. The error names the retrain time at its start (the last on the grid not after it, or the start itself if never retrained) and the `train` command that fills it, at that time or over the backtest's span.
+
+Otherwise it builds the missing dataset days of its span, for its scores, in its own process: each dataset run is a Nautilus node of its own, disposed before the next starts. A failed dataset build stops the backtest.
+
+### Scores
+
+Scores after the report compare out-of-sample predictions and economics against baselines for each side and, where configured, the meta model. Periods without a model or enough observations have unavailable statistics. The metrics and their populations are in [model scoring](../model/README.md#scores).
+
+### Optimism
+
+Backtest models are valid from their scheduled training time, whereas live models become valid only after training finishes. Backtest results are optimistic by that difference.
+
+See [live retraining](../live/README.md#retraining) for the live side.
 
 ## Tests
 
-Run `cargo test --test backtest` for integration coverage; unit tests live with their modules. The [root README](../../README.md) describes the full test command and live venue gates.
+Run `cargo test --test backtest` for integration coverage; unit tests live with their modules. [`docs/testing.md`](../../docs/testing.md) owns the testing standard, and the [root README](../../README.md) the full test command and live venue gates.
