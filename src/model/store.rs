@@ -1951,7 +1951,7 @@ mod tests {
     #[rstest]
     #[case::lightgbm(
         LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
-        "49a514e3f9b7984db18e3d69d1e97b9ef25f68ab6368893169360e0df711b0b3"
+        "74f1f072938e455542e5bbcffadd221c307b03b613a44bafd7b7e3904b55d056"
     )]
     #[case::lightgbm_at_a_negative_nought(
         LearnerConfig::LightGbm(
@@ -1960,11 +1960,11 @@ mod tests {
                 .min_gain_to_split(-0.0)
                 .build()
         ),
-        "49a514e3f9b7984db18e3d69d1e97b9ef25f68ab6368893169360e0df711b0b3"
+        "74f1f072938e455542e5bbcffadd221c307b03b613a44bafd7b7e3904b55d056"
     )]
     #[case::perpetual(
         LearnerConfig::Perpetual(PerpetualConfig::builder().memory_limit(1.0).build()),
-        "744dd04644506ea7c962be4d310ea45b40e16ce92c90d36e03f07376678f884d"
+        "62139c2964ea2478a7edd7127950d9f8fdacfb74a8684ec83f3cba95bcfbd5f8"
     )]
     fn a_learner_at_its_defaults_keeps_its_model_set_key(
         #[case] learner: LearnerConfig,

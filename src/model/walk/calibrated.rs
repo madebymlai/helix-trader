@@ -515,11 +515,9 @@ fn features(stream: Stream) -> Rc<FeatureSet> {
     )
     .unwrap();
     let quotes = [Series::quotes(InstrumentId::from(GOLD))];
-    let builder = names
-        .iter()
-        .fold(FeatureSet::builder(), |builder, &name| {
-            builder.feature(&quotes, Declared::<EmaArgs>::new(name), &tables)
-        });
+    let builder = names.iter().fold(FeatureSet::builder(), |builder, &name| {
+        builder.feature(&quotes, Declared::<EmaArgs>::new(name), &tables)
+    });
     let builder = match stream.meta {
         Meta::None => builder,
         Meta::RegimeConditional | Meta::Noise => NOISE[..stream.meta_noise].iter().fold(
