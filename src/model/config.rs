@@ -1841,6 +1841,14 @@ mod tests {
         r#"learner = { kind = "perpetual", memory_limit = 0.0 }"#,
         &["model.meta.learner"]
     )]
+    #[case::perpetual_budget(
+        r#"learner = { kind = "perpetual", memory_limit = 1.0, budget = 0.0 }"#,
+        &["model.meta.learner"]
+    )]
+    #[case::perpetual_iteration_limit(
+        r#"learner = { kind = "perpetual", memory_limit = 1.0, iteration_limit = 0 }"#,
+        &["model.meta.learner"]
+    )]
     fn a_metas_violation_is_refused_under_its_table(#[case] line: &str, #[case] fields: &[&str]) {
         let toml = with_meta(&replaced(META, line));
 

@@ -21,7 +21,8 @@ pub struct PerpetualConfig {
     #[serde(default = "default_budget")]
     #[builder(default = default_budget())]
     pub budget: f32,
-    /// The most boosting rounds, applied below the budget's own stop. No limit if unset.
+    /// The most boosting rounds, applied below the budget's own stop, above nought. No limit if
+    /// unset.
     pub iteration_limit: Option<usize>,
     /// The seed for every draw.
     #[serde(default = "default_seed")]
@@ -98,6 +99,7 @@ impl PerpetualConfig {
     ///
     /// Returns an error if:
     /// - `memory_limit` or `budget` is not a positive finite number.
+    /// - `iteration_limit` is nought, which fits no tree.
     /// - A Huber `delta` is not a positive finite number as an `f32`, the precision perpetual
     ///   takes it in: one under about `1.4e-45` becomes nought, one over about `3.4e38` infinite.
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -110,6 +112,10 @@ impl PerpetualConfig {
             self.budget.is_finite() && self.budget > 0.0,
             "budget {} is not a positive finite number",
             self.budget
+        );
+        anyhow::ensure!(
+            self.iteration_limit != Some(0),
+            "an iteration_limit of 0 fits no tree"
         );
 
         match self.objective {
@@ -150,8 +156,6 @@ impl PerpetualConfig {
 
 impl Learner for PerpetualConfig {
     fn fit(&self, set: &TrainingSet) -> anyhow::Result<Box<dyn Predictor>> {
-        // A config built in code reaches here unchecked, and the library panics on some settings
-        self.validate()?;
         let width = set.width();
         let rows: Vec<&[f64]> = set.rows().collect();
 
@@ -343,22 +347,6 @@ mod tests {
         assert!(high > 0.25 && low < -1.25, "{high}, {low}");
     }
 
-    #[rstest]
-    #[case::of_nought(0.0, "0 GB")]
-    #[case::below_nought(-1.0, "-1 GB")]
-    fn a_memory_limit_of_nothing_is_refused_at_fit(#[case] memory_limit: f32, #[case] limit: &str) {
-        let config = PerpetualConfig::builder()
-            .memory_limit(memory_limit)
-            .build();
-
-        let err = LearnerConfig::Perpetual(config)
-            .fit(&missing_is_one())
-            .unwrap_err()
-            .to_string();
-
-        assert!(err.contains(limit), "{err}");
-    }
-
     fn at(objective: PerpetualObjective) -> PerpetualConfig {
         PerpetualConfig::builder()
             .memory_limit(1.0)
@@ -369,6 +357,7 @@ mod tests {
     /// A config is checked as it loads, before any fit.
     #[rstest]
     #[case::a_memory_limit_of_nought(PerpetualConfig::builder().memory_limit(0.0).build(), "0 GB")]
+    #[case::a_memory_limit_below_nought(PerpetualConfig::builder().memory_limit(-1.0).build(), "-1 GB")]
     #[case::a_memory_limit_not_a_number(
         PerpetualConfig::builder().memory_limit(f32::NAN).build(),
         "NaN GB"
@@ -385,6 +374,10 @@ mod tests {
     #[case::a_budget_not_a_number(
         PerpetualConfig::builder().memory_limit(1.0).budget(f32::NAN).build(),
         "budget"
+    )]
+    #[case::an_iteration_limit_of_nought(
+        PerpetualConfig::builder().memory_limit(1.0).iteration_limit(0).build(),
+        "iteration_limit"
     )]
     #[case::a_huber_delta_of_nought(at(PerpetualObjective::HuberLoss { delta: 0.0 }), "delta")]
     #[case::a_huber_delta_below_nought(at(PerpetualObjective::HuberLoss { delta: -1.0 }), "delta")]
