@@ -16,14 +16,19 @@ use helix_trader::{
     backtest::{Backtest, Commission},
     model::{
         blueprint::ModelBlueprint,
-        calibration::{Ksplit, Line},
-        config::{Margins, ModelConfig},
+        calibration::{CenteredSlope, Line},
+        config::{
+            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+        },
         dataset::DatasetVenue,
         decide::{self, DecisionRule, FeatureRow},
-        features::{Feature, FeatureSet, FeatureSetBuilder, PICKED_FEATURES, side_names},
+        features::{Feature, FeatureSet, FeatureSetBuilder},
         handle::{Decision, Mode, ModelHandle, SettledRows},
         learner::{LearnerConfig, TrainingSet},
-        store::{ModelManifest, Probe, StoredModel, StoredModelSet},
+        store::{
+            ModelCalibration, ModelManifest, ModelRole, Probe, StoredLevel, StoredModel,
+            StoredModelSet,
+        },
         targets::{BracketSpec, Distance, Side, Target, TargetConfig, TargetRow},
     },
     strategy::{
@@ -133,7 +138,7 @@ impl DataActor for ModelProbe {
 
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
         if decide::is_decision(event) {
-            if let Some(decision) = Rc::clone(&self.model).decide(self)? {
+            if let Some(decision) = Rc::clone(&self.model).decide(self, event)? {
                 let now = self.clock().timestamp_ns();
                 self.record.borrow_mut().trades.push((now, decision));
                 let unconverted = Conversions::default().rates();
@@ -141,6 +146,7 @@ impl DataActor for ModelProbe {
             }
             return Ok(());
         }
+
         if !orders::on_time_event(self, event)? {
             Rc::clone(&self.model).on_time_event(self, event)?;
         }
@@ -201,15 +207,50 @@ pub(crate) fn config() -> ModelConfig {
         .target(target())
         .retrain(SignedDuration::from_hours(24))
         .dataset(venue())
-        .window(SignedDuration::from_hours(46))
-        .calibration(SignedDuration::from_hours(12))
-        .margins(Margins {
-            long: Some(R::new(0.0)),
-            short: Some(R::new(0.0)),
+        .levels(Levels {
+            primary: level(
+                SignedDuration::from_hours(46),
+                NetR {
+                    margin: Margin::PerSide(Margins {
+                        long: Some(SideMargin::AtLeast(R::new(0.0))),
+                        short: Some(SideMargin::AtLeast(R::new(0.0))),
+                    }),
+                },
+            ),
+            meta: None,
         })
-        .min_rows(1)
+        .build()
+}
+
+/// Builds a fake learner's level labeled with the net R `rule`: a window of `window`, and a row
+/// fitting each fold at the fewest.
+pub(crate) fn level(window: SignedDuration, rule: NetR) -> LevelConfig {
+    LevelConfig::builder()
+        .label(Label::NetR(rule))
+        .window(window)
+        .min_horizons(1)
         .learner(LearnerConfig::Fake {})
         .build()
+}
+
+/// Returns `config` with its primary trading the sides of `margins`.
+pub(crate) fn with_margins(config: ModelConfig, margins: Margins) -> ModelConfig {
+    let mut config = config;
+    config.levels.primary.label = Label::NetR(NetR {
+        margin: Margin::PerSide(margins),
+    });
+    config
+}
+
+/// Returns the margins of `config`'s primary.
+pub(crate) fn margins_of(config: &ModelConfig) -> Margins {
+    let Label::NetR(NetR {
+        margin: Margin::PerSide(margins),
+    }) = config.levels.primary.label
+    else {
+        panic!("{:?}", config.levels.primary.label);
+    };
+    margins
 }
 
 /// Lets an hourly decision trade even when its predecessor reached its time limit.
@@ -311,6 +352,7 @@ pub(crate) fn requirements() -> DataRequirements {
             instrument_id: InstrumentId::from(ic::INSTRUMENT_ID),
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }
@@ -329,6 +371,7 @@ pub(crate) fn backtest(catalog: &Path, from: Timestamp, to: Timestamp) -> Backte
         bar_types: vec![],
         ticks: requirements().ticks,
         custom: vec![],
+        options: vec![],
         start: from,
         end: to,
         commission: venue().commission,
@@ -483,8 +526,10 @@ pub(crate) fn missing() -> FeatureSetBuilder {
     )
 }
 
-pub(crate) const CALIBRATION: Line = Line {
-    alpha: 0.1,
+/// The centered slope `0.5 (f - 0.1)` of every meta: a meta predicting `f` expects the primary's
+/// `E'` plus it.
+pub(crate) const CALIBRATION: CenteredSlope = CenteredSlope {
+    center: 0.1,
     beta: 0.5,
 };
 
@@ -492,44 +537,43 @@ pub(crate) fn r(tenths: usize) -> f64 {
     (tenths as f64 - 5.0) / 10.0
 }
 
-/// Returns the calibration that leaves each side's prediction as it is, exact to the bit on one
-/// side: the level line is `C' = C`, and for two sides the side call is `D' = D`.
-pub(crate) fn unchanged(config: &ModelConfig) -> Ksplit {
-    Ksplit {
-        level: Line {
-            alpha: 0.0,
-            beta: 1.0,
-        },
-        side_call: (config.margins.sides().count() == 2).then_some(1.0),
-    }
-}
+/// The level line that leaves a one-sided primary's prediction as it is, exact to the bit:
+/// `E' = E`.
+pub(crate) const AS_PREDICTED: Line = Line {
+    alpha: 0.0,
+    beta: 1.0,
+};
 
+/// The model set of a one-sided primary, its model `primary`, and `meta` if any.
 pub(crate) fn model_set(
-    config: &ModelConfig,
     valid_from: Timestamp,
-    sides: Vec<StoredModel>,
+    primary: StoredModel,
     meta: Option<StoredModel>,
 ) -> StoredModelSet {
     StoredModelSet {
         valid_from,
-        sides,
-        calibration: unchanged(config),
-        meta,
+        levels: Levels {
+            primary: StoredLevel::One(Box::new(primary)),
+            meta: meta.map(|meta| StoredLevel::One(Box::new(meta))),
+        },
     }
 }
 
-/// Builds a baseline side model of the probe, for tests that set the models' predictions, which no
-/// train on the fixture's edgeless walk would. It predicts an R of `r(tenths)` whatever the row.
+/// Builds a baseline model of a one-sided primary trading `side` for the probe, for tests that set
+/// the models' predictions, which no train on the fixture's edgeless walk would. It predicts an R
+/// of `r(tenths)` whatever the row, calibrated by `AS_PREDICTED`.
 pub(crate) fn baseline_of(
     features: &Rc<FeatureSet>,
     config: &ModelConfig,
     side: Side,
     tenths: usize,
 ) -> StoredModel {
-    let names = side_names(features.names(), &config.target.payoff_names());
+    let names = features
+        .level(Level::Primary)
+        .side_names(&config.target.payoff_names());
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
-    stored_baseline(features, config, names, Some(side), &set)
+    stored_baseline(features, config, names, ModelRole::of(side), &set)
 }
 
 /// Builds a baseline meta model of the sides, predicting an R of `r(tenths)` whatever the row.
@@ -538,49 +582,50 @@ pub(crate) fn meta_baseline_of(
     config: &ModelConfig,
     tenths: usize,
 ) -> StoredModel {
-    let names: Vec<String> = features
-        .names()
-        .iter()
-        .cloned()
-        .chain(PICKED_FEATURES.map(String::from))
-        .collect();
+    let names = features
+        .level(Level::Meta)
+        .meta_names(&config.target.payoff_names());
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
-    stored_baseline(features, config, names, None, &set)
+    stored_baseline(features, config, names, ModelRole::Meta, &set)
 }
 
 fn stored_baseline(
     features: &Rc<FeatureSet>,
     config: &ModelConfig,
     feature_names: Vec<String>,
-    side: Option<Side>,
+    role: ModelRole,
     set: &TrainingSet,
 ) -> StoredModel {
     let fingerprint = blueprint(Rc::clone(features), config.clone())
         .fingerprint()
         .unwrap();
-    baseline_stored(fingerprint.to_string(), feature_names, config, side, set)
+    baseline_stored(fingerprint.to_string(), feature_names, config, role, set)
 }
 
-/// Builds a model that predicts the mean of its labels, its manifest's baseline, whatever the row.
+/// Builds a model of `role` that predicts the mean of its labels, its manifest's baseline, whatever
+/// the row. A meta is calibrated by `CALIBRATION`, a one-sided primary's model by `AS_PREDICTED`.
 pub(crate) fn baseline_stored(
     fingerprint: String,
     feature_names: Vec<String>,
     config: &ModelConfig,
-    side: Option<Side>,
+    role: ModelRole,
     set: &TrainingSet,
 ) -> StoredModel {
     let width = feature_names.len();
     let model = LearnerConfig::Baseline {}.fit(set).unwrap();
     let probe = vec![0.5; width];
     let prediction = model.predict(&probe).unwrap();
-    let calibration = side.is_none().then_some(CALIBRATION);
+    let calibration = Some(match role {
+        ModelRole::Meta => ModelCalibration::Centered(CALIBRATION),
+        _ => ModelCalibration::Line(AS_PREDICTED),
+    });
     StoredModel {
         manifest: ModelManifest {
             fingerprint,
             feature_names,
             target: config.target.clone(),
-            side,
+            role,
             learner: LearnerConfig::Baseline {},
             calibration,
             baseline: prediction,

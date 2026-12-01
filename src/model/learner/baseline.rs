@@ -66,4 +66,19 @@ mod tests {
 
         assert_eq!(model.predict(&row).unwrap(), 1.75);
     }
+
+    /// `(0.5 * 2.5 + 0.25 * -1.0 + 0.25 * 3.5 + 1.0 * 2.0) / 2.0`.
+    #[rstest]
+    fn predicts_the_weighted_mean_of_the_labels() {
+        let set = TrainingSet::weighted(
+            1,
+            vec![0.0, 1.0, 2.0, 3.0],
+            vec![2.5, -1.0, 3.5, 2.0],
+            vec![0.5, 0.25, 0.25, 1.0],
+        )
+        .unwrap();
+        let model = LearnerConfig::Baseline {}.fit(&set).unwrap();
+
+        assert_eq!(model.predict(&[7.0]).unwrap(), 1.9375);
+    }
 }

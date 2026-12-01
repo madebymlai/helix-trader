@@ -1,3 +1,124 @@
+# Helix Trader 0.3.0
+
+Released on 2026-12-01 (UTC).
+
+### Enhancements
+
+- Added `backtest --trades <path>`, writing each position to Parquet with the R its trade was sent at, a model decision's expected R and the entry's bid and ask
+- Added `FeatureSetBuilder::event_filter`: a model strategy's indicator that limits its decisions, dataset rows and trades to the grid ticks it marks as events
+- Added `EventTimes`, the times an edge event filter records, so live keeps an event that a later one read before a late decision callback would replace
+- Added the example strategy `model_cross`: `model_ema` with an event filter, a cross of the simple averages of Nautilus' MACD (`config/model_cross.toml`)
+- Added option series to `[data] series`, `{ data, option_underlying, products, expiries }`, replayed by a backtest and a dataset run on GLBX and OPRA
+- Added the dated futures an option series on a futures root sits on to what it reads, so Nautilus' cache holds each underlying's price
+- Added `Rotator`, which moves a strategy's option series through their sets at each expiry and refresh, in a backtest and live
+- Added `OptionSetHandler`, a feature's reset hook at each change of an option series' set, and `TickRule`, signing trades that carry no aggressor side
+- Added CME Globex options to LSE's history: a `GLBX` option (`OGF27 P3500.GLBX`) is found in LSE's `cme_options` by name, right and expiry
+- Added LSE's aggressor side to the trades of `GLBX` contracts and options and `XNAS` stocks; trades LSE gives no side keep none
+- Added option series to `fill-catalog`: each product's definitions from Databento by parent symbol, then each contract's trades over its slices in the set
+- Added the example strategy `model_option_flow`: gold options' premium signed by side and weighted by Nautilus' delta (`config/model_option_flow.toml`)
+- Added option series to live runs: definitions from IB's option chain at the start and before each refresh, trades from LSE as each contract joins the set
+- Added `option_underlyings` to LSE's client config: an OPRA underlying's chain and a GLBX underlying's options at Level 1, trades with their aggressor side
+- Added `Declared::primary` and `Declared::meta`: a model strategy's feature read by one level alone, its level in the dataset fingerprint
+- Added `LastValue`: a feature of the latest point of a custom series, declared from an empty `[indicators]` table and read by a `ReadCustom`
+- Added a warning on a live or backtest decision not made for a reference size of none, naming the reference stake, the dataset balance and the one R
+- Added the picked side's payoff features to a filtering meta's row, after its features and before `PICKED_FEATURES`
+- Added `TrainingSet::weighted`, a weight per row that every learner fits by, and `model::spans`, each row's uniqueness and overlap kernel
+- Added out-of-fold calibration: 5 purged, re-based folds over the whole window, with published models fitted on all of it
+- Added shrinkage of each calibration slope by its t-statistic under a Horseshoe prior, its variance over the overlap of the rows' trades (`Spans`)
+- Added LightGBM `min_sum_hessian_in_leaf` (default `200.0`, counting leaf horizons) and restored `min_data_in_leaf` default to `20` (raw rows)
+- Added load-time and fit-time warnings when a LightGBM level cannot form two leaves and will fit a constant model
+- Added `LevelFeatures::pair_names` and `pair_row`: a two-sided primary's row of its features, then `mean_<p>` and `diff_<p>` of the sides' payoffs
+- Added `"any"` as a side's margin in `[model.primary]`'s per-side `margin` (`SideMargin::Any`), which any finite expected R clears
+- Added LightGBM's `lambda_l2`, `bagging_fraction`, `bagging_freq`, `extra_trees`, `min_gain_to_split` and `max_depth`, each off by default
+- Added an opt-in Huber `objective` to LightGBM (`huber`) and PerpetualBooster (`huber_loss`); squared loss stays the default
+- Added load-time checks of PerpetualBooster's `memory_limit`, `budget`, `iteration_limit` and `objective`, and of any learner's at `LearnerConfig::fit`
+- Added an average bag's rows and horizons to the LightGBM warnings of a level that cannot split, while it bags
+- Added the `ridge` learner, `learner = { kind = "ridge", lambda = 1.0 }`: a penalized line on standardized features, on squared error or Huber's loss
+- Added each calibrated level's picks to `train`'s report: the rows of its window its rule picks on its out-of-fold predictions
+
+### Breaking Changes
+
+- Changed `[model]` to share `decision`, `target`, `retrain` and `dataset`; move `window`, `min_horizons` (was `min_rows`) and `learner` to `[model.primary]`
+- Changed `[model.meta]` to take a `label`; write `margin = "0.2R"` as `label = { net_r = { margin = "0.2R" } }`
+- Changed `[model] margins` to the primary's label's `margin`; write `label = { net_r = { margin = { long = "0.5R" } } }` in `[model.primary]`
+- Changed the store version to 18 and a model set to a directory per level, `primary/` and `meta/`; train again
+- Changed `ModelConfig`, `StoredModelSet` and `ModelSet` to hold their levels in `Levels`, and replaced `MetaConfig` with `LevelConfig`; read each level there
+- Removed `MetaMargin`; a meta's margin is the `R` of its `label`'s `Margin::Single`, taken at `R::reached_by`
+- Renamed `Fits::sides`, `Reached::sides` and train's `Rows of the sides` to `primary`; match `Rows of the primary`
+- Changed the dataset version to 13, so every dataset and model store is keyed anew; build the datasets and train again
+- Replaced `side_names`, `side_row`, `meta_names` and `meta_row` with `LevelFeatures`'s; take a level's from `FeatureSet::level`
+- Changed `DecidingModels::decide` to take each side's payoff features; read `DatasetRow::payoffs`
+- Changed `ModelHandle::decide` to take the decision timer's `TimeEvent` and decide at its scheduled time; pass it the event `on_time_event` gets
+- Changed a model target ATR without `bar_interval` to be refused on a decision interval under one minute; set its `bar_interval`
+- Changed `Backtest` and `DataRequirements` to take `options` and `Series` to have `Options`; set `options: vec![]` where no option series is read
+- Changed `Subscriptions::roll` to take what the option series read, kept on the pre contract; pass `Rotator::reads`, or `&[]` with no option series
+- Changed `Mode::Live` to take `limits`, the contracts the run's live data streams at once; pass `venues::stream_limits`, or `StreamLimits::default()`
+- Changed `LevelFeatures::meta_names` to take the picked side's payoff names and `meta_row` each side's payoff and the `Picked`; pass them
+- Removed `FeatureSetBuilder::custom` and `FeatureSet::handled_custom`; declare a `LastValue` from its table and read `FeatureSet::custom`
+- Changed the `warmup` of `config/model_ema.toml`, `model_cross.toml` and `model_option_flow.toml` to `336h`; build their datasets and train again
+- Changed a dataset run to fail on a side whose reference size rounds to none, as on a denial; raise `[model] dataset`'s `balance` or `[trade] risk`
+- Changed `NoTarget` to display its cause, carry its instrument and, on `NoSize`, the stake and balance; match the variants' new fields
+- Changed `Targets::open` to take the run's `SettledRows`, which a size of none fails; pass the rows `on_order_denied` takes
+- Changed the dataset balance of `model_ema`, `model_cross` and `model_option_flow` to 100,000 USD; build their datasets and train again
+- Removed `calibration` from `[model.primary]` and `[model.meta]`, refused at load; remove the key, as a level is calibrated out of fold
+- Renamed `min_rows` to `min_horizons` (refused at load), counting each fold's independent horizons (`Horizons`); rename and size against those
+- Changed LightGBM's `min_data_in_leaf` default to `20` (raw rows) and moved the `200.0` floor to `min_sum_hessian_in_leaf` (horizons); set it for short windows
+- Changed `PICKED_FEATURES` to `picked_side`, `expected_r`, `signed_side_call` and `level`; train again
+- Replaced the payoff feature `entry_cost` with `spread_r` and `commission_r`, the round trip's spread and commission; build the datasets and train again
+- Changed `Ksplit`'s side call to a `CenteredSlope` and `apply` to take both predictions, dropping `fit`; read `beta` and `center`, fit each part by its `fit`
+- Changed `Reached` to hold `Rows` with `Slice` (rows and `Horizons`) and `min_horizons`, and `train` to report them; match the new lines
+- Changed a two-sided primary to a level model on `(Y_L + Y_S) / 2` and a side-call model on `Y_L - Y_S`, in `level.json` and `side_call.json`; train again
+- Changed `Pair` to an enum of `OneSide` and `Orthogonal`, as `StoredLevel` is, and `ModelManifest::side` to `role`; read `Pair::expect` and match `ModelRole`
+- Removed `SideRow` and `DatasetRow::side`; build a level's row by `LevelFeatures::side_row` or `pair_row` from `DatasetRow::payoffs`
+- Renamed `SideModel` to `ComponentModel`, removed `Pair::new` and `Pair::side`, and changed `StoredModel::load` to take its `ModelRole`; build a `Pair` variant
+- Changed `DecidingModels::pick_among` to take the primary's features and each side's payoffs; pass `DatasetRow::payoffs`
+- Changed `Margins` and `payoff::pick` to hold each side's margin as a `SideMargin`; write a margin `r` as `SideMargin::AtLeast(r)`
+- Changed `LightGbmConfig` and `PerpetualConfig` to hold their regularization and `objective`; build them by `builder()` or add the fields to literals
+- Changed `[model.meta]` to learn its pick's R less the primary's `E'`, calibrated by a `CenteredSlope`, and to expect `E'` plus it; train again
+- Changed `ModelManifest::calibration` to a `ModelCalibration` and a meta's model to `LoadedMeta`; match its variant, load it by `StoredModel::load_meta`
+
+### Fixes
+
+- Fixed a `GLBX` book deltas fill or warmup from LSE failing at its orders' first trade row; LSE's trade and fill rows give no delta
+- Fixed backtests dropping a fill's P&L when the account cannot book its commission's currency, now refused before the run, naming the pair that converts it
+- Fixed the backtest report listing a converted commission as `Commission outside PnL`; each cost is in the currency its account books it in
+- Fixed a staged file overlapping the catalog failing every later promotion and clean stop; it is set aside as `.feather.refused`
+- Fixed a catalog path not in UTF-8 opening the catalog at its lossy conversion; it is now refused, naming the path
+- Fixed a train weighing rows whose trades overlap as independent: each row of a fold or window fit is weighted by its uniqueness
+- Fixed a filtering meta reading the primary's side call unsigned by the side picked, which its trees had to split on the side to read
+- Fixed a model entry's `EXPECTED_R:` tag holding the primary's expected R when a meta took its trade; it holds the meta's
+- Fixed `entry_cost` mixing the round trip's spread with one fill's commission, so one value held different drags on a time-only target
+- Fixed a calibration slope clipped at 1.5, which held a regularized learner's expected R under what its predictions foresee
+
+### Internal Improvements
+
+- Changed the folders of the example strategies to `src/strategy/examples/<name>/`; their modules and command-line names stay as they were
+- Changed `replayed_quotes` to document its batch read as Nautilus' own API rather than a `Temporary` workaround
+- Changed the Nautilus pin to `067cfa2`
+- Added gated live tests filling a day of a CME option's trades and of an option series from LSE, their definitions from Databento
+- Added drift tests of IB's and Databento's definitions of a GLBX and an OPRA option and of IB's weekly expiry against LSE's listing, and a gated IB chain test
+- Changed the files vendored from `nautilus_engineering` to `6d56c40`: markdownlint-cli2 0.24.2 and two rustfmt options
+- Changed the Rust formatting check to `nautilus_engineering`'s `check-rust-formatting`, over whole files and module declaration order
+- Changed the gated option series fill test to count each contract once, beside the definition recording its window's day as asked
+- Added synthetic calibration scenarios at a cost drawn per decision and on 1R and 2R brackets, and the calibrated level's error against the true level
+- Added synthetic calibration scenarios of a regularized LightGBM of 30 rounds, at a learning rate of 0.01 on an edge and of 0.001 on none
+- Added synthetic calibration scenarios of a weak edge over 10 features, a small window, tail and fat-tailed edges, a tight margin, Huber and PerpetualBooster
+- Added synthetic calibration scenarios of Ridge on fifteen features: a weak linear edge under normal and fat-tailed noise, Huber's loss on the latter, and none
+- Added synthetic scenarios of a meta behind a primary of `"any"`: a regime-conditional edge, a meta feature of noise, and no edge
+
+### Documentation Updates
+
+- Added `src/strategy/examples/README.md`: the example strategies are reference implementations, not for production, and their results are no evidence
+- Added to the model guide the measured cost of a one-second decision grid against one minute, in a train and in a backtest
+- Changed the README's quick-start commands to wrap over several lines, so they read without scrolling
+- Added to the LSE READMEs how Nautilus' `GreeksCalculator` takes a dividend yield for an option's cost of carry
+- Changed the model guide's warmup to state the closure rule alone, each example config working out its own warmup in a comment
+- Changed the model guide to describe a two-sided primary's level and side-call models, their payoff row, calibration, roles and files
+- Added a `Learners` section to the model guide on linear vs. tree learners and squared vs. Huber loss, linked from the strategy guide
+- Changed the module READMEs into short sections and lists, each fact in one home, probe results and capture history removed
+
+---
+
 # Helix Trader 0.2.0
 
 Released on 2026-11-20 (UTC).

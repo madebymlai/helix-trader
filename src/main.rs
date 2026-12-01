@@ -64,7 +64,8 @@ enum Command {
     /// Trains the strategy's models at one time, or at each retrain time in a span, for those
     /// without a model valid from that time. Replays the days its dataset lacks. Prints a report
     /// for each train: the model set published or already published, or why the train failed, plus
-    /// its times, memory, dataset days and rows per slice. Fails if any train failed.
+    /// its times, memory, dataset days, rows per slice and each calibrated level's picks of its
+    /// window's rows. Fails if any train failed.
     Train(Box<TrainArgs>),
 }
 
@@ -123,6 +124,12 @@ struct BacktestArgs {
     /// The backtest refuses to run if the store holds no model to trade on at its start.
     #[arg(long, default_value = "models")]
     models: PathBuf,
+    /// The Parquet file to write each position of the run to, one row each, open ones included:
+    /// Nautilus' columns of a position, whether it is an archived cycle, then the R its trade was
+    /// sent at, the expected R of the model decision that sent it and the bid and ask quoted at its
+    /// send. Left out, none is written.
+    #[arg(long, value_parser = parse_trades_file)]
+    trades: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -266,6 +273,15 @@ fn parse_time(s: &str) -> Result<Timestamp, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Refuses a trades file that names no file, such as `/` or `out/..`, before the run.
+fn parse_trades_file(s: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(s);
+    match path.file_name() {
+        Some(_) => Ok(path),
+        None => Err(format!("{s} names no file")),
+    }
+}
+
 /// Explicit, since clap would otherwise pick `Money: From<&str>`, which panics.
 fn parse_money(s: &str) -> Result<Money, String> {
     s.parse()
@@ -307,6 +323,7 @@ async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     // Before any config loads, since its custom series are checked against Nautilus' registry
     venues::register_custom_data();
+
     match Cli::parse().command {
         Command::FillCatalog(args) => run_fill_catalog(args).await,
         Command::Backtest(args) => run_backtest(&args),
@@ -350,6 +367,7 @@ fn run_backtest(args: &BacktestArgs) -> anyhow::Result<()> {
         end,
         ticks: requirements.ticks,
         custom: requirements.custom,
+        options: requirements.options,
         commission: args.commission.commission(),
         latency: args.latency,
         pairs: pairs.to_vec(),
@@ -375,10 +393,10 @@ impl<B: FnOnce(DataRequirements, &[InstrumentId]) -> Backtest> Visitor for Backt
     fn plain<S: PlainStrategy>(self) -> Self::Output {
         let config = load_config::<S::Params>(&self.args.run.config)?;
         let backtest = (self.backtest)(config.data_requirements(), &config.trade.untraded_pairs());
-        backtest.refuse_balance(&config.trade)?;
+        backtest.refuse_accounts(&config.trade)?;
         let outcome = backtest.run(S::backtest(config)?)?;
         print!("{}", backtest::report(&outcome));
-        Ok(())
+        write_trades(self.args, &outcome)
     }
 
     fn model<S: ModelStrategy>(self) -> Self::Output {
@@ -399,7 +417,7 @@ fn backtest_on_models<S: ModelStrategy>(
     let (start, end) = args.run.window()?;
     let config = load_config::<S::Params>(&args.run.config)?;
     let backtest = backtest(config.data_requirements(), &config.trade.untraded_pairs());
-    backtest.refuse_balance(&config.trade)?;
+    backtest.refuse_accounts(&config.trade)?;
     let (catalog, models) = (&args.run.catalog, &args.models);
     let run = DatasetRun {
         catalog: catalog.clone(),
@@ -450,7 +468,22 @@ fn backtest_on_models<S: ModelStrategy>(
         ),
     }
     println!("Models trained at: {trained_at} ([model] dataset)");
+    write_trades(args, &outcome)?;
     print!("{}", walk.scores(start, end)?);
+    Ok(())
+}
+
+/// Writes the positions of `outcome` to the trades file `args` names, if any, and says so.
+fn write_trades(args: &BacktestArgs, outcome: &backtest::Outcome) -> anyhow::Result<()> {
+    let Some(path) = &args.trades else {
+        return Ok(());
+    };
+    outcome.trades.write(path)?;
+    println!(
+        "Trades: {} positions written to {}",
+        outcome.trades.batch().num_rows(),
+        path.display()
+    );
     Ok(())
 }
 
@@ -535,6 +568,7 @@ async fn live_on_models<S: ModelStrategy>(args: &LiveArgs, live: &Live) -> anyho
     );
     let mode = Mode::Live {
         models: args.models.clone(),
+        limits: venues::stream_limits(&requirements).await?,
     };
     let strategy = S::new(config, mode)?;
     live.run(&requirements, &strategy.warmup(), strategy, retraining)
@@ -586,7 +620,8 @@ impl DatasetRun {
     /// Returns an error if:
     /// - The strategy cannot be built.
     /// - The run fails.
-    /// - A target's order was denied (`SettledRows::take`).
+    /// - A target's order was denied, or a side's reference size rounds to none
+    ///   (`SettledRows::take`).
     fn replay<S: ModelStrategy>(
         &self,
         config: &StandardConfig<S::Params>,
@@ -602,6 +637,7 @@ impl DatasetRun {
             bar_types: requirements.bar_types,
             ticks: requirements.ticks,
             custom: requirements.custom,
+            options: requirements.options,
             start,
             end,
             commission: venue.commission,
@@ -990,7 +1026,7 @@ mod tests {
     fn a_failed_train_fails_with_the_reason() {
         let t: Timestamp = "2026-10-23T00:00:00Z".parse().unwrap();
         let kept = Outcome::Failed(Failure::Error(
-            "34 rows in the fit slice, fewer than min_rows 35".to_string(),
+            "36 rows to fit fold 5 of 5 on, fewer than min_horizons 37".to_string(),
         ));
         let published = Outcome::Published {
             model_set: PathBuf::from("models/2026-10-23T00:00:00Z"),
@@ -1001,7 +1037,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(err.contains("34") && err.contains("35"), "{err}");
+        assert!(err.contains("36") && err.contains("37"), "{err}");
         assert!(reported(Meter::start(), t, &published.into()).is_ok());
         assert!(reported(Meter::start(), t, &already.into()).is_ok());
     }
@@ -1038,6 +1074,7 @@ mod tests {
     fn every_subcommand_takes_the_strategy_by_name() {
         let backtest = backtest_required();
         let live = ["ema", "--config", "ema.toml"];
+
         for (subcommand, argv) in [
             ("fill-catalog", &REQUIRED[..]),
             ("backtest", &backtest[..]),

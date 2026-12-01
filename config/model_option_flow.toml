@@ -1,0 +1,69 @@
+# Model option flow (`src/strategy/examples/model_option_flow/`), read into
+# `ModelOptionFlowConfig`: the example strategy of an option series. It
+# trades IC's gold on a model of the flow of gold's options on CME, the
+# premium their trades paid, signed by side and weighted by delta:
+#   cargo run --release -- fill-catalog model_option_flow --config config/model_option_flow.toml --start ... --end ...
+#   cargo run --release -- train model_option_flow --config config/model_option_flow.toml --from ... --to ...
+#   cargo run --release -- backtest model_option_flow --config config/model_option_flow.toml ...
+# A backtest trains nothing: train the retrain times of its span first. A
+# live run reads the options IB lists and streams their trades from LSE.
+# Every field is described in `src/strategy/README.md`; option series in
+# `src/option_series/README.md`.
+
+# Defaults to MODEL_OPTION_FLOW-001 when left out. The strategy id keys the
+# model's store.
+# [base]
+# strategy_id = "MODEL_OPTION_FLOW-001"
+
+[data]
+# The series read:
+# - IC's gold, the traded instrument, as hourly bars of its mid, which the
+#   target's ATR reads.
+# - The trades of gold's options on GC at their two nearest expiries, across
+#   the monthly OG and the Friday weeklies OG1 to OG4, and of the dated
+#   futures they sit on, which put the underlying's price in the cache for
+#   Nautilus' GreeksCalculator. OG5, the weekly of a month's fifth Friday, is
+#   listed only in such months, and a series naming a product with no
+#   definition over the run is refused: add it for a span that holds one.
+series = [
+  { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
+  { data = "trades", option_underlying = "GC.GLBX", products = [
+    "OG",
+    "OG1",
+    "OG2",
+    "OG3",
+    "OG4",
+  ], expiries = 2 },
+]
+# In calendar time, as Model EMA's: 14 days hold about 230 of gold's hourly
+# bars across its weekend closure, enough for the target's 14-bar ATR to
+# forget where a replay started, a holiday weekend included, and well over
+# the flow's day. A live start requests 14 days of trades of each option of
+# the set and each future it sits on.
+warmup = "336h"
+
+# The option flow, the model's one feature: over the last day of option
+# trades, each one's premium (its price times its size times the option's
+# multiplier, 100 troy ounces) signed by its side and weighted by its delta,
+# Nautilus' Black-76 at the exact time to expiry. Its window keys the
+# dataset and the models by value.
+[indicators.flow]
+window = "24h"
+
+[trade]
+instruments = [{ instrument_id = "XAUUSD.ICMARKETS" }]
+risk = "0.5%"
+
+[model]
+decision = { every = "1h" }
+target = { bracket = { take_profit = { atr = 2.0 }, stop = { atr = 1.0 }, atr = { period = 14, ma_type = "WILDER" } }, limit = "45m" }
+# LSE stores CME options' trades from mid-2025 only, so the models are
+# retrained weekly on the last 120 days, calibrated out of fold over them.
+retrain = "168h"
+dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
+
+[model.primary]
+label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
+window = "2880h"
+min_horizons = 20
+learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.05, num_leaves = 4, min_sum_hessian_in_leaf = 20.0 }

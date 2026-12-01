@@ -56,10 +56,11 @@ const CONFIG: &str = r#"
     decision = { every = "1h" }
     target = { bracket = { take_profit = { atr = 1.5 }, stop = { bps = 7.5 }, atr = { period = 3 } }, limit = "45m" }
     retrain = "24h"
+
+    [model.primary]
     window = "46h"
-    calibration = "12h"
-    margins = { long = "0R", short = "0R" }
-    min_rows = 1
+    label = { net_r = { margin = { long = "0R", short = "0R" } } }
+    min_horizons = 1
     learner = { kind = "fake" }
 "#;
 
@@ -115,6 +116,7 @@ fn print(features: &[String], payoff: &[String], rows: &[DatasetRow]) -> String 
     for name in features {
         write!(out, ",{name}").unwrap();
     }
+
     for side in ["long", "short"] {
         for name in payoff {
             write!(out, ",{side}_{name}").unwrap();
@@ -124,6 +126,7 @@ fn print(features: &[String], payoff: &[String], rows: &[DatasetRow]) -> String 
         ",long_pnl,long_commission,long_exit,long_unit,short_pnl,short_commission,short_exit,\
          short_unit\n",
     );
+
     for row in rows {
         write!(
             out,
@@ -148,6 +151,7 @@ fn print(features: &[String], payoff: &[String], rows: &[DatasetRow]) -> String 
             .chain(&row.long_payoff)
             .chain(&row.short_payoff)
             .chain(&sides);
+
         for value in values {
             write!(out, ",{value}").unwrap();
         }

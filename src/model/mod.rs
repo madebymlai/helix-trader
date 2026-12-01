@@ -9,14 +9,16 @@
 //! - `dataset`: the settled rows of a strategy, stored by day in the catalog. Its coverage is the
 //!   cache of the days built.
 //! - `learner`: the model port.
+//! - `spans`: how much the trade horizons of rows overlap, giving each row's uniqueness for
+//!   weighted fits and the Gram overlap kernel for calibration.
 //! - `calibration`: maps a pair's predictions of R to each side's expected R, and a meta's
 //!   predictions to its expected R.
 //! - `payoff`: the side a decision trades, picked by its expected R.
 //! - `config`: the model section of a strategy's config.
 //! - `blueprint`: what the config alone determines about the model, validated.
-//! - `train`: fits a model for each side on a window of the dataset less the calibration slice.
-//!   Calibrates the models together on that slice, and publishes them with the meta's model as one
-//!   model set in the `store`. It judges none of their figures.
+//! - `train`: fits a model for each side on a window of the dataset. Calibrates the models
+//!   together on their out-of-fold predictions of the window, and publishes them with the meta's
+//!   model as one model set in the `store`. It judges none of their figures.
 //! - `earnings` and `score`: what a decision took and earned on rows, and how its expected R met
 //!   the R realized.
 //! - `deciding`: the side picked among the models valid at a time, and the meta's margin.
@@ -51,6 +53,7 @@ pub mod payoff;
 pub mod report;
 pub mod schedule;
 pub mod score;
+pub mod spans;
 pub mod store;
 pub mod targets;
 pub mod train;
@@ -76,7 +79,7 @@ pub trait ModelPart: Part {
     /// Builds the features its model decides on from `config`.
     ///
     /// It builds one feature for each indicator it declares (`Part::INDICATORS`), from that
-    /// indicator's table in `config.indicators`, or a raw feature of custom data. The load calls
+    /// indicator's table in `config.indicators`. The load calls
     /// it once those tables build.
     ///
     /// # Errors
@@ -104,6 +107,7 @@ pub fn reads<P: ModelPart>(config: &StandardConfig<P>) -> ConfigResult<Vec<Serie
         .map(Series::Bars)
         .chain(features.ticks().into_iter().map(Series::Ticks))
         .chain(features.custom().into_iter().map(Series::Custom))
+        .chain(features.options().into_iter().map(Series::Options))
         .collect();
     let model = config.model();
 
@@ -116,7 +120,7 @@ pub fn reads<P: ModelPart>(config: &StandardConfig<P>) -> ConfigResult<Vec<Serie
         let atr_reads = |series: &Series| match series {
             Series::Bars(bar_type) => *bar_type == atr.bar_type,
             Series::Ticks(ticks) => built_of.contains(&ticks.catalog_key()),
-            Series::Custom(_) => false,
+            Series::Custom(_) | Series::Options(_) => false,
         };
         let by_atr: Vec<Series> = config
             .data
@@ -235,14 +239,17 @@ mod tests {
     use jiff::SignedDuration;
     use nautilus_common::config::ConfigError;
     use nautilus_indicators::indicator::Indicator;
-    use nautilus_model::{data::NautilusDataType, identifiers::StrategyId};
+    use nautilus_model::{
+        data::{CustomData, NautilusDataType},
+        identifiers::StrategyId,
+    };
     use nautilus_trading::strategy::StrategyConfig;
     use rstest::rstest;
     use serde::{Deserialize, Serialize};
 
     use super::*;
     use crate::{
-        model::features::Feature,
+        model::features::{Feature, LastValueArgs, ReadCustom},
         strategy::{Declaration, Declared, EmaArgs, IndicatorArgs},
     };
 
@@ -286,6 +293,18 @@ mod tests {
     }
 
     const SPAN: Declared<SpanArgs> = Declared::new("span");
+
+    /// Reads 0 of any point.
+    struct Zero;
+
+    impl ReadCustom for Zero {
+        fn read(_data: &CustomData) -> anyhow::Result<f64> {
+            Ok(0.0)
+        }
+    }
+
+    /// The last point of each custom series among the probe's features.
+    const LAST: Declared<LastValueArgs<Zero>> = Declared::new("last");
     /// An EMA that the probe's own logic would build, `[indicators.filter]`. It is not a feature.
     const FILTER: Declared<EmaArgs> = Declared::new("filter");
 
@@ -297,7 +316,7 @@ mod tests {
 
     impl Part for ProbeParams {
         const INSTRUMENTS: usize = 1;
-        const INDICATORS: &'static [&'static dyn Declaration] = &[&SPAN, &FILTER];
+        const INDICATORS: &'static [&'static dyn Declaration] = &[&SPAN, &LAST, &FILTER];
         const TAKES_MODEL: bool = true;
 
         fn default_base() -> StrategyConfig {
@@ -315,22 +334,32 @@ mod tests {
     impl ModelPart for ProbeParams {
         fn features(config: &StandardConfig<Self>) -> ConfigResult<Rc<FeatureSet>> {
             let tables = &config.indicators;
-            let builder = config.own.features.iter().enumerate().try_fold(
-                FeatureSet::builder(),
-                |builder, (i, series)| match series {
-                    Series::Bars(_) => Ok(builder.feature(slice::from_ref(series), SPAN, tables)),
-                    Series::Ticks(ticks) => match &ticks.data {
-                        NautilusDataType::QuoteTick | NautilusDataType::TradeTick => {
+            let builder =
+                config
+                    .own
+                    .features
+                    .iter()
+                    .try_fold(FeatureSet::builder(), |builder, series| match series {
+                        Series::Bars(_) => {
                             Ok(builder.feature(slice::from_ref(series), SPAN, tables))
                         }
-                        data => Err(ConfigError::invalid_value(
+                        Series::Ticks(ticks) => match &ticks.data {
+                            NautilusDataType::QuoteTick | NautilusDataType::TradeTick => {
+                                Ok(builder.feature(slice::from_ref(series), SPAN, tables))
+                            }
+                            data => Err(ConfigError::invalid_value(
+                                "features",
+                                format!("the probe reads no {data}"),
+                            )),
+                        },
+                        Series::Custom(_) => {
+                            Ok(builder.feature(slice::from_ref(series), LAST, tables))
+                        }
+                        Series::Options(options) => Err(ConfigError::invalid_value(
                             "features",
-                            format!("the probe reads no {data}"),
+                            format!("the probe reads no {options}"),
                         )),
-                    },
-                    Series::Custom(custom) => Ok(builder.custom(custom, &i.to_string(), |_| 0.0)),
-                },
-            )?;
+                    })?;
             builder
                 .build()
                 .map_err(|e| ConfigError::invalid_value("features", format!("{e:#}")))
@@ -348,6 +377,8 @@ mod tests {
     const TABLES: &str = r#"
         [indicators.span]
         span = "15m"
+
+        [indicators.last]
 
         [indicators.filter]
         period = 5
@@ -392,10 +423,11 @@ mod tests {
             decision = {{ every = "1h" }}
             target = {target}
             retrain = "24h"
+
+            [model.primary]
             window = "48h"
-            calibration = "12h"
-            margins = {{ long = "0.5R", short = "0.5R" }}
-            min_rows = 30
+            label = {{ net_r = {{ margin = {{ long = "0.5R", short = "0.5R" }} }} }}
+            min_horizons = 30
             learner = {{ kind = "baseline" }}
             "#,
             features.join(", "),

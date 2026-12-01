@@ -206,6 +206,7 @@ fn child(command: &mut Command) -> Retrained {
         })
     });
     let mut tail = VecDeque::with_capacity(STDERR_TAIL);
+
     if let Some(stderr) = child.stderr.take() {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             log::warn!("{line}");
@@ -398,7 +399,10 @@ impl RetrainActor {
     ///
     /// Returns an error if the catalog cannot be read.
     fn lacking(&self, at: Timestamp) -> anyhow::Result<Option<String>> {
-        let catalog = ParquetDataCatalog::new(&self.catalog, None, None, None, None);
+        let catalog = ParquetDataCatalog::builder()
+            .uri(&self.catalog)
+            .build()
+            .with_context(|| format!("opening the catalog {}", self.catalog.display()))?;
 
         for slice in self.requirements.slices(at, at) {
             let (data_type, identifier) = &slice.series.key();
@@ -432,6 +436,7 @@ impl DataActor for RetrainActor {
             .models
             .model_sets()
             .context("listing the model sets, of which the latest retrain time's is trained")?;
+
         if model_sets.contains(&latest) {
             return Ok(());
         }
@@ -552,14 +557,14 @@ mod tests {
     fn a_failing_child_fails_with_the_error_it_printed_last() {
         let launcher = shell(
             "echo 'ERROR a log line of the replay' >&2; \
-             echo 'Error: failed: 34 rows in the fit slice, fewer than min_rows 35' >&2; \
+             echo 'Error: failed: 36 rows to fit fold 5 of 5 on, fewer than min_horizons 37' >&2; \
              exit 1",
         );
 
         assert_eq!(
             launcher.launch(at("2026-10-22T00:00:00Z")).wait(),
             Retrained::Failed(
-                "failed: 34 rows in the fit slice, fewer than min_rows 35".to_string()
+                "failed: 36 rows to fit fold 5 of 5 on, fewer than min_horizons 37".to_string()
             )
         );
     }
@@ -636,6 +641,7 @@ mod tests {
                 bar_types: vec![],
                 ticks: vec![quotes(AUD), quotes(EUR)],
                 custom: vec![],
+                options: vec![],
                 warmup: SignedDuration::ZERO,
             },
             store(&dir.join("models")),
@@ -677,7 +683,7 @@ mod tests {
         Launcher::in_process(move |at| {
             finish.send(at).unwrap();
             Outcome::Failed(Failure::Error(
-                "34 rows in the fit slice, fewer than min_rows 35".to_string(),
+                "36 rows to fit fold 5 of 5 on, fewer than min_horizons 37".to_string(),
             ))
             .into()
         })
@@ -906,8 +912,10 @@ mod tests {
         time: &str,
     ) -> Timestamp {
         let deadline = Instant::now() + Duration::from_secs(60);
+
         loop {
             actor.on_time_event(&fired(time)).unwrap();
+
             if let Ok(at) = finished.recv_timeout(Duration::from_millis(10)) {
                 return at;
             }
@@ -957,7 +965,7 @@ mod tests {
         let mut refused = daily_on(
             dir.path(),
             shell(
-                "echo 'Error: failed: 34 rows in the fit slice, fewer than min_rows 35' >&2; \
+                "echo 'Error: failed: 36 rows to fit fold 5 of 5 on, fewer than min_horizons 37' >&2; \
                  exit 1",
             ),
         );
@@ -984,8 +992,8 @@ mod tests {
                 "ERROR",
                 &[
                     "2026-10-22T00:00:00Z",
-                    "failed: 34 rows in the fit slice, fewer than \
-                     min_rows 35",
+                    "failed: 36 rows to fit fold 5 of 5 on, fewer than \
+                     min_horizons 37",
                 ]
             ),
             "{lines:#?}"

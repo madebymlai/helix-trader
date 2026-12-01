@@ -7,7 +7,7 @@ use nautilus_common::{
     msgbus::{self, ShareableMessageHandler, switchboard::get_custom_topic},
     timer::TimeEventCallback,
 };
-use nautilus_core::UUID4;
+use nautilus_core::{UUID4, datetime::NANOSECONDS_IN_MILLISECOND};
 use nautilus_model::{
     data::{QuoteTick, TradeTick},
     enums::AggressorSide,
@@ -22,7 +22,10 @@ use nautilus_trading::{
 use rstest::rstest;
 
 use super::*;
-use crate::strategy::{Declared, EmaArgs, IndicatorsConfig, Series};
+use crate::{
+    model::features::{NoEvent, testing::RISE},
+    strategy::{Declared, EmaArgs, IndicatorsConfig, Series},
+};
 
 const STRATEGY: &str = "PROBE-001";
 const AUD: &str = "AUD/USD.SIM";
@@ -87,6 +90,7 @@ fn tables() -> IndicatorsConfig {
         r#"
         mid = { period = 1, price_type = "MID" }
         mid_2 = { period = 2, price_type = "MID" }
+        rise = { step = 0.0 }
         "#,
     )
     .unwrap()
@@ -113,6 +117,16 @@ fn quote_of(instrument: &str, mid: f64, ns: u64) -> QuoteTick {
 
 fn quote(mid: f64) -> QuoteTick {
     quote_of(AUD, mid, NOW - SECOND)
+}
+
+/// The decision timer's event scheduled at `ns`.
+fn fired(ns: u64) -> TimeEvent {
+    TimeEvent::new(
+        DECISION_TIMER.into(),
+        UUID4::new(),
+        UnixNanos::from(ns),
+        UnixNanos::from(ns),
+    )
 }
 
 fn published() -> Rc<RefCell<Vec<FeatureRow>>> {
@@ -235,13 +249,30 @@ fn another_timer_is_no_decision() {
 }
 
 #[rstest]
+#[should_panic(expected = "EMA-HOLD:O-1 is no decision")]
+fn another_timers_event_is_refused_as_a_decision() {
+    let (probe, _clock) = registered(NOW);
+    let hold = TimeEvent::new(
+        "EMA-HOLD:O-1".into(),
+        UUID4::new(),
+        UnixNanos::from(NOW),
+        UnixNanos::from(NOW),
+    );
+
+    let _ = decide(&probe, &hold, &features(), every(15), aud());
+}
+
+#[rstest]
 fn cold_features_give_no_decision_and_publish_nothing() {
     let (probe, _clock) = registered(NOW);
     let rows = published();
     let features = features();
     features.handle_quote(&quote(0.7)).unwrap();
 
-    assert_eq!(decide(&probe, &features, every(15), aud()), None);
+    assert_eq!(
+        decide(&probe, &fired(NOW), &features, every(15), aud()),
+        None
+    );
     assert!(rows.borrow().is_empty());
 }
 
@@ -253,7 +284,7 @@ fn a_decision_publishes_the_features_keyed_by_the_strategy() {
     features.handle_quote(&quote(0.7)).unwrap();
     features.handle_quote(&quote(0.8)).unwrap();
 
-    let row = decide(&probe, &features, every(15), aud()).unwrap();
+    let row = decide(&probe, &fired(NOW), &features, every(15), aud()).unwrap();
 
     assert_eq!(row.strategy_id, StrategyId::from(STRATEGY));
     assert_eq!(row.ts_event, UnixNanos::from(NOW));
@@ -278,7 +309,10 @@ fn a_cadence_without_data_since_its_previous_decision_skips_and_publishes_nothin
     let rows = published();
     let features = warm_until(NOW - 16 * 60 * SECOND);
 
-    assert_eq!(decide(&probe, &features, every(15), aud()), None);
+    assert_eq!(
+        decide(&probe, &fired(NOW), &features, every(15), aud()),
+        None
+    );
     assert!(rows.borrow().is_empty());
 }
 
@@ -288,10 +322,19 @@ fn data_since_the_previous_decision_is_fresh_and_data_up_to_it_stale() {
     let previous = NOW - 15 * 60 * SECOND;
 
     assert_eq!(
-        decide(&probe, &warm_until(previous), every(15), aud()),
+        decide(&probe, &fired(NOW), &warm_until(previous), every(15), aud()),
         None
     );
-    assert!(decide(&probe, &warm_until(previous + 1), every(15), aud()).is_some());
+    assert!(
+        decide(
+            &probe,
+            &fired(NOW),
+            &warm_until(previous + 1),
+            every(15),
+            aud()
+        )
+        .is_some()
+    );
 }
 
 #[rstest]
@@ -304,8 +347,13 @@ fn the_decision_an_interval_after_the_epoch_judges_its_data_from_the_epoch() {
         features
     };
 
-    assert_eq!(decide(&probe, &warm_at(0), every(15), aud()), None);
-    assert!(decide(&probe, &warm_at(1), every(15), aud()).is_some());
+    let decision = fired(900 * SECOND);
+
+    assert_eq!(
+        decide(&probe, &decision, &warm_at(0), every(15), aud()),
+        None
+    );
+    assert!(decide(&probe, &decision, &warm_at(1), every(15), aud()).is_some());
 }
 
 #[rstest]
@@ -313,7 +361,7 @@ fn the_decision_an_interval_after_the_epoch_judges_its_data_from_the_epoch() {
 fn a_decision_within_an_interval_of_the_epoch_is_refused() {
     let (probe, _clock) = registered(600 * SECOND);
 
-    let _ = decide(&probe, &features(), every(15), aud());
+    let _ = decide(&probe, &fired(600 * SECOND), &features(), every(15), aud());
 }
 
 /// The traded instrument is closed and another is open.
@@ -333,8 +381,20 @@ fn data_of_another_instrument_makes_no_decision_fresh() {
         .handle_quote(&quote_of(GBP, 1.3, NOW - SECOND))
         .unwrap();
 
-    assert_eq!(decide(&probe, &features, every(15), aud()), None);
-    assert!(decide(&probe, &features, every(15), InstrumentId::from(GBP)).is_some());
+    assert_eq!(
+        decide(&probe, &fired(NOW), &features, every(15), aud()),
+        None
+    );
+    assert!(
+        decide(
+            &probe,
+            &fired(NOW),
+            &features,
+            every(15),
+            InstrumentId::from(GBP)
+        )
+        .is_some()
+    );
 }
 
 #[rstest]
@@ -347,7 +407,10 @@ fn a_trade_of_the_traded_instrument_in_the_cache_makes_the_decision_fresh() {
     features
         .handle_quote(&quote_of(GBP, 1.3, NOW - 16 * 60 * SECOND))
         .unwrap();
-    assert_eq!(decide(&probe, &features, every(15), aud()), None);
+    assert_eq!(
+        decide(&probe, &fired(NOW), &features, every(15), aud()),
+        None
+    );
 
     probe
         .cache_rc()
@@ -363,7 +426,7 @@ fn a_trade_of_the_traded_instrument_in_the_cache_makes_the_decision_fresh() {
         ))
         .unwrap();
 
-    assert!(decide(&probe, &features, every(15), aud()).is_some());
+    assert!(decide(&probe, &fired(NOW), &features, every(15), aud()).is_some());
 }
 
 #[rstest]
@@ -401,5 +464,298 @@ fn a_fingerprint_without_a_build_delay_keeps_the_rules_part_as_it_was() {
     assert_eq!(
         fingerprint(&features, every(15), SignedDuration::ZERO),
         features.fingerprint().with(b"every 900000000000 ns")
+    );
+}
+
+/// The grid point before the decision at `NOW` on `every(15)`.
+const PREVIOUS: u64 = NOW - 15 * 60 * SECOND;
+
+/// The features of `features`, warm and fresh at `NOW`, decided only at a rise of GBP's mid.
+fn filtered() -> Rc<FeatureSet> {
+    let features = FeatureSet::builder()
+        .feature(&[Series::quotes(aud())], MID_2, &tables())
+        .event_filter(&[Series::quotes(InstrumentId::from(GBP))], RISE, &tables())
+        .build()
+        .unwrap();
+    features
+        .handle_quote(&quote_of(AUD, 0.7, NOW - 2 * SECOND))
+        .unwrap();
+    features.handle_quote(&quote(0.8)).unwrap();
+    features
+}
+
+/// Hands `features` GBP's mids, each at its time.
+fn gbp(features: &FeatureSet, mids: &[(f64, u64)]) {
+    for &(mid, ns) in mids {
+        features.handle_quote(&quote_of(GBP, mid, ns)).unwrap();
+    }
+}
+
+#[rstest]
+fn a_cold_event_filter_gives_no_decision_and_publishes_nothing() {
+    let (probe, _clock) = registered(NOW);
+    let rows = published();
+
+    assert_eq!(
+        decide(&probe, &fired(NOW), &filtered(), every(15), aud()),
+        None
+    );
+    assert!(rows.borrow().is_empty());
+}
+
+/// GBP's mid rose before the previous grid point and fell since.
+#[rstest]
+fn a_decision_whose_filter_marks_no_event_since_the_previous_grid_point_publishes_nothing() {
+    let (probe, _clock) = registered(NOW);
+    let rows = published();
+    let features = filtered();
+    gbp(
+        &features,
+        &[
+            (1.3, PREVIOUS - 2 * SECOND),
+            (1.4, PREVIOUS - SECOND),
+            (1.2, PREVIOUS + 60 * SECOND),
+        ],
+    );
+
+    assert_eq!(
+        decide(&probe, &fired(NOW), &features, every(15), aud()),
+        None
+    );
+    assert!(rows.borrow().is_empty());
+}
+
+/// GBP's mid rose 2 minutes after the previous grid point, 13 minutes before the decision.
+#[rstest]
+fn an_event_between_grid_points_makes_the_next_decision() {
+    let (probe, _clock) = registered(NOW);
+    let rows = published();
+    let features = filtered();
+    gbp(
+        &features,
+        &[
+            (1.3, PREVIOUS + 60 * SECOND),
+            (1.4, PREVIOUS + 120 * SECOND),
+        ],
+    );
+
+    let row = decide(&probe, &fired(NOW), &features, every(15), aud()).unwrap();
+
+    assert_eq!(row.ts_init, UnixNanos::from(NOW));
+    assert!((row.features[0] - 0.75).abs() < 1e-9, "{row:?}");
+    assert_eq!(*rows.borrow(), [row]);
+}
+
+/// An event at the previous grid point is the previous decision's, as data at it is.
+#[rstest]
+#[case::on_the_previous_grid_point(PREVIOUS, false)]
+#[case::just_after_it(PREVIOUS + 1, true)]
+fn an_event_is_a_decisions_from_just_after_the_previous_grid_point(
+    #[case] risen_at: u64,
+    #[case] decided: bool,
+) {
+    let (probe, _clock) = registered(NOW);
+    let features = filtered();
+    gbp(&features, &[(1.3, PREVIOUS - SECOND), (1.4, risen_at)]);
+
+    assert_eq!(
+        decide(&probe, &fired(NOW), &features, every(15), aud()).is_some(),
+        decided
+    );
+}
+
+/// AUD, the traded instrument, had no data over the interval to the previous grid point, so the
+/// decision there was stale. An event in that interval is no event of the next decision, which
+/// judges it from the previous grid point, not from the last decision made.
+#[rstest]
+#[case::in_the_stale_interval(PREVIOUS - 5 * 60 * SECOND, false)]
+#[case::after_it(PREVIOUS + 5 * 60 * SECOND, true)]
+fn an_event_after_a_stale_interval_makes_a_decision_and_one_in_it_does_not(
+    #[case] risen_at: u64,
+    #[case] decided: bool,
+) {
+    let (probe, _clock) = registered(NOW);
+    let features = FeatureSet::builder()
+        .feature(&[Series::quotes(aud())], MID_2, &tables())
+        .event_filter(&[Series::quotes(InstrumentId::from(GBP))], RISE, &tables())
+        .build()
+        .unwrap();
+    features
+        .handle_quote(&quote_of(AUD, 0.7, PREVIOUS - 20 * 60 * SECOND))
+        .unwrap();
+    features.handle_quote(&quote(0.8)).unwrap();
+    gbp(&features, &[(1.3, risen_at - SECOND), (1.4, risen_at)]);
+
+    assert_eq!(
+        decide(&probe, &fired(NOW), &features, every(15), aud()).is_some(),
+        decided
+    );
+}
+
+/// The grid point after `NOW` on `every(15)`.
+const NEXT: u64 = NOW + 15 * 60 * SECOND;
+
+/// A live clock reads past a decision's scheduled time by the delay before its callback runs, a
+/// different one at each decision. GBP's mid rises 200 ms after the scheduled time `NOW`: a delay
+/// of 300 ms there has the rise read before that decision, one of 100 ms after it. Each decision
+/// asks the filter from the scheduled time before it to its own, so the rise is the decision at
+/// `NEXT`'s alone, counted once, whatever the delays.
+#[rstest]
+#[case::read_before_a_late_decision(300, 100)]
+#[case::read_after_an_early_decision(100, 300)]
+fn an_event_just_after_a_scheduled_time_is_the_next_decisions_alone_whatever_the_clocks_delays(
+    #[case] first_delay_ms: u64,
+    #[case] second_delay_ms: u64,
+) {
+    let (probe, clock) = registered(NOW);
+    let features = filtered();
+    gbp(&features, &[(1.3, PREVIOUS - SECOND)]);
+    let risen_at = NOW + 200 * NANOSECONDS_IN_MILLISECOND;
+    let first_read = NOW + first_delay_ms * NANOSECONDS_IN_MILLISECOND;
+
+    if risen_at <= first_read {
+        gbp(&features, &[(1.4, risen_at)]);
+    }
+    clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(first_read), true);
+    let first = decide(&probe, &fired(NOW), &features, every(15), aud());
+    if risen_at > first_read {
+        gbp(&features, &[(1.4, risen_at)]);
+    }
+    features
+        .handle_quote(&quote_of(AUD, 0.8, NEXT - SECOND))
+        .unwrap();
+    clock.borrow_mut().advance_time(
+        UnixNanos::from(NEXT + second_delay_ms * NANOSECONDS_IN_MILLISECOND),
+        true,
+    );
+    let second = decide(&probe, &fired(NEXT), &features, every(15), aud());
+
+    assert_eq!((first.is_some(), second.is_some()), (false, true));
+}
+
+/// A decision is at its scheduled time, which picks its model and keys its dataset row, and the
+/// row was read at the clock's time, 300 ms later.
+#[rstest]
+fn a_decision_read_past_its_scheduled_time_is_at_that_time_and_read_at_the_clocks() {
+    let (probe, clock) = registered(NOW - 2 * SECOND);
+    let features = features();
+    features.handle_quote(&quote(0.7)).unwrap();
+    features.handle_quote(&quote(0.8)).unwrap();
+    clock.borrow_mut().advance_time(
+        UnixNanos::from(NOW + 300 * NANOSECONDS_IN_MILLISECOND),
+        true,
+    );
+
+    let row = decide(&probe, &fired(NOW), &features, every(15), aud()).unwrap();
+
+    assert_eq!(row.ts_event, UnixNanos::from(NOW));
+    assert_eq!(
+        row.ts_init,
+        UnixNanos::from(NOW + 300 * NANOSECONDS_IN_MILLISECOND)
+    );
+}
+
+/// Decides at `NOW` on a cadence of `interval` minutes, its callback run 300 ms late, then at the
+/// next grid point 100 ms late, and returns whether each decided. GBP's mid rises at each time of
+/// `rises`, all read before the first callback ran, so a rise after `NOW` was read inside its
+/// delay.
+fn decided_late(interval: i64, rises: &[u64]) -> (bool, bool) {
+    let (probe, clock) = registered(NOW);
+    let features = filtered();
+    let interval_ns = u64::try_from(interval).unwrap() * 60 * SECOND;
+    let previous = NOW - interval_ns;
+    let next = NOW + interval_ns;
+    gbp(&features, &[(1.3, previous - SECOND)]);
+    for (step, &risen_at) in (1..).zip(rises) {
+        gbp(&features, &[(1.3 + 0.1 * f64::from(step), risen_at)]);
+    }
+    clock.borrow_mut().advance_time(
+        UnixNanos::from(NOW + 300 * NANOSECONDS_IN_MILLISECOND),
+        true,
+    );
+    let first = decide(&probe, &fired(NOW), &features, every(interval), aud());
+    features
+        .handle_quote(&quote_of(AUD, 0.8, next - SECOND))
+        .unwrap();
+    clock.borrow_mut().advance_time(
+        UnixNanos::from(next + 100 * NANOSECONDS_IN_MILLISECOND),
+        true,
+    );
+    let second = decide(&probe, &fired(next), &features, every(interval), aud());
+    (first.is_some(), second.is_some())
+}
+
+/// GBP's mid rises 2 minutes after the previous grid point, then again inside the delay of the
+/// callback for `NOW`, once or twice, each later rise read before that callback ran. The first rise
+/// is the decision at `NOW`'s and the later ones the next decision's, as in a backtest, where the
+/// callback runs at its scheduled time: a later rise never replaces an earlier one, however many
+/// came. A filter keeping its last rise alone, or its last two, loses the first.
+#[rstest]
+#[case::one_rise_in_the_delay(&[NOW + 200 * NANOSECONDS_IN_MILLISECOND])]
+#[case::two_rises_in_the_delay(&[
+    NOW + 100 * NANOSECONDS_IN_MILLISECOND,
+    NOW + 200 * NANOSECONDS_IN_MILLISECOND,
+])]
+fn rises_read_inside_a_late_callbacks_delay_leave_its_decisions_event_and_make_the_next(
+    #[case] in_the_delay: &[u64],
+) {
+    let rises = [&[PREVIOUS + 120 * SECOND], in_the_delay].concat();
+
+    assert_eq!(decided_late(15, &rises), (true, true));
+}
+
+/// A cadence of a year passes validation, as any positive interval does, and is longer than any
+/// fixed age a filter could keep its events for without knowing the cadence: a minute, an hour, a
+/// day or a week. GBP's mid rises a second after the previous grid point, then 200 ms after
+/// `NOW`, read inside the delay of its callback, almost a year later. The first rise is the
+/// decision at `NOW`'s, so a filter dropping its events older than its newest by a fixed age
+/// loses it.
+#[rstest]
+fn a_rise_a_long_interval_before_one_read_inside_a_late_callbacks_delay_is_its_decisions() {
+    const YEAR: i64 = 365 * 24 * 60;
+    let previous = NOW - 365 * 24 * 60 * 60 * SECOND;
+
+    let (first, _) = decided_late(
+        YEAR,
+        &[previous + SECOND, NOW + 200 * NANOSECONDS_IN_MILLISECOND],
+    );
+
+    assert!(first, "the decision at NOW is no event");
+}
+
+/// AUD, the traded instrument, has no data after `NOW`, so the decisions at the next three grid
+/// points are stale, while GBP's mid rises every minute over them, each rise read before the
+/// decision after it. Each stale decision still has the filter drop the rises no window still to
+/// come holds: after the last, at `NOW + 45m`, it holds none at or before that decision's previous
+/// grid point, `NOW + 30m`. Asked from the epoch to that grid point, a window holding every rise
+/// it kept up to there, it marks none.
+#[rstest]
+fn stale_decisions_have_the_event_filter_drop_the_events_of_their_windows() {
+    let (probe, clock) = registered(NOW);
+    let features = filtered();
+    let minute = 60 * SECOND;
+    gbp(&features, &[(1.3, NOW + SECOND)]);
+    let grid = [NOW + 15 * minute, NOW + 30 * minute, NOW + 45 * minute];
+
+    let mut decided = vec![];
+    let mut mid = 1.3;
+
+    for &at in &grid {
+        for step in 1..=15 {
+            mid += 0.01;
+            gbp(&features, &[(mid, at - 15 * minute + step * minute)]);
+        }
+        clock
+            .borrow_mut()
+            .advance_time(UnixNanos::from(at + 100 * NANOSECONDS_IN_MILLISECOND), true);
+        decided.push(decide(&probe, &fired(at), &features, every(15), aud()).is_some());
+    }
+
+    assert_eq!(decided, [false, false, false]);
+    assert_eq!(
+        features.event(UnixNanos::default(), UnixNanos::from(NOW + 30 * minute)),
+        Err(NoEvent::Unmarked)
     );
 }

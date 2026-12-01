@@ -188,6 +188,7 @@ impl DataActor for BracketOnce {
             self.rate_known = true;
             return Ok(());
         }
+
         if self.sent || !self.rate_known {
             return Ok(());
         }
@@ -230,6 +231,7 @@ async fn a_minimal_bracket_fills_closes_at_once_and_leaves_the_demo_account_flat
         bar_types: bar_types.to_vec(),
         ticks: vec![],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::from_mins(5),
     };
     let record = Arc::new(Mutex::new(Record::default()));
@@ -329,6 +331,7 @@ async fn a_minimal_bracket_fills_closes_at_once_and_leaves_the_demo_account_flat
     let [entry, close] = record.fills.as_slice() else {
         panic!("not two fills: {:?}", record.fills);
     };
+
     for fill in [entry, close] {
         assert_eq!(fill.position_id, Some(opened.position_id));
         assert_eq!(fill.last_qty, Quantity::from(GOLD_OUNCES));

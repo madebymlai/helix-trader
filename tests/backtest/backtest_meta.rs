@@ -15,12 +15,11 @@ use std::{path::Path, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{Margins, MetaConfig, ModelConfig},
+        config::{LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin},
         features::FeatureSet,
         handle::Decision,
-        learner::LearnerConfig,
         schedule::Retrain,
-        store::{ModelStore, StoredModelSet},
+        store::{ModelStore, StoredLevel, StoredModelSet},
         targets::Side,
         train::{Outcome, Trained},
     },
@@ -34,8 +33,8 @@ use tempfile::TempDir;
 
 use crate::common::{
     dataset::{
-        baseline_of, blueprint, hourly_trades, meta_baseline_of, missing, model_set, r, replay_of,
-        trade_on, unchanged, walk,
+        baseline_of, blueprint, hourly_trades, level, meta_baseline_of, missing, model_set, r,
+        replay_of, trade_on, walk, with_margins,
     },
     ic,
 };
@@ -44,26 +43,28 @@ fn features() -> Rc<FeatureSet> {
     missing().build().unwrap()
 }
 
-fn meta() -> MetaConfig {
-    MetaConfig::builder()
-        .window(SignedDuration::from_hours(46))
-        .calibration(SignedDuration::from_hours(6))
-        .margin(R::new(f64::MIN))
-        .min_rows(1)
-        .learner(LearnerConfig::Fake {})
-        .build()
+fn meta() -> LevelConfig {
+    level(
+        SignedDuration::from_hours(46),
+        NetR {
+            margin: Margin::Single(R::new(f64::MIN)),
+        },
+    )
 }
 
 fn long_only() -> ModelConfig {
-    ModelConfig {
-        retrain: Retrain::Every(SignedDuration::from_hours(24)),
-        margins: Margins {
-            long: Some(R::new(f64::MIN)),
+    let mut config = with_margins(
+        ModelConfig {
+            retrain: Retrain::Every(SignedDuration::from_hours(24)),
+            ..hourly_trades()
+        },
+        Margins {
+            long: Some(SideMargin::Any),
             short: None,
         },
-        meta: Some(meta()),
-        ..hourly_trades()
-    }
+    );
+    config.levels.meta = Some(meta());
+    config
 }
 
 /// Builds the catalog from 03:00 of 19 October 2026 to 03:00 of the 26th.
@@ -117,8 +118,15 @@ fn train_model(catalog: &TempDir, models: &Path) -> Vec<(Timestamp, Trained)> {
         let published = model_store(models).read(at).unwrap();
         model_store(models)
             .publish(&StoredModelSet {
-                sides: vec![baseline_of(&features(), &long_only(), Side::Long, tenths)],
-                calibration: unchanged(&long_only()),
+                levels: Levels {
+                    primary: StoredLevel::One(Box::new(baseline_of(
+                        &features(),
+                        &long_only(),
+                        Side::Long,
+                        tenths,
+                    ))),
+                    ..published.levels
+                },
                 ..published
             })
             .unwrap();
@@ -133,7 +141,8 @@ fn model_store(models: &Path) -> ModelStore {
 }
 
 /// A day's decisions are longs at the level of that day's baseline long, r(3), r(4), r(5). The meta
-/// takes them at 0.1 + 0.5 r through `CALIBRATION`, on baselines r(4), r(6), r(8).
+/// takes them at that level plus 0.5 (r - 0.1) through `CALIBRATION`, on baselines r(4), r(6),
+/// r(8).
 #[rstest]
 fn a_meta_model_trains_on_its_out_of_fold_pairs_trades_and_takes_them_in_the_run_from_its_first_retrain()
  {
@@ -161,10 +170,17 @@ fn a_meta_model_trains_on_its_out_of_fold_pairs_trades_and_takes_them_in_the_run
     assert_eq!(store.model_sets().unwrap(), retrains);
     for (&at, tenths) in retrains.iter().zip([4, 6, 8]) {
         let published = store.read(at).unwrap();
-        assert!(published.meta.is_some(), "{at}");
+        assert!(published.levels.meta.is_some(), "{at}");
         store
             .publish(&StoredModelSet {
-                meta: Some(meta_baseline_of(&features(), &long_only(), tenths)),
+                levels: Levels {
+                    meta: Some(StoredLevel::One(Box::new(meta_baseline_of(
+                        &features(),
+                        &long_only(),
+                        tenths,
+                    )))),
+                    ..published.levels
+                },
                 ..published
             })
             .unwrap();
@@ -182,9 +198,9 @@ fn a_meta_model_trains_on_its_out_of_fold_pairs_trades_and_takes_them_in_the_run
     });
 
     let expected = [
-        (r(3), 0.1 + 0.5 * r(4)),
-        (r(4), 0.1 + 0.5 * r(6)),
-        (r(5), 0.1 + 0.5 * r(8)),
+        (r(3), r(3) + 0.5 * (r(4) - 0.1)),
+        (r(4), r(4) + 0.5 * (r(6) - 0.1)),
+        (r(5), r(5) + 0.5 * (r(8) - 0.1)),
     ];
 
     for (period, &from) in retrains.iter().enumerate() {
@@ -230,7 +246,7 @@ fn publish_two(models: &Path, second_meta: helix_trader::model::store::StoredMod
     let first_meta = meta_baseline_of(&features(), &long_only(), 6);
     for (at, tenths, meta) in [(start, 4, first_meta), (start + day(), 5, second_meta)] {
         model_store(models)
-            .publish(&model_set(&long_only(), at, vec![long(tenths)], Some(meta)))
+            .publish(&model_set(at, long(tenths), Some(meta)))
             .unwrap();
     }
 }
@@ -263,7 +279,7 @@ fn a_meta_from_one_train_never_decides_beside_the_sides_of_another() {
     assert!(
         days[0]
             .iter()
-            .all(|&trade| trade == (r(4), Some(R::new(0.1 + 0.5 * r(6))))),
+            .all(|&trade| trade == (r(4), Some(R::new(r(4) + 0.5 * (r(6) - 0.1))))),
         "{days:?}"
     );
     assert_eq!(days[1].len(), 24, "{days:?}");
@@ -271,7 +287,7 @@ fn a_meta_from_one_train_never_decides_beside_the_sides_of_another() {
         days[1]
             .iter()
             .chain(&days[2])
-            .all(|&trade| trade == (r(5), Some(R::new(0.1 + 0.5 * r(2))))),
+            .all(|&trade| trade == (r(5), Some(R::new(r(5) + 0.5 * (r(2) - 0.1))))),
         "{days:?}"
     );
 }
@@ -317,7 +333,7 @@ fn a_model_set_failing_a_check_stops_new_entries_and_is_used_once_it_loads() {
         loaded[1]
             .iter()
             .chain(&loaded[2])
-            .all(|&trade| trade == (r(5), Some(R::new(0.1 + 0.5 * r(8))))),
+            .all(|&trade| trade == (r(5), Some(R::new(r(5) + 0.5 * (r(8) - 0.1))))),
         "{loaded:?}"
     );
 }

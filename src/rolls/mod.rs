@@ -90,6 +90,16 @@ pub fn root_of(contract: InstrumentId) -> Option<InstrumentId> {
     calendar::root_of(contract)
 }
 
+/// Returns the root in the roll calendar that `contract` is a dated contract of, in any month.
+///
+/// This is symbology alone: the contract's symbol is the root's contract template filled with any
+/// futures month code and year, on the root's venue. `GCV26.GLBX` is a contract of `GC.GLBX`
+/// though GC never rolls through October (`root_of`).
+#[must_use]
+pub fn dated_root_of(contract: InstrumentId) -> Option<InstrumentId> {
+    calendar::dated_root_of(contract)
+}
+
 /// The part of a span where one contract stands for its root, both ends included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Slice {
@@ -323,6 +333,29 @@ mod tests {
         #[case] root: Option<&str>,
     ) {
         assert_eq!(root_of(id(contract)), root.map(id));
+    }
+
+    /// Symbology alone: any futures month code, unlike `root_of`.
+    #[rstest]
+    #[case::december_26("GCZ26.GLBX", Some("GC.GLBX"))]
+    #[case::february_27("GCG27.GLBX", Some("GC.GLBX"))]
+    #[case::august_99("GCQ99.GLBX", Some("GC.GLBX"))]
+    #[case::october_26_which_gc_never_rolls_through("GCV26.GLBX", Some("GC.GLBX"))]
+    #[case::september_26("GCU26.GLBX", Some("GC.GLBX"))]
+    #[case::a_letter_of_no_month("GCA26.GLBX", None)]
+    #[case::the_root("GC.GLBX", None)]
+    #[case::a_one_digit_year("GCZ6.GLBX", None)]
+    #[case::a_three_digit_year("GCZ026.GLBX", None)]
+    #[case::another_venue("GCZ26.XCME", None)]
+    #[case::a_lowercase_month("GCz26.GLBX", None)]
+    #[case::another_product("SIZ26.GLBX", None)]
+    #[case::a_continuous_series("GC.v.0.GLBX", None)]
+    #[case::a_cfd("XAUUSD.ICMARKETS", None)]
+    fn a_contract_of_any_month_of_any_year_is_a_dated_contract_of_its_root(
+        #[case] contract: &str,
+        #[case] root: Option<&str>,
+    ) {
+        assert_eq!(dated_root_of(id(contract)), root.map(id));
     }
 
     #[rstest]

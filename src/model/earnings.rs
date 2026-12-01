@@ -1,9 +1,9 @@
 //! Measures what a model's decisions took and earned on rows, as a backtest's out-of-sample scores
-//! read it (`walk`). It also defines the examples a model is fitted on (`Example`).
+//! read it (`walk`). It also defines the examples a meta model is fitted on (`Example`).
 //!
 //! `Earnings` holds what the trades taken earned. That is Nautilus' `Expectancy` and `WinRate` of
 //! their net P&Ls in R (`calculate_from_realized_pnls`). Each net P&L is divided by its unit as
-//! the model learns it (`Example::realized`), so the figures hold whatever the trades' size or
+//! a model learns it (`Trade::realized`), so the figures hold whatever the trades' size or
 //! instrument. `Earnings` holds the same figures for every trade of the rows, and both again at
 //! 1.5 times the commission (`STRESS`).
 //!
@@ -21,7 +21,7 @@ use nautilus_analysis::{
 use nautilus_core::UnixNanos;
 use serde::{Deserialize, Serialize};
 
-use super::{dataset::DatasetRow, targets::Side};
+use super::{dataset::DatasetRow, deciding::Picked};
 use crate::strategy::risk::R;
 
 /// The multiple of the commission that the stressed earnings use.
@@ -38,12 +38,14 @@ pub struct Trade {
     pub unit: f64,
 }
 
-/// A row as a model is fitted and judged on it.
+/// A meta's row as the meta is fitted on it (`meta::examples`).
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Example {
     pub features: Vec<f64>,
-    /// The trade on a side model's side, or on the side picked for a meta.
+    /// The trade on the side picked.
     pub trade: Trade,
+    /// The primary's `E'` of that trade.
+    pub expected_r: R,
     pub ts_event: UnixNanos,
     pub settled_at: UnixNanos,
 }
@@ -71,23 +73,12 @@ pub struct Earnings {
     pub every_stressed: Trades,
 }
 
-/// A meta model's decision rule, the same in a decision as in a backtest's scores.
-///
-/// The trade of the side picked is taken when the meta's expected R is at least the margin
-/// (`MetaConfig::margin`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MetaMargin(pub R);
-
-impl MetaMargin {
-    /// Returns whether a meta expecting `expected_r` takes the trade, which it does at or above the
-    /// margin.
-    #[must_use]
-    pub fn takes(self, expected_r: R) -> bool {
-        expected_r >= self.0
-    }
-}
-
 impl Trade {
+    /// The trade's net R, its net P&L over its unit, which every model's label is made of.
+    pub(super) fn realized(self) -> f64 {
+        self.r_at(1.0)
+    }
+
     fn r_at(self, factor: f64) -> f64 {
         (1.0 - factor).mul_add(self.commission, self.pnl) / self.unit
     }
@@ -128,17 +119,24 @@ impl Earnings {
 }
 
 impl Example {
-    pub(super) fn of_side(row: &DatasetRow, side: Side) -> Self {
+    /// The example of the model row `features`, on the trade at `row` of the side `picked`.
+    pub(super) fn on(row: &DatasetRow, picked: Picked, features: Vec<f64>) -> Self {
         Self {
-            features: row.side(side).features,
-            trade: row.trade(side),
+            features,
+            trade: row.trade(picked.side),
+            expected_r: picked.expected_r,
             ts_event: row.ts_event,
             settled_at: row.settled_at,
         }
     }
 
     pub(super) fn realized(&self) -> f64 {
-        self.trade.r_at(1.0)
+        self.trade.realized()
+    }
+
+    /// The trade's net R less the primary's `E'` of it, which the meta learns.
+    pub(super) fn residual(&self) -> f64 {
+        self.realized() - self.expected_r.as_f64()
     }
 }
 
@@ -179,20 +177,6 @@ mod tests {
             commission: 0.3,
             unit,
         }
-    }
-
-    #[rstest]
-    #[case::at_the_margin(0.25, 0.25, true)]
-    #[case::above_the_margin(0.25, 0.26, true)]
-    #[case::below_the_margin(0.25, 0.24, false)]
-    #[case::at_a_margin_below_nought(-0.5, -0.5, true)]
-    #[case::below_a_margin_below_nought(-0.5, -0.75, false)]
-    fn a_meta_margin_takes_an_expected_r_at_or_above_it(
-        #[case] margin: f64,
-        #[case] expected_r: f64,
-        #[case] taken: bool,
-    ) {
-        assert_eq!(MetaMargin(R::new(margin)).takes(R::new(expected_r)), taken);
     }
 
     /// The stressed run charges 1.5 times the commission of 0.3, so each trade loses 0.15 more.

@@ -138,8 +138,8 @@ impl Crossover {
 #[cfg(all(test, feature = "strategy-tests"))]
 mod tests {
     use jiff::{SignedDuration, Timestamp};
-    use rstest::rstest;
     use nautilus_model::data::BarType;
+    use rstest::rstest;
 
     use super::*;
 
@@ -208,6 +208,7 @@ mod tests {
 
     fn feed(signal: &Signal, closes: &[&str], at: fn(usize) -> Timestamp) -> Option<OrderSide> {
         let mut last = None;
+
         for (i, close) in closes.iter().enumerate() {
             let bar = bar(close, at(i));
             signal.update(&bar);

@@ -40,7 +40,8 @@ const TRADE: &str = "trade";
 
 /// Returns the trades of a tick slice (`time, price, size, kind`).
 ///
-/// A trade has no aggressor side, because LSE sends none. It has an id of its own (`trade_id`).
+/// A trade has no aggressor side, because a tick slice records none. It has an id of its own
+/// (`trade_id`).
 ///
 /// # Errors
 ///
@@ -54,17 +55,59 @@ pub fn parse_trade_slice(
     price_precision: u8,
     size_precision: u8,
 ) -> anyhow::Result<Vec<TradeTick>> {
+    read_trades(
+        file,
+        instrument_id,
+        (price_precision, size_precision),
+        false,
+    )
+}
+
+/// Returns the trades of an exchange's trades export (`time, price, size, kind, aggressor`).
+///
+/// A trade carries the aggressor side LSE records, `buy`, `sell`, or `unknown` where the exchange
+/// gives none, which is no aggressor (LSE's docs, "Response schemas"), and an id of its own
+/// (`trade_id`).
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The file is no trades export, its `aggressor` column among what it lacks.
+/// - A row is not a trade, or its side none of LSE's three.
+/// - A price or a size exceeds its precision or is not positive.
+pub fn parse_trades(
+    file: Bytes,
+    instrument_id: InstrumentId,
+    price_precision: u8,
+    size_precision: u8,
+) -> anyhow::Result<Vec<TradeTick>> {
+    read_trades(file, instrument_id, (price_precision, size_precision), true)
+}
+
+fn read_trades(
+    file: Bytes,
+    instrument_id: InstrumentId,
+    (price_precision, size_precision): (u8, u8),
+    sided: bool,
+) -> anyhow::Result<Vec<TradeTick>> {
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)
         .context("reading LSE's Parquet file")?
         .build()?;
     let mut trades = Vec::new();
     let mut ids = TradeIds::default();
+
     for batch in reader {
         let batch = batch.context("reading LSE's Parquet file")?;
         let times = times(&batch)?;
         let prices = column::<Float64Array>(&batch, "price")?;
         let sizes = column::<Float64Array>(&batch, "size")?;
         let kinds = column::<StringArray>(&batch, "kind")?;
+        let sides = if sided {
+            Some(column::<StringArray>(&batch, "aggressor")?)
+        } else {
+            None
+        };
+
         for row in 0..batch.num_rows() {
             let kind = kinds.value(row);
             anyhow::ensure!(kind == TRADE, "a row of kind {kind:?}, not a {TRADE}");
@@ -77,12 +120,16 @@ pub fn parse_trade_slice(
                 decimal(sizes.value(row), size_precision, "size")?,
                 size_precision,
             )?;
+            let side = match sides {
+                Some(sides) => aggressor(sides.value(row))?,
+                None => AggressorSide::NoAggressor,
+            };
             let trade_id = ids.next(instrument_id, time, price, size);
             trades.push(TradeTick::new_checked(
                 instrument_id,
                 price,
                 size,
-                AggressorSide::NoAggressor,
+                side,
                 trade_id,
                 time,
                 time,
@@ -90,6 +137,15 @@ pub fn parse_trade_slice(
         }
     }
     Ok(trades)
+}
+
+fn aggressor(side: &str) -> anyhow::Result<AggressorSide> {
+    match side {
+        "buy" => Ok(AggressorSide::Buy),
+        "sell" => Ok(AggressorSide::Sell),
+        "unknown" => Ok(AggressorSide::NoAggressor),
+        other => anyhow::bail!("a trade's aggressor {other:?}, none of buy, sell and unknown"),
+    }
 }
 
 /// Returns the values of an index's tick slice (`time, price, size, kind`) as quotes.
@@ -114,6 +170,7 @@ pub fn parse_index_quotes(
         .build()?;
     let none = Quantity::zero(size_precision);
     let mut quotes = Vec::new();
+
     for batch in reader {
         let batch = batch.context("reading LSE's Parquet file")?;
         let times = times(&batch)?;
@@ -163,6 +220,7 @@ pub fn parse_quotes(
         .build()?;
     let mut quotes = Vec::new();
     let mut one_sided = 0_usize;
+
     for batch in reader {
         let batch = batch.context("reading LSE's Parquet file")?;
         let times = times(&batch)?;
@@ -200,6 +258,7 @@ pub fn parse_quotes(
             )?);
         }
     }
+
     if one_sided > 0 {
         log::debug!("{one_sided} quotes of {instrument_id} with an empty side: no quote of them");
     }
@@ -229,6 +288,7 @@ pub fn parse_book(
         .context("reading LSE's Parquet file")?
         .build()?;
     let mut depths = Vec::new();
+
     for batch in reader {
         let batch = batch.context("reading LSE's Parquet file")?;
         let times = times(&batch)?;
@@ -269,10 +329,14 @@ pub fn parse_book(
 ///
 /// A delta has no sequence, because LSE gives none, as in Nautilus' Tardis loader.
 ///
-/// LSE's Level 3 actions ("The record" of its CME stream docs) map as in Nautilus' Databento
+/// LSE's Level 3 actions ("Record fields" of its CME stream docs) map as in Nautilus' Databento
 /// decoder (`decode_mbo_msg`, `parse_book_action`):
 /// - A (added), M (changed) and C (removed) each give a delta of the order.
 /// - N (none) gives no delta.
+/// - T (a trade) and F (a resting order it filled), which LSE's CME orders carry, give none: the
+///   trade is the trades export's, and its book changes are the order events (`decode_mbo_msg`
+///   with no trades, as on LSE's stream). A repeated trade's order id, which carries a `#` count,
+///   is not read.
 ///
 /// The last delta of each time ends its event (see `end_events`).
 ///
@@ -282,7 +346,7 @@ pub fn parse_book(
 /// - The file holds no orders.
 /// - An action or a side is not one LSE gives. A cleared book (R), given at Level 2 alone, is such
 ///   an action, as LSE's docs do not say whether its orders open a day with a book.
-/// - An order has no price.
+/// - An order has no price, or no id or one that is no number.
 /// - A price or a size exceeds its precision.
 pub fn parse_orders(
     file: Bytes,
@@ -294,14 +358,17 @@ pub fn parse_orders(
         .context("reading LSE's Parquet file")?
         .build()?;
     let mut deltas = Vec::new();
+
     for batch in reader {
         let batch = batch.context("reading LSE's Parquet file")?;
         let times = times(&batch)?;
         let actions = cast_column(&batch, "action", &DataType::Utf8)?;
         let sides = cast_column(&batch, "side", &DataType::Utf8)?;
-        let order_ids = cast_column(&batch, "order_id", &DataType::UInt64)?;
+
+        // A repeated trade's id carries a `#` count, so the ids are read row by row
+        let order_ids = cast_column(&batch, "order_id", &DataType::Utf8)?;
         let (actions, sides) = (actions.as_string::<i32>(), sides.as_string::<i32>());
-        let order_ids = order_ids.as_primitive::<UInt64Type>();
+        let order_ids = order_ids.as_string::<i32>();
         let prices = nullable_column::<Float64Array>(&batch, "price")?;
         let sizes = column::<Float64Array>(&batch, "size")?;
         for row in 0..batch.num_rows() {
@@ -309,10 +376,11 @@ pub fn parse_orders(
                 "A" => BookAction::Add,
                 "M" => BookAction::Update,
                 "C" => BookAction::Delete,
-                "N" => continue,
+                "N" | "T" | "F" => continue,
                 other => {
                     anyhow::bail!(
-                        "an order of action {other:?}, none of LSE's at Level 3: A, M, C and N"
+                        "an order of action {other:?}, none of LSE's at Level 3: A, M, C, N, T \
+                         and F"
                     )
                 }
             };
@@ -338,7 +406,9 @@ pub fn parse_orders(
                     decimal(sizes.value(row), size_precision, "size")?,
                     size_precision,
                 )?,
-                order_ids.value(row),
+                order_ids.value(row).parse().with_context(|| {
+                    format!("an order id {:?}, not a number", order_ids.value(row))
+                })?,
             );
             deltas.push(OrderBookDelta::new_checked(
                 instrument_id,
@@ -381,6 +451,7 @@ impl BookSide {
             sizes: Vec::with_capacity(DEPTH10_LEN),
             orders: Vec::with_capacity(DEPTH10_LEN),
         };
+
         for level in 0..DEPTH10_LEN {
             levels.prices.push(
                 nullable_column::<Float64Array>(batch, &format!("{name}_price_{level}"))?.clone(),
@@ -409,6 +480,7 @@ impl BookSide {
         for level in 0..DEPTH10_LEN {
             let (prices, sizes) = (&self.prices[level], &self.sizes[level]);
             let count = self.orders[level].as_primitive::<UInt32Type>();
+
             if prices.is_null(row) {
                 continue;
             }
@@ -474,6 +546,7 @@ pub fn parse_candles(
         .context("reading LSE's Parquet file")?
         .build()?;
     let mut bars = Vec::new();
+
     for batch in reader {
         let batch = batch.context("reading LSE's Parquet file")?;
         let times = times(&batch)?;
@@ -565,6 +638,7 @@ pub fn parse_rows(
         .context("reading LSE's Parquet file")?
         .build()?;
     let mut pending = Vec::new();
+
     for batch in reader {
         let batch = batch.context("reading LSE's Parquet file")?;
         let keys = row_times(&batch, time_column, stamp)?;
@@ -576,18 +650,22 @@ pub fn parse_rows(
         writer.finish()?;
         let objects: Vec<Map<String, Value>> =
             serde_json::from_slice(&writer.into_inner()).context("reading LSE's rows as JSON")?;
+
         for ((mut fields, key), known) in objects.into_iter().zip(keys).zip(known) {
             fields.remove(time_column);
             fields.remove("symbol");
             pending.push(Pending { key, fields, known });
         }
     }
+
     if stamp == Stamp::Filing {
         file_derived(&mut pending);
     }
     let mut parsed = Parsed::default();
+
     for Pending { key, fields, known } in pending {
         let key = Timestamp::from(key);
+
         match known {
             Ok(known) => parsed.rows.push(Keyed {
                 key,
@@ -650,9 +728,11 @@ fn file_derived(rows: &mut [Pending]) {
         fields.get(name).and_then(Value::as_str).map(str::to_owned)
     };
     let mut accepted: HashMap<(UnixNanos, Option<String>), UnixNanos> = HashMap::new();
+
     for row in rows.iter_mut() {
         let kind = text(&row.fields, REPORT_TYPE);
         let period = text(&row.fields, PERIOD);
+
         match kind.as_deref() {
             Some(kind) if STATEMENTS.contains(&kind) => {
                 if let Ok(known) = row.known {
@@ -673,6 +753,7 @@ fn file_derived(rows: &mut [Pending]) {
             }
         }
     }
+
     for row in rows.iter_mut() {
         let kind = text(&row.fields, REPORT_TYPE);
         if kind.as_deref().is_some_and(|kind| DERIVED.contains(&kind)) {
@@ -723,6 +804,7 @@ fn column_times(
     let column = batch
         .column_by_name(name)
         .with_context(|| format!("no column {name} in LSE's file"))?;
+
     match (date, column.data_type()) {
         (true, DataType::Date32 | DataType::Date64) | (false, DataType::Timestamp(_, _)) => {}
         (date, other) => anyhow::bail!(
@@ -795,6 +877,7 @@ fn times(batch: &RecordBatch) -> anyhow::Result<TimestampNanosecondArray> {
     let column = batch
         .column_by_name("time")
         .context("no column time in LSE's file")?;
+
     match column.data_type() {
         DataType::Timestamp(_, Some(zone)) if zone.as_ref() == "UTC" => {}
         other => anyhow::bail!("the times of LSE's file are {other}, not UTC timestamps"),
@@ -901,7 +984,7 @@ mod tests {
         AHMA_COMPANY_PROFILES, AHMA_STOCK_FUNDAMENTALS, AT016322245_CORPORATE_BONDS,
         AUDUSD_FX_DERIVATIVES, AUGB10Y_SOVEREIGN_YIELDS, CNH_CREDIT_INDICES, GCZ26_BOOK,
         GCZ26_ORDERS, GCZ26_QUOTES, GCZ26_TRADES, GOLD_FUTURES_4H, GOLD_SPOT_MINUTES, GOLD_TRADES,
-        US_CORE_CPI_CALENDAR, US_CORE_CPI_RELEASES, US10Y_BOND_YIELDS,
+        NVDA_TRADES, US_CORE_CPI_CALENDAR, US_CORE_CPI_RELEASES, US10Y_BOND_YIELDS,
         US10Y_BOND_YIELDS_FIFTEEN_MINUTES, US10Y_BOND_YIELDS_FIVE_MINUTES,
         US10Y_BOND_YIELDS_FOUR_HOURS, US10Y_BOND_YIELDS_HOURLY, US10Y_BOND_YIELDS_INTRADAY,
         US10Y_BOND_YIELDS_MINUTE, US10Y_BOND_YIELDS_THIRTY_MINUTES, US10Y_YIELDS, ZN_COT,
@@ -1280,6 +1363,7 @@ mod tests {
             Arc::new(StringArray::from(vec![symbol])),
             Arc::new(arrow::array::Date32Array::from(vec![day])),
         ];
+
         for (name, type_) in columns {
             fields.push(Field::new(*name, type_.clone(), true));
             arrays.push(arrow::array::new_null_array(type_, 1));
@@ -1515,6 +1599,10 @@ mod tests {
         InstrumentId::from("GCZ26.GLBX")
     }
 
+    fn nvda() -> InstrumentId {
+        InstrumentId::from(crate::testing::NVDA)
+    }
+
     fn on_the_12th(nanos: u64) -> UnixNanos {
         UnixNanos::from(nanos)
     }
@@ -1565,9 +1653,10 @@ mod tests {
         assert_eq!(quotes[0].bid_price.precision, 2);
     }
 
+    /// LSE's capture records 24 trades bought and 14 sold, the first sold, the last bought.
     #[rstest]
-    fn a_cme_contract_s_trades_are_read_as_a_tick_slice_is() {
-        let trades = parse_trade_slice(Bytes::from_static(GCZ26_TRADES), gcz26(), 2, 0).unwrap();
+    fn a_cme_contract_s_trades_carry_the_aggressor_side_lse_records() {
+        let trades = parse_trades(Bytes::from_static(GCZ26_TRADES), gcz26(), 2, 0).unwrap();
 
         assert_eq!(trades.len(), 38);
         let row = |t: &TradeTick| (t.ts_event, t.price, t.size, t.aggressor_side);
@@ -1577,7 +1666,7 @@ mod tests {
                 on_the_12th(1_794_493_800_001_418_191),
                 Price::from("3908.10"),
                 Quantity::from(1),
-                AggressorSide::NoAggressor
+                AggressorSide::Sell
             )
         );
         assert_eq!(
@@ -1586,11 +1675,42 @@ mod tests {
                 on_the_12th(1_794_493_800_985_967_727),
                 Price::from("3909.00"),
                 Quantity::from(1),
-                AggressorSide::NoAggressor
+                AggressorSide::Buy
             )
+        );
+        let sides = |side| trades.iter().filter(|t| t.aggressor_side == side).count();
+        assert_eq!(
+            (sides(AggressorSide::Buy), sides(AggressorSide::Sell)),
+            (24, 14)
         );
         let ids: HashSet<_> = trades.iter().map(|t| t.trade_id).collect();
         assert_eq!(ids.len(), 38);
+    }
+
+    /// LSE's docs give an exchange's trades three sides: buy, sell, or unknown where the exchange
+    /// gives none (`NVDA_TRADES`, built so).
+    #[rstest]
+    fn an_exchange_trade_of_unknown_side_has_no_aggressor() {
+        let trades = parse_trades(Bytes::from_static(NVDA_TRADES), nvda(), 2, 0).unwrap();
+
+        let sides: Vec<AggressorSide> = trades.iter().map(|t| t.aggressor_side).collect();
+        assert_eq!(
+            sides,
+            [
+                AggressorSide::Buy,
+                AggressorSide::Buy,
+                AggressorSide::Sell,
+                AggressorSide::NoAggressor
+            ]
+        );
+    }
+
+    /// A tick slice records no side, so it is no exchange's trades file.
+    #[rstest]
+    fn trades_with_no_aggressor_column_are_refused_naming_it() {
+        let err = parse_trades(Bytes::from_static(GOLD_TRADES), gold(), 1, 0).unwrap_err();
+
+        assert!(format!("{err:#}").contains("aggressor"), "{err:#}");
     }
 
     type Level = (Price, Quantity, u32);
@@ -1783,7 +1903,9 @@ mod tests {
         );
     }
 
-    fn orders_of(action: &str) -> Bytes {
+    /// Returns an orders export of `rows` (action, side, order id), each of 1 at 3908.10 at one
+    /// time.
+    fn orders_of(rows: &[(&str, &str, &str)]) -> Bytes {
         let schema = Arc::new(Schema::new(vec![
             Field::new(
                 "time",
@@ -1799,12 +1921,12 @@ mod tests {
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(TimestampNanosecondArray::from(vec![1]).with_timezone("UTC")),
-                Arc::new(StringArray::from(vec![action])),
-                Arc::new(StringArray::from(vec!["B"])),
-                Arc::new(StringArray::from(vec!["6411893001"])),
-                Arc::new(Float64Array::from(vec![Some(3908.1)])),
-                Arc::new(Float64Array::from(vec![1.0])),
+                Arc::new(TimestampNanosecondArray::from(vec![1; rows.len()]).with_timezone("UTC")),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.0))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.2))),
+                Arc::new(Float64Array::from(vec![Some(3908.1); rows.len()])),
+                Arc::new(Float64Array::from(vec![1.0; rows.len()])),
             ],
         )
         .unwrap();
@@ -1815,15 +1937,45 @@ mod tests {
         Bytes::from(file)
     }
 
-    /// LSE's docs give R at Level 2 alone, and a trade (T) at Level 1.
+    /// LSE's docs give R at Level 2 alone.
     #[rstest]
     #[case::cleared("R")]
-    #[case::traded("T")]
     #[case::a_word("add")]
     fn an_order_action_lse_does_not_give_at_level_3_is_refused_naming_it(#[case] action: &str) {
-        let err = parse_orders(orders_of(action), gcz26(), 2, 0).unwrap_err();
+        let err =
+            parse_orders(orders_of(&[(action, "B", "6411893001")]), gcz26(), 2, 0).unwrap_err();
 
         assert!(err.to_string().contains(&format!("{action:?}")), "{err:#}");
+    }
+
+    /// LSE's CME orders export carries each trade (T, its side the aggressor's, its order id the
+    /// aggressing order's) and each resting order it filled (F). Neither gives a delta, as
+    /// Nautilus' Databento decoder gives none of either on LSE's stream (`decode_mbo_msg`, no
+    /// trades): the trade is the trades export's, and its book changes are the order events. A
+    /// trade repeating an earlier one's time, sequence and order id has `#` and a count added to
+    /// its order id, `#1` where it names no order (LSE's docs, "Response schemas").
+    #[rstest]
+    #[case::traded(("T", "A", "6411893003"))]
+    #[case::filled(("F", "B", "6411893001"))]
+    #[case::a_repeated_trade(("T", "A", "12345#1"))]
+    #[case::a_repeated_trade_naming_no_order(("T", "A", "#1"))]
+    fn a_trade_or_fill_row_gives_no_delta(#[case] row: (&str, &str, &str)) {
+        let deltas =
+            parse_orders(orders_of(&[("A", "B", "6411893001"), row]), gcz26(), 2, 0).unwrap();
+
+        let rows: Vec<_> = deltas
+            .iter()
+            .map(|d| (d.action, d.order.side, d.order.order_id, d.flags))
+            .collect();
+        assert_eq!(
+            rows,
+            [(
+                BookAction::Add,
+                Some(OrderSide::Buy),
+                6_411_893_001,
+                RecordFlag::F_LAST as u8
+            )]
+        );
     }
 
     #[rstest]

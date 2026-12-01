@@ -29,8 +29,17 @@ const ALONE: &str = "HELIX_TRADER_TEST_ALONE";
 /// The test binary's own process holds Nautilus' logger, which refuses a logger installed before
 /// it.
 pub(crate) fn alone(module: &str, name: &str) -> bool {
+    run_alone(module, name).is_none()
+}
+
+/// Returns `None` if this process is the one running test `name` in `module` alone, else runs the
+/// test alone in a new process and returns what it printed.
+///
+/// A test whose node installs Nautilus' logger, which refuses `capture`'s, reads Nautilus' log
+/// records there, as the logger prints them.
+pub(crate) fn run_alone(module: &str, name: &str) -> Option<String> {
     if std::env::var_os(ALONE).is_some() {
-        return true;
+        return None;
     }
     // The test's path in the binary, without the crate
     let (_, module) = module.split_once("::").unwrap();
@@ -50,7 +59,7 @@ pub(crate) fn alone(module: &str, name: &str) -> bool {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    false
+    Some(stdout.into_owned())
 }
 
 /// Installs the process's logger. It keeps records at `level` or above.

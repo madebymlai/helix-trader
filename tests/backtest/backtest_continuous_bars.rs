@@ -30,6 +30,7 @@ fn backtest(catalog: &TempDir) -> Backtest {
         bar_types: vec![BarType::from(BARS)],
         ticks: vec![],
         custom: vec![],
+        options: vec![],
         start: tuesday("23:00:00"),
         end: wednesday("01:00:00"),
         commission: Commission::Rate(Decimal::ZERO),

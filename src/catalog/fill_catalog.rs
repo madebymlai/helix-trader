@@ -99,6 +99,7 @@ pub async fn fill_catalog(
                 catalog_identifier(foreign),
             );
         }
+
         if let Some(last) = resume_point {
             items.retain(|item| item.ts_init() > last);
         }
@@ -338,7 +339,9 @@ mod tests {
 
     fn stored_quotes(catalog: &mut ParquetDataCatalog, id: InstrumentId) -> Vec<u64> {
         catalog
-            .quote_ticks(Some(vec![id.to_string()]), None, None)
+            .quotes()
+            .identifiers(vec![id.to_string()])
+            .execute()
             .unwrap()
             .iter()
             .map(|q| q.ts_init.as_u64())
@@ -478,7 +481,9 @@ mod tests {
         r.unwrap();
 
         let bids: Vec<String> = catalog
-            .quote_ticks(Some(vec![es_id().to_string()]), None, None)
+            .quotes()
+            .identifiers(vec![es_id().to_string()])
+            .execute()
             .unwrap()
             .iter()
             .map(|quote| quote.bid_price.to_string())
@@ -797,6 +802,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut catalog = new_catalog(&dir);
         let mut asked = Vec::new();
+
         for end in [200, 300] {
             fill_quotes(
                 &mut catalog,
@@ -839,6 +845,7 @@ mod tests {
         let mut catalog = new_catalog(&dir);
         let hour = 60 * MINUTE_NS;
         let mut asked = Vec::new();
+
         for end in [hour, 2 * hour, 2 * hour] {
             fill_quotes(
                 &mut catalog,
@@ -900,7 +907,9 @@ mod tests {
 
     fn stored_bars(catalog: &mut ParquetDataCatalog) -> Vec<u64> {
         catalog
-            .bars(Some(vec![BARS.to_string()]), None, None)
+            .bars()
+            .identifiers(vec![BARS.to_string()])
+            .execute()
             .unwrap()
             .iter()
             .map(|bar| bar.ts_init.as_u64())
@@ -1014,6 +1023,7 @@ mod tests {
                 tick(NautilusDataType::OrderBookDepth),
             ],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         };
         let mut asked = Vec::new();
@@ -1066,14 +1076,18 @@ mod tests {
             ]
         );
         let trades: Vec<u64> = catalog
-            .trade_ticks(Some(vec![es.clone()]), None, None)
+            .trades()
+            .identifiers(vec![es.clone()])
+            .execute()
             .unwrap()
             .iter()
             .map(|trade| trade.ts_init.as_u64())
             .collect();
         assert_eq!(trades, [10, 60, 150]);
         let depths: Vec<u64> = catalog
-            .order_book_depths(Some(vec![es]), None, None)
+            .order_book_depths()
+            .identifiers(vec![es])
+            .execute()
             .unwrap()
             .iter()
             .map(|depth| depth.ts_init.as_u64())

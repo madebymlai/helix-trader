@@ -83,6 +83,7 @@ fn eur_usd_quotes() -> DataRequirements {
             instrument_id: InstrumentId::from(EUR_USD),
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }
@@ -106,7 +107,9 @@ async fn fill_catalog_fills_an_hour_of_an_idealpro_pairs_quotes() {
         .unwrap();
     assert_eq!(defined.len(), 1, "{EUR_USD} is not defined once");
     let quotes = catalog
-        .quote_ticks(Some(vec![EUR_USD.to_string()]), None, None)
+        .quotes()
+        .identifiers(vec![EUR_USD.to_string()])
+        .execute()
         .unwrap();
     let (from, to) = (UnixNanos::from(start), UnixNanos::from(end));
     let mut per_second: BTreeMap<u64, usize> = BTreeMap::new();
@@ -157,7 +160,9 @@ async fn a_quote_fill_across_idealpros_daily_break_holds_quotes_on_both_sides() 
     let (mut catalog, _dir) = filled(&eur_usd_quotes(), start, end).await;
 
     let stamps: Vec<Timestamp> = catalog
-        .quote_ticks(Some(vec![EUR_USD.to_string()]), None, None)
+        .quotes()
+        .identifiers(vec![EUR_USD.to_string()])
+        .execute()
         .unwrap()
         .iter()
         .map(|quote| Timestamp::from(quote.ts_event))
@@ -194,6 +199,7 @@ async fn a_small_bar_fill_across_a_night_holds_bars_of_both_sessions() {
         bar_types: vec![bar_type],
         ticks: vec![],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let (start, end) = (november("12T16:00:00"), november("13T08:30:00"));
@@ -202,7 +208,9 @@ async fn a_small_bar_fill_across_a_night_holds_bars_of_both_sessions() {
     let (mut catalog, _dir) = filled(&requirements, start, end).await;
 
     let stamps: Vec<Timestamp> = catalog
-        .bars(Some(vec![bar_type.to_string()]), None, None)
+        .bars()
+        .identifiers(vec![bar_type.to_string()])
+        .execute()
         .unwrap()
         .iter()
         .map(|bar| Timestamp::from(bar.ts_event))

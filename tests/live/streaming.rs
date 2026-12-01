@@ -104,6 +104,7 @@ fn a_reader_sees_a_clean_prefix_of_the_streamed_data_while_the_node_runs() {
     let mut node = spawn_node(dir.path(), Duration::from_secs(1), 0);
     let mut prefixes_while_running: Vec<Read> = Vec::new();
     let deadline = Instant::now() + PATIENCE;
+
     loop {
         let read = Read::of(dir.path());
         assert!(node.try_wait().unwrap().is_none(), "the node stopped");
@@ -114,6 +115,7 @@ fn a_reader_sees_a_clean_prefix_of_the_streamed_data_while_the_node_runs() {
         if read.quotes > 0 {
             prefixes_while_running.push(read);
         }
+
         if grown && bars >= 3 {
             break;
         }
@@ -140,14 +142,9 @@ fn the_bars_the_node_builds_are_stored_under_the_external_source() {
     assert!(interrupt_once_promoted(dir.path(), &mut node, 2).success());
     let mut catalog = catalog(dir.path());
     let built: Vec<Bar> = catalog
-        .query(
-            Some(vec![BUILT_BARS.to_string()]),
-            None,
-            None,
-            None,
-            None,
-            true,
-        )
+        .query()
+        .identifiers(vec![BUILT_BARS.to_string()])
+        .execute()
         .unwrap();
     let stored = bar_seconds(dir.path());
     assert!(built.is_empty(), "{} bars under {BUILT_BARS}", built.len());
@@ -240,9 +237,7 @@ fn a_backtest_across_a_crash_runs_through_the_gap_it_left() {
     crashed.wait().unwrap();
     let mut restarted = spawn_node(dir.path(), Duration::from_secs(1), 1_000_000);
     assert!(interrupt_once_promoted_from(dir.path(), &mut restarted, 1_000_000).success());
-    let quotes: Vec<QuoteTick> = catalog(dir.path())
-        .query(None, None, None, None, None, true)
-        .unwrap();
+    let quotes: Vec<QuoteTick> = catalog(dir.path()).query().execute().unwrap();
     let (crashed_run, restart): (Vec<&QuoteTick>, Vec<&QuoteTick>) = quotes
         .iter()
         .partition(|q| q.bid_size.as_f64() < 1_000_000.0);
@@ -315,6 +310,7 @@ fn streamed_dataset() {
                 bar_types: requirements.bar_types,
                 ticks: requirements.ticks,
                 custom: vec![],
+                options: vec![],
                 start: from,
                 end: to,
                 commission: venue.commission,
@@ -382,6 +378,7 @@ async fn run_node(root: &Path, promotion_interval: Duration, first_seq: u64) -> 
         None,
         vec![stub],
     )?;
+
     if std::env::var(WRITE_BACK).is_ok() {
         write_back(root)?;
     }
@@ -447,14 +444,13 @@ impl Read {
         let quotes = quote_seqs(root);
         assert_contiguous("quotes", &quotes, 0);
         let mut catalog = catalog(root);
-        let trades: Vec<TradeTick> = catalog.query(None, None, None, None, None, true).unwrap();
+        let trades: Vec<TradeTick> = catalog.query().execute().unwrap();
         let trades: Vec<u64> = trades
             .iter()
             .map(|t| t.trade_id.as_str().parse().unwrap())
             .collect();
         assert_contiguous("trades", &trades, 0);
-        let depths: Vec<OrderBookDepth> =
-            catalog.query(None, None, None, None, None, true).unwrap();
+        let depths: Vec<OrderBookDepth> = catalog.query().execute().unwrap();
         let depths: Vec<u64> = depths.iter().map(|d| d.sequence).collect();
         assert_contiguous("depths", &depths, 0);
         let bars = bar_seconds(root);
@@ -481,9 +477,7 @@ fn catalog(root: &Path) -> ParquetDataCatalog {
 }
 
 fn quote_seqs(root: &Path) -> Vec<u64> {
-    let quotes: Vec<QuoteTick> = catalog(root)
-        .query(None, None, None, None, None, true)
-        .unwrap();
+    let quotes: Vec<QuoteTick> = catalog(root).query().execute().unwrap();
     quotes
         .iter()
         .map(|q| q.bid_size.as_f64() as u64 - 1)
@@ -492,14 +486,9 @@ fn quote_seqs(root: &Path) -> Vec<u64> {
 
 fn bar_seconds(root: &Path) -> Vec<u64> {
     let bars: Vec<Bar> = catalog(root)
-        .query(
-            Some(vec![STORED_BARS.to_string()]),
-            None,
-            None,
-            None,
-            None,
-            true,
-        )
+        .query()
+        .identifiers(vec![STORED_BARS.to_string()])
+        .execute()
         .unwrap();
     bars.iter()
         .map(|b| b.ts_event.as_u64() / 1_000_000_000)
@@ -508,9 +497,9 @@ fn bar_seconds(root: &Path) -> Vec<u64> {
 
 fn streamed_span(root: &Path) -> (Timestamp, Timestamp) {
     let mut catalog = catalog(root);
-    let quotes: Vec<QuoteTick> = catalog.query(None, None, None, None, None, true).unwrap();
-    let trades: Vec<TradeTick> = catalog.query(None, None, None, None, None, true).unwrap();
-    let depths: Vec<OrderBookDepth> = catalog.query(None, None, None, None, None, true).unwrap();
+    let quotes: Vec<QuoteTick> = catalog.query().execute().unwrap();
+    let trades: Vec<TradeTick> = catalog.query().execute().unwrap();
+    let depths: Vec<OrderBookDepth> = catalog.query().execute().unwrap();
     let spans = [
         quotes
             .first()
@@ -584,12 +573,13 @@ const MODEL_EMA_CONFIG: &str = r#"
     [model]
     dataset = { commission = { per_order = "1 USD" }, balance = "1000000 USD" }
     decision = { every = "2s" }
-    target = { limit = "1s", atr = { period = 1 } }
+    target = { limit = "1s", atr = { period = 1, bar_interval = "2s" } }
     retrain = "24h"
+
+    [model.primary]
     window = "46h"
-    calibration = "12h"
-    margins = { long = "0R", short = "0R" }
-    min_rows = 1
+    label = { net_r = { margin = { long = "0R", short = "0R" } } }
+    min_horizons = 1
     learner = { kind = "fake" }
 "#;
 
@@ -641,6 +631,7 @@ fn wait_for_staged_quotes(root: &Path, node: &mut Child) {
     };
     let deadline = Instant::now() + PATIENCE;
     let mut first = 0;
+
     loop {
         assert!(Instant::now() < deadline, "no quotes staged");
         assert!(node.try_wait().unwrap().is_none(), "the node stopped");
@@ -662,6 +653,7 @@ fn interrupt(node: &mut Child) -> ExitStatus {
         .unwrap();
     assert!(status.success());
     let deadline = Instant::now() + PATIENCE;
+
     loop {
         if let Some(exit) = node.try_wait().unwrap() {
             return exit;
@@ -675,10 +667,12 @@ fn interrupt(node: &mut Child) -> ExitStatus {
 /// returns how it exited.
 fn interrupt_once_promoted(root: &Path, node: &mut Child, files: usize) -> ExitStatus {
     let deadline = Instant::now() + PATIENCE;
+
     loop {
         let promoted = catalog(root)
             .get_intervals(&NautilusDataType::QuoteTick.into(), Some(INSTRUMENT_ID))
             .unwrap();
+
         if promoted.len() >= files {
             return interrupt(node);
         }
@@ -896,6 +890,7 @@ impl DataClient for Stub {
         ))?;
         let sender = self.sender.clone();
         let first_seq = self.first_seq;
+
         self.feed = Some(get_runtime().spawn(async move {
             let instrument_id = InstrumentId::from(INSTRUMENT_ID);
             let clock = get_atomic_clock_realtime();
@@ -929,12 +924,14 @@ impl DataClient for Stub {
                 for (level, order) in (0_u32..).zip(depth.bids.iter_mut()) {
                     order.price = Price::new(0.8 - f64::from(level) * 0.000_01, 5);
                 }
+
                 for (level, order) in (0_u32..).zip(depth.asks.iter_mut()) {
                     order.price = Price::new(0.8001 + f64::from(level) * 0.000_01, 5);
                 }
                 depth.sequence = seq;
                 depth.ts_event = ts;
                 depth.ts_init = ts;
+
                 for data in [
                     Data::Quote(quote),
                     Data::Trade(trade),

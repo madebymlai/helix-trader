@@ -68,6 +68,7 @@ fn instrument() -> InstrumentAny {
 fn minute_bars(from: Timestamp, to: Timestamp) -> Vec<Bar> {
     let mut open = from;
     let mut bars = vec![];
+
     while open < to {
         let price = Price::from(if open < at("12:00") {
             "100000.0"
@@ -130,6 +131,7 @@ fn backtest(dir: &Path, end: &str) -> Backtest {
     Backtest {
         catalog: dir.to_path_buf(),
         bar_types: vec![BarType::from(HOUR_BARS)],
+        options: vec![],
         start: at("06:30"),
         end: at(end),
         ticks: vec![],

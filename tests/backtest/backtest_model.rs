@@ -12,7 +12,7 @@ use std::{any::Any, cell::RefCell, path::Path, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{Margins, ModelConfig},
+        config::{Level, Margins, ModelConfig, SideMargin},
         dataset::DatasetRow,
         decide::DecisionRule,
         learner::{LearnerConfig, LightGbmConfig, TrainingSet},
@@ -36,17 +36,21 @@ use crate::{
     common::{
         dataset::{
             baseline_of, blueprint, config, features, hourly_trades, model_set, r, replay_of,
-            requirements, target, trade, walk,
+            requirements, target, trade, walk, with_margins,
         },
         ic,
     },
 };
 
+/// The last hours before a train time that a hand-fitted model is not fitted on, but probed and
+/// traded on from their start.
+const HELD_OUT: SignedDuration = SignedDuration::from_hours(12);
+
 fn publish(models: &Path, config: &ModelConfig, valid_from: Timestamp, model: StoredModel) {
     blueprint(features(), config.clone())
         .model_store(models)
         .unwrap()
-        .publish(&model_set(config, valid_from, vec![model], None))
+        .publish(&model_set(valid_from, model, None))
         .unwrap();
 }
 
@@ -59,14 +63,14 @@ fn each_decision_uses_the_latest_model_valid_at_or_before_it() {
         ic::at("07:00:00"),
     );
     let models = tempfile::tempdir().unwrap();
-    let config = ModelConfig {
-        learner: LearnerConfig::Baseline {},
-        margins: Margins {
-            long: Some(R::new(0.0)),
+    let mut config = with_margins(
+        hourly_trades(),
+        Margins {
+            long: Some(SideMargin::AtLeast(R::new(0.0))),
             short: None,
         },
-        ..hourly_trades()
-    };
+    );
+    config.levels.primary.learner = LearnerConfig::Baseline {};
 
     for (valid_from, tenths) in [
         ("02:00:00", 7),
@@ -127,22 +131,23 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
     let learner = LearnerConfig::LightGbm(
         LightGbmConfig::builder()
             .num_iterations(20)
-            .min_data_in_leaf(20)
+            .min_sum_hessian_in_leaf(20.0)
             .build(),
     );
-    let config = ModelConfig {
-        learner: learner.clone(),
-        window: SignedDuration::from_hours(72),
-        margins: Margins {
-            long: Some(R::new(f64::MIN)),
+    let mut config = with_margins(
+        hourly_trades(),
+        Margins {
+            long: Some(SideMargin::Any),
             short: None,
         },
-        ..hourly_trades()
-    };
-    let holdout = t - config.calibration;
+    );
+    config.levels.primary.learner = learner.clone();
+    config.levels.primary.window = SignedDuration::from_hours(72);
+    let primary = &config.levels.primary;
+    let holdout = t - HELD_OUT;
     let rows = std::thread::scope(|scope| {
         scope
-            .spawn(|| replay_of(&catalog, features(), &config, t - config.window, t).unwrap())
+            .spawn(|| replay_of(&catalog, features(), &config, t - primary.window, t).unwrap())
             .join()
             .unwrap()
     });
@@ -151,9 +156,10 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
         .filter(|row| row.settled_at <= UnixNanos::from(t))
         .map(DatasetRow::of)
         .partition(|row| row.ts_event < UnixNanos::from(holdout));
-    let long = |row: &DatasetRow| row.side(Side::Long).features;
+    let primary = features().level(Level::Primary);
+    let long = |row: &DatasetRow| primary.side_row(&row.features, row.payoffs().long);
     let set = TrainingSet::new(
-        4,
+        5,
         fitted.iter().flat_map(long).collect(),
         fitted
             .iter()
@@ -181,6 +187,7 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
     predictions.sort_unstable();
     predictions.dedup();
     assert!(predictions.len() > 1, "{probes:?}");
+
     for probe in probes {
         // The decision whose mid is the probe's first feature
         let row = record
@@ -215,23 +222,24 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     let learner = LearnerConfig::LightGbm(
         LightGbmConfig::builder()
             .num_iterations(20)
-            .min_data_in_leaf(20)
+            .min_sum_hessian_in_leaf(20.0)
             .build(),
     );
-    let config = ModelConfig {
-        learner: learner.clone(),
-        window: SignedDuration::from_hours(72),
-        // Every decision a long, to record its prediction
-        margins: Margins {
-            long: Some(R::new(f64::MIN)),
+    // Every decision a long, to record its prediction
+    let mut config = with_margins(
+        hourly_trades(),
+        Margins {
+            long: Some(SideMargin::Any),
             short: None,
         },
-        ..hourly_trades()
-    };
-    let holdout = t - config.calibration;
+    );
+    config.levels.primary.learner = learner.clone();
+    config.levels.primary.window = SignedDuration::from_hours(72);
+    let primary = &config.levels.primary;
+    let holdout = t - HELD_OUT;
     let rows: Vec<DatasetRow> = std::thread::scope(|scope| {
         scope
-            .spawn(|| replay_of(&catalog, features(), &config, t - config.window, t).unwrap())
+            .spawn(|| replay_of(&catalog, features(), &config, t - primary.window, t).unwrap())
             .join()
             .unwrap()
     })
@@ -239,19 +247,24 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     .map(DatasetRow::of)
     .collect();
 
-    // A long's row: the mid, then its take profit's R, its stop's nominal loss and its entry cost
+    // A long's row: the mid, then its take profit's R, its stop's nominal loss, its spread and its
+    // commission
     let long_rows: Vec<Vec<f64>> = rows
         .iter()
-        .map(|row| row.side(Side::Long).features)
+        .map(|row| {
+            features()
+                .level(Level::Primary)
+                .side_row(&row.features, row.payoffs().long)
+        })
         .collect();
     let mut take_profits: Vec<f64> = long_rows.iter().map(|row| row[1]).collect();
     take_profits.sort_by(f64::total_cmp);
     let median = take_profits[take_profits.len() / 2];
     let set = TrainingSet::new(
-        4,
+        5,
         long_rows
             .iter()
-            .flat_map(|row| [0.0, row[1], row[2], row[3]])
+            .flat_map(|row| [0.0, row[1], row[2], row[3], row[4]])
             .collect(),
         long_rows
             .iter()
@@ -269,11 +282,18 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     let record = trade(&catalog, holdout, t, &config, models.path());
 
     let mut read = vec![];
+
     for (time, decision) in &record.trades {
         let Some(row) = rows.iter().find(|row| row.ts_event == *time) else {
             continue;
         };
-        let expected = fitted.predict(&row.side(Side::Long).features).unwrap();
+        let expected = fitted
+            .predict(
+                &features()
+                    .level(Level::Primary)
+                    .side_row(&row.features, row.payoffs().long),
+            )
+            .unwrap();
         assert_eq!(
             decision.level.to_bits(),
             expected.to_bits(),
@@ -290,7 +310,7 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
 /// The hand-worked bracket of `backtest_targets`: 7.5 bps of the decision's mid on both sides,
 /// closing after 45 minutes, trading `side` alone at every decision.
 pub(crate) fn hand_worked(side: Side) -> ModelConfig {
-    let traded = Some(R::new(f64::MIN));
+    let traded = Some(SideMargin::Any);
     let margins = match side {
         Side::Long => Margins {
             long: traded,
@@ -302,6 +322,8 @@ pub(crate) fn hand_worked(side: Side) -> ModelConfig {
         },
     };
     let bps = Distance::BasisPoints(Decimal::new(75, 1));
+    let mut config = with_margins(config(), margins);
+    config.levels.primary.learner = LearnerConfig::Baseline {};
     ModelConfig {
         target: TargetConfig {
             spec: Target::builder()
@@ -314,9 +336,7 @@ pub(crate) fn hand_worked(side: Side) -> ModelConfig {
                 .build(),
             ..target()
         },
-        learner: LearnerConfig::Baseline {},
-        margins,
-        ..config()
+        ..config
     }
 }
 

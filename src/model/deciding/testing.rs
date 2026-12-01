@@ -17,13 +17,18 @@ use crate::{
     backtest::Commission,
     model::{
         blueprint::ModelBlueprint,
-        calibration::{Ksplit, Line},
-        config::{Margins, MetaConfig, ModelConfig},
+        calibration::{CenteredSlope, Ksplit, Line},
+        config::{
+            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+        },
         dataset::DatasetVenue,
         decide::DecisionRule,
-        features::{FeatureSet, meta_names, side_names, testing::last_mid},
+        features::{FeatureSet, testing::last_mid},
         learner::{LearnerConfig, TrainingSet},
-        store::{ModelManifest, ModelStore, Probe, StoredModel, StoredModelSet},
+        store::{
+            ModelCalibration, ModelManifest, ModelRole, ModelStore, Probe, StoredLevel,
+            StoredModel, StoredModelSet,
+        },
         targets::{DEFAULT_ATR, Side, Target, TargetConfig},
     },
     strategy::{
@@ -63,9 +68,10 @@ pub(crate) fn gold() -> InstrumentAny {
     )
 }
 
-/// The level line `0.1 + 0.5 E` of every meta model.
-pub(crate) const CALIBRATION: Line = Line {
-    alpha: 0.1,
+/// The centered slope `0.5 (f - 0.1)` of every meta model: a meta predicting `f` expects the
+/// primary's `E'` plus it.
+pub(crate) const CALIBRATION: CenteredSlope = CenteredSlope {
+    center: 0.1,
     beta: 0.5,
 };
 
@@ -74,15 +80,41 @@ pub(crate) fn r(tenths: usize) -> f64 {
     (tenths as f64 - 5.0) / 10.0
 }
 
-/// The pair calibration, up to rounding: `C' = C`, and `D' = D` for two sides.
-pub(crate) fn unchanged(config: &ModelConfig) -> Ksplit {
-    Ksplit {
-        level: Line {
-            alpha: 0.0,
-            beta: 1.0,
-        },
-        side_call: (config.margins.sides().count() == 2).then_some(1.0),
-    }
+/// The level line that leaves a one-sided primary's prediction as it is, `E' = E`.
+pub(crate) const AS_PREDICTED: Line = Line {
+    alpha: 0.0,
+    beta: 1.0,
+};
+
+/// The calibration that leaves a two-sided primary's predictions as they are, `C' = C` and
+/// `D' = D`.
+pub(crate) const UNCHANGED: Ksplit = Ksplit {
+    level: AS_PREDICTED,
+    side_call: CenteredSlope {
+        center: 0.0,
+        beta: 1.0,
+    },
+};
+
+/// What a fixture's primary predicts whatever the row, its calibration leaving it as it is.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Predicting {
+    /// One side's R, `r(tenths)`.
+    One(Side, usize),
+    /// Both sides': the level model's mean R `level` and the side-call model's long's R less the
+    /// short's `side_call`. The long expects `level + side_call / 2` and the short
+    /// `level - side_call / 2`.
+    Both { level: f64, side_call: f64 },
+}
+
+/// A level labeled with the net R `rule`, its window 48 hours.
+pub(crate) fn net_r(rule: NetR) -> LevelConfig {
+    LevelConfig::builder()
+        .label(Label::NetR(rule))
+        .window(SignedDuration::from_hours(48))
+        .min_horizons(1)
+        .learner(LearnerConfig::Baseline {})
+        .build()
 }
 
 pub(crate) fn at(time: &str) -> Timestamp {
@@ -114,42 +146,40 @@ pub(crate) fn config() -> ModelConfig {
         )
         .retrain(SignedDuration::from_hours(24))
         .dataset(venue())
-        .window(SignedDuration::from_hours(48))
-        .calibration(SignedDuration::from_hours(12))
-        .margins(Margins {
-            long: Some(R::new(0.0)),
-            short: None,
+        .levels(Levels {
+            primary: net_r(NetR {
+                margin: Margin::PerSide(Margins {
+                    long: Some(SideMargin::AtLeast(R::new(0.0))),
+                    short: None,
+                }),
+            }),
+            meta: None,
         })
-        .min_rows(1)
-        .learner(LearnerConfig::Baseline {})
         .build()
 }
 
 pub(crate) fn both_sides() -> ModelConfig {
-    ModelConfig {
-        margins: Margins {
-            long: Some(R::new(0.0)),
-            short: Some(R::new(0.0)),
-        },
-        ..config()
-    }
+    let mut config = config();
+    config.levels.primary.label = Label::NetR(NetR {
+        margin: Margin::PerSide(Margins {
+            long: Some(SideMargin::AtLeast(R::new(0.0))),
+            short: Some(SideMargin::AtLeast(R::new(0.0))),
+        }),
+    });
+    config
 }
 
-pub(crate) fn meta() -> MetaConfig {
-    MetaConfig {
-        window: SignedDuration::from_hours(48),
-        calibration: SignedDuration::from_hours(12),
-        margin: R::new(0.15),
-        min_rows: 1,
-        learner: LearnerConfig::Baseline {},
-    }
+/// A filtering meta from 0.15R.
+pub(crate) fn meta() -> LevelConfig {
+    net_r(NetR {
+        margin: Margin::Single(R::new(0.15)),
+    })
 }
 
-pub(crate) fn with_meta(meta: MetaConfig) -> ModelConfig {
-    ModelConfig {
-        meta: Some(meta),
-        ..config()
-    }
+pub(crate) fn with_meta(meta: LevelConfig) -> ModelConfig {
+    let mut config = config();
+    config.levels.meta = Some(meta);
+    config
 }
 
 pub(crate) fn requirements() -> DataRequirements {
@@ -160,6 +190,7 @@ pub(crate) fn requirements() -> DataRequirements {
             instrument_id: InstrumentId::from(AUD),
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }
@@ -205,7 +236,7 @@ pub(crate) fn baseline(valid_from: &str, tenths: usize) -> StoredModelSet {
         &features(),
         &config(),
         valid_from,
-        [(Side::Long, tenths)],
+        Predicting::One(Side::Long, tenths),
         None,
     )
 }
@@ -214,30 +245,51 @@ pub(crate) fn model_set_of(
     features: &Rc<FeatureSet>,
     config: &ModelConfig,
     valid_from: &str,
-    sides: impl IntoIterator<Item = (Side, usize)>,
+    primary: Predicting,
     meta: Option<StoredModel>,
 ) -> StoredModelSet {
+    let model = |role, prediction| Box::new(baseline_for(features, config, role, prediction));
     StoredModelSet {
         valid_from: at(valid_from),
-        sides: sides
-            .into_iter()
-            .map(|(side, tenths)| baseline_for(features, config, side, tenths))
-            .collect(),
-        calibration: unchanged(config),
-        meta,
+        levels: Levels {
+            primary: match primary {
+                Predicting::One(side, tenths) => {
+                    StoredLevel::One(model(ModelRole::of(side), r(tenths)))
+                }
+                Predicting::Both { level, side_call } => StoredLevel::Orthogonal {
+                    level: model(ModelRole::Level, level),
+                    side_call: model(ModelRole::SideCall, side_call),
+                    calibration: UNCHANGED,
+                },
+            },
+            meta: meta.map(|meta| StoredLevel::One(Box::new(meta))),
+        },
     }
 }
 
-/// A baseline for `config`'s `side` that predicts `r(tenths)` whatever the row, probed on one row.
+/// A baseline of `config`'s primary model of `role` that predicts `prediction` whatever the row,
+/// probed on one row. A one-sided primary's model is calibrated by `AS_PREDICTED`, a meta's by
+/// `CALIBRATION`.
 pub(crate) fn baseline_for(
     features: &Rc<FeatureSet>,
     config: &ModelConfig,
-    side: Side,
-    tenths: usize,
+    role: ModelRole,
+    prediction: f64,
 ) -> StoredModel {
-    let names = side_names(features.names(), &config.target.payoff_names());
+    let (payoff, primary) = (config.target.payoff_names(), features.level(Level::Primary));
+    let (names, calibration) = match role {
+        ModelRole::Level | ModelRole::SideCall => (primary.pair_names(&payoff), None),
+        ModelRole::Long | ModelRole::Short => (
+            primary.side_names(&payoff),
+            Some(ModelCalibration::Line(AS_PREDICTED)),
+        ),
+        ModelRole::Meta => (
+            primary.side_names(&payoff),
+            Some(ModelCalibration::Centered(CALIBRATION)),
+        ),
+    };
     let width = names.len();
-    let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
+    let set = TrainingSet::new(width, vec![0.5; width], vec![prediction]).unwrap();
     let model = LearnerConfig::Baseline {}.fit(&set).unwrap();
     let probe = vec![0.7; width];
     let config = config.clone();
@@ -259,11 +311,11 @@ pub(crate) fn baseline_for(
             .unwrap()
             .to_string(),
             feature_names: names,
-            calibration: None,
+            calibration,
             target: config.target,
-            side: Some(side),
-            learner: config.learner,
-            baseline: r(tenths),
+            role,
+            learner: config.levels.primary.learner,
+            baseline: prediction,
             out_of_fold: None,
             probes: vec![Probe {
                 prediction: model.predict(&probe).unwrap(),
@@ -280,12 +332,12 @@ pub(crate) fn meta_baseline(
     config: &ModelConfig,
     tenths: usize,
 ) -> StoredModel {
-    let names = meta_names(features.names());
+    let names = features
+        .level(Level::Meta)
+        .meta_names(&config.target.payoff_names());
     let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![r(tenths)]).unwrap();
-    let mut meta = baseline_for(features, config, Side::Long, tenths);
-    meta.manifest.side = None;
+    let mut meta = baseline_for(features, config, ModelRole::Meta, r(tenths));
     meta.manifest.feature_names = names;
-    meta.manifest.calibration = Some(CALIBRATION);
     meta.manifest.probes.clear();
     meta.model = LearnerConfig::Baseline {}
         .fit(&set)

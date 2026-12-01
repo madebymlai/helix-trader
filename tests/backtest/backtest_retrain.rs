@@ -13,17 +13,14 @@
 
 use std::{path::Path, rc::Rc};
 
-use helix_trader::{
-    model::{
-        config::{Margins, ModelConfig},
-        dataset,
-        features::FeatureSet,
-        schedule::Retrain,
-        store::ModelStore,
-        targets::Side,
-        walk::WalkForward,
-    },
-    strategy::risk::R,
+use helix_trader::model::{
+    config::{Margins, ModelConfig, SideMargin},
+    dataset,
+    features::FeatureSet,
+    schedule::Retrain,
+    store::ModelStore,
+    targets::Side,
+    walk::WalkForward,
 };
 use jiff::{SignedDuration, Timestamp};
 use nautilus_core::UnixNanos;
@@ -33,6 +30,7 @@ use tempfile::TempDir;
 use crate::common::{
     dataset::{
         baseline_of, blueprint, hourly_trades, missing, model_set, r, replay_of, trade_on, walk,
+        with_margins,
     },
     ic,
 };
@@ -42,14 +40,16 @@ fn features() -> Rc<FeatureSet> {
 }
 
 fn config_daily() -> ModelConfig {
-    ModelConfig {
-        retrain: Retrain::Every(SignedDuration::from_hours(24)),
-        margins: Margins {
-            long: Some(R::new(f64::MIN)),
+    with_margins(
+        ModelConfig {
+            retrain: Retrain::Every(SignedDuration::from_hours(24)),
+            ..hourly_trades()
+        },
+        Margins {
+            long: Some(SideMargin::Any),
             short: None,
         },
-        ..hourly_trades()
-    }
+    )
 }
 
 fn catalog() -> TempDir {
@@ -99,7 +99,7 @@ fn trained(catalog: &TempDir, models: &Path) {
             3 + usize::try_from(day).unwrap(),
         );
         model_store(models)
-            .publish(&model_set(&config_daily(), at, vec![long], None))
+            .publish(&model_set(at, long, None))
             .unwrap();
     }
 }

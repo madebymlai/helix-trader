@@ -12,7 +12,7 @@
 //! which drops what was added before. So a run with custom data loads all its data at once, with
 //! no `chunk_size`.
 
-use std::{collections::BTreeSet, fmt::Debug, sync::Arc};
+use std::{fmt::Debug, sync::Arc};
 
 use anyhow::Context;
 use nautilus_analysis::statistics::max_drawdown::MaxDrawdown;
@@ -117,7 +117,7 @@ fn config(backtest: &Backtest, run: Run) -> anyhow::Result<BacktestRunConfig> {
         "backtest start {start} must be before its end {end}"
     );
 
-    let venues: BTreeSet<Venue> = backtest.declared().iter().map(|id| id.venue).collect();
+    let venues = backtest.venues();
     anyhow::ensure!(!venues.is_empty(), "no instruments");
     let catalog = catalog_config(&backtest.catalog)?;
     let venues = venues
@@ -263,11 +263,15 @@ fn data_config(
 ///   none of the series, or part of it, and fill-catalog, which reads the catalog by identifier,
 ///   would find nothing missing.
 pub(super) fn custom_data(backtest: &Backtest) -> anyhow::Result<Vec<Data>> {
-    let mut catalog = ParquetDataCatalog::new(&backtest.catalog, None, None, None, None);
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(&backtest.catalog)
+        .build()
+        .with_context(|| format!("opening the catalog {}", backtest.catalog.display()))?;
     let mut data = Vec::new();
     let custom = backtest
         .requirements()
         .custom_slices(backtest.start, backtest.end);
+
     for CustomSlice { series, from, to } in &custom {
         let data_type = series.data_type();
         let read = catalog
@@ -336,13 +340,10 @@ where
 
 /// Returns the quotes `data` replays in a run from `start` to `end`, in time order.
 ///
-/// The query the node streams them by reads them a batch at a time
-/// (`BacktestNode::load_data_config` collects them into memory at once). An error opening the
-/// catalog or reading a batch is an item.
-///
-/// Temporary: no public Nautilus call streams a data config, so this function builds the query as
-/// Nautilus' private `dispatch_batch_query` does (`backtest/src/node.rs`). Once Nautilus has such a
-/// call, this function is that call and a match on quotes: helix-trader#15.
+/// The quotes are read a batch at a time (`query_batch_session`), on the query the node streams
+/// `data` by (`dispatch_batch_query`, `backtest/src/node.rs`). `BacktestNode::load_data_config`
+/// would collect them into memory at once. An error opening the catalog or reading a batch is an
+/// item.
 fn replayed_quotes(
     data: &BacktestDataConfig,
     start: Option<UnixNanos>,
@@ -458,6 +459,7 @@ mod tests {
     fn backtest(catalog: &Path) -> Backtest {
         Backtest {
             catalog: catalog.to_path_buf(),
+            options: vec![],
             start: "2026-07-01T00:00:00Z".parse().unwrap(),
             end: "2026-10-01T00:00:00Z".parse().unwrap(),
             bar_types: vec![
@@ -866,6 +868,7 @@ mod tests {
                 ("ICMARKETS".to_string(), OmsType::Hedging),
             ]
         );
+
         for venue in config.venues() {
             assert_eq!(venue.starting_balances(), ["10000.00 EUR"]);
             assert_eq!(venue.default_leverage(), Some(leverage));

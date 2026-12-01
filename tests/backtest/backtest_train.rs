@@ -13,11 +13,12 @@ use std::{path::Path, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{Margins, ModelConfig},
-        features::{Feature, FeatureSet, side_names},
+        config::{
+            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+        },
+        features::{Feature, FeatureSet},
         learner::{LearnerConfig, LightGbmConfig},
-        store::StoredModelSet,
-        targets::Side,
+        store::{ModelRole, StoredLevel, StoredModelSet},
         train::{Outcome, Training},
     },
     strategy::{Declared, IndicatorArgs, Series, risk::R},
@@ -98,24 +99,31 @@ fn features() -> Rc<FeatureSet> {
         .unwrap()
 }
 
-/// Builds the LightGBM config: leaves of 20 rows and a window of 70 hours, the last 12 of them for
-/// calibration.
+/// Builds the LightGBM config: leaves of 20.0 horizons and a window of 70 hours.
 fn config() -> ModelConfig {
     ModelConfig::builder()
         .decision(rule())
         .target(target())
         .retrain(SignedDuration::from_hours(24))
         .dataset(venue())
-        .window(SignedDuration::from_hours(70))
-        .calibration(SignedDuration::from_hours(12))
-        .margins(Margins {
-            long: Some(R::new(0.0)),
-            short: Some(R::new(0.0)),
+        .levels(Levels {
+            primary: LevelConfig::builder()
+                .label(Label::NetR(NetR {
+                    margin: Margin::PerSide(Margins {
+                        long: Some(SideMargin::AtLeast(R::new(0.0))),
+                        short: Some(SideMargin::AtLeast(R::new(0.0))),
+                    }),
+                }))
+                .window(SignedDuration::from_hours(70))
+                .min_horizons(5)
+                .learner(LearnerConfig::LightGbm(
+                    LightGbmConfig::builder()
+                        .min_sum_hessian_in_leaf(20.0)
+                        .build(),
+                ))
+                .build(),
+            meta: None,
         })
-        .min_rows(5)
-        .learner(LearnerConfig::LightGbm(
-            LightGbmConfig::builder().min_data_in_leaf(20).build(),
-        ))
         .build()
 }
 
@@ -145,9 +153,10 @@ fn t() -> Timestamp {
     ic::at("00:00:00") + SignedDuration::from_hours(48)
 }
 
-/// The probes are rows of the calibration slice.
+/// The probes are rows spread across the window.
 #[rstest]
-fn train_at_t_publishes_each_side_whose_probes_reload_to_identical_predictions() {
+fn train_at_t_publishes_a_level_and_a_side_call_model_whose_probes_reload_to_identical_predictions()
+{
     let catalog = catalog();
     let models = tempfile::tempdir().unwrap();
     let training = training(&catalog, models.path());
@@ -169,25 +178,33 @@ fn train_at_t_publishes_each_side_whose_probes_reload_to_identical_predictions()
         .unwrap()
         .to_string();
 
-    // A side's model reads the strategy's features, then the bracket's payoff features
-    let names = side_names(features().names(), &target().payoff_names());
+    // Both models read the strategy's features, then the mean of the sides' bracket payoff
+    // features, then the long's less the short's
+    let names = features()
+        .level(Level::Primary)
+        .pair_names(&target().payoff_names());
     let model_set = model_set(models.path(), t());
     assert_eq!(model_set.valid_from, t());
-    assert!(model_set.calibration.side_call.is_some());
-    assert_eq!(model_set.meta, None);
-    for (side, stored) in Side::BOTH.into_iter().zip(model_set.sides) {
-        assert_eq!(stored.manifest.side, Some(side));
-        assert_eq!(stored.manifest.calibration, None, "{side:?}");
+    let StoredLevel::Orthogonal {
+        level, side_call, ..
+    } = model_set.levels.primary
+    else {
+        panic!("{:?}", model_set.levels.primary);
+    };
+    assert_eq!(model_set.levels.meta, None);
+    for (role, stored) in [(ModelRole::Level, level), (ModelRole::SideCall, side_call)] {
+        assert_eq!(stored.manifest.role, role);
+        assert_eq!(stored.manifest.calibration, None, "{role:?}");
         assert_eq!(
             (&stored.manifest.feature_names, &stored.manifest.fingerprint),
             (&names, &fingerprint),
-            "{side:?}"
+            "{role:?}"
         );
         let model = stored
             .manifest
             .learner
             .load(&stored.model)
-            .unwrap_or_else(|e| panic!("{side:?}: {e:#}"));
+            .unwrap_or_else(|e| panic!("{role:?}: {e:#}"));
         assert!(!stored.manifest.probes.is_empty());
         for probe in &stored.manifest.probes {
             assert_eq!(

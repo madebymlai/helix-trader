@@ -52,7 +52,12 @@ fn only_an_open_position_of_the_strategy_on_its_traded_instrument_blocks_entry(
 ) {
     let models = tempfile::tempdir().unwrap();
     let (mut probe, _) = registered(at("2026-10-22T12:00:00Z"));
-    let handle = sides_handle(&probe, models.path(), &config(), (Some(6), None));
+    let handle = sides_handle(
+        &probe,
+        models.path(),
+        &config(),
+        Predicting::One(Side::Long, 6),
+    );
     started(&handle, &mut probe);
     holding_eurusd(&probe, None);
     let instrument = probe
@@ -69,13 +74,13 @@ fn only_an_open_position_of_the_strategy_on_its_traded_instrument_blocks_entry(
         .borrow_mut()
         .add_position(&position, OmsType::Hedging)
         .unwrap();
-    assert_eq!(handle.decide(&mut probe).unwrap().is_none(), blocks);
+    assert_eq!(decide_now(&handle, &mut probe).unwrap().is_none(), blocks);
     let close = fill(&market(owner, symbol, true), &instrument, position_id);
     cache
         .borrow_mut()
         .update_position_from_fill(position_id, &close)
         .unwrap();
-    assert!(handle.decide(&mut probe).unwrap().is_some());
+    assert!(decide_now(&handle, &mut probe).unwrap().is_some());
 }
 
 #[rstest]
@@ -91,7 +96,12 @@ fn only_a_working_order_of_the_strategy_on_its_traded_instrument_blocks_entry(
 ) {
     let models = tempfile::tempdir().unwrap();
     let (mut probe, _) = registered(at("2026-10-22T12:00:00Z"));
-    let handle = sides_handle(&probe, models.path(), &config(), (Some(6), None));
+    let handle = sides_handle(
+        &probe,
+        models.path(),
+        &config(),
+        Predicting::One(Side::Long, 6),
+    );
     started(&handle, &mut probe);
     let order = market(owner, instrument, closing);
     let cache = probe.cache_rc();
@@ -100,7 +110,7 @@ fn only_a_working_order_of_the_strategy_on_its_traded_instrument_blocks_entry(
         .add_order(order.clone(), None, None, false)
         .unwrap();
     assert_eq!(
-        handle.decide(&mut probe).unwrap().is_none(),
+        decide_now(&handle, &mut probe).unwrap().is_none(),
         blocks,
         "initialized"
     );
@@ -113,12 +123,12 @@ fn only_a_working_order_of_the_strategy_on_its_traded_instrument_blocks_entry(
     ] {
         cache.borrow_mut().update_order(&event).unwrap();
         assert_eq!(
-            handle.decide(&mut probe).unwrap().is_none(),
+            decide_now(&handle, &mut probe).unwrap().is_none(),
             blocks,
             "{event:?}"
         );
     }
     let canceled = TestOrderEventStubs::canceled(&order, account, Some(venue_id));
     cache.borrow_mut().update_order(&canceled).unwrap();
-    assert!(handle.decide(&mut probe).unwrap().is_some());
+    assert!(decide_now(&handle, &mut probe).unwrap().is_some());
 }

@@ -26,6 +26,13 @@ pub(super) fn root_of(contract: InstrumentId) -> Option<InstrumentId> {
         .map(|product| product.root)
 }
 
+pub(super) fn dated_root_of(contract: InstrumentId) -> Option<InstrumentId> {
+    PRODUCTS
+        .iter()
+        .find(|product| product.dates(contract))
+        .map(|product| product.root)
+}
+
 /// Parses the products of a calendar in TOML.
 ///
 /// # Errors
@@ -95,6 +102,22 @@ enum MonthCode {
 }
 
 impl MonthCode {
+    /// Every futures month code, January to December.
+    const ALL: [Self; 12] = [
+        Self::F,
+        Self::G,
+        Self::H,
+        Self::J,
+        Self::K,
+        Self::M,
+        Self::N,
+        Self::Q,
+        Self::U,
+        Self::V,
+        Self::X,
+        Self::Z,
+    ];
+
     fn month(self) -> i8 {
         self as i8 + 1
     }
@@ -145,6 +168,7 @@ impl TryFrom<String> for ContractTemplate {
             });
             rest = after;
         }
+
         if !rest.is_empty() {
             parts.push(Part::Text(rest.to_owned()));
         }
@@ -184,6 +208,7 @@ impl ContractTemplate {
     fn month_of<'a>(&self, symbol: &'a str) -> Option<&'a str> {
         let mut month = None;
         let mut rest = symbol;
+
         for part in &self.0 {
             let width = match part {
                 Part::Text(text) => {
@@ -280,6 +305,22 @@ impl Product {
         InstrumentId::new(self.contract.fill(contract), self.root.venue)
     }
 
+    /// Returns whether `contract` is one of the product's dated contracts, in any month and year.
+    ///
+    /// The contract must be on the root's venue and its symbol the template's, of any futures
+    /// month code. `GCV26.GLBX` qualifies for GC, which never rolls through it.
+    fn dates(&self, contract: InstrumentId) -> bool {
+        contract.venue == self.root.venue
+            && self
+                .contract
+                .month_of(contract.symbol.as_str())
+                .is_some_and(|code| {
+                    MonthCode::ALL
+                        .iter()
+                        .any(|month| format!("{month:?}") == code)
+                })
+    }
+
     /// Returns whether the front rolls through `contract`, in any year.
     ///
     /// The contract must be on the root's venue and in a liquid month. `GCZ26.GLBX` qualifies for
@@ -299,6 +340,7 @@ fn weekday_before(date: civil::Date) -> civil::Date {
         day = day
             .yesterday()
             .expect("a contract delivers within jiff's dates");
+
         if !matches!(
             day.weekday(),
             civil::Weekday::Saturday | civil::Weekday::Sunday

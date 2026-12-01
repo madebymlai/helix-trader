@@ -5,17 +5,18 @@
 //! stored as Nautilus custom data, `DatasetRow`. A row holds everything needed to read its trades,
 //! so training, scoring and the meta's examples read nothing else. That is each side's payoff
 //! features (`targets::SideTarget::payoff`), P&L, commission, exit and unit, beside the features
-//! of the decision. The model of a side reads the features of the decision, then the payoff
-//! features of that side (`DatasetRow::side`, `deciding::SideRow`).
+//! of the decision, a value for each feature whatever level reads it. A model reads its level's
+//! features of the decision, then the payoff features of its sides (`DatasetRow::payoffs`,
+//! `features::LevelFeatures`).
 //!
 //! Rows are stored under an identifier made of the strategy's id and a fingerprint. The
 //! fingerprint is `decide::fingerprint` extended by `targets::fingerprint`, the `DatasetVenue` of
 //! the dataset runs and the dataset `VERSION`. A change to any of them finds no row and rebuilds
 //! the dataset. That covers the feature names, their `[indicators]` arguments, warmup or version,
-//! the decision rule, the target, what its ATR is built from, and the commission, balance or
-//! latency. The config is read by value and the code by version. Each version is bumped by hand:
-//! the dataset's for the code that makes every strategy's rows, and the strategy's for its
-//! features (`FeatureSetBuilder::version`).
+//! the event filter's table, arguments and series, the decision rule, the target, what its ATR is
+//! built from, and the commission, balance or latency. The config is read by value and the code by
+//! version. Each version is bumped by hand: the dataset's for the code that makes every strategy's
+//! rows, and the strategy's for its features and event filter (`FeatureSetBuilder::version`).
 //!
 //! The feature names and the payoff names (`TargetConfig::payoff_names`) are in the metadata of
 //! the data type of the rows. `read` checks them and the width of each row.
@@ -39,12 +40,12 @@
 //! replay ends that far past the end of the day. Days without rows, such as a weekend or cold
 //! features, go in the file of the day with rows before them, or of the first day after. Nautilus
 //! writes no file without rows, so such a day would stay missing and be replayed by every build.
-//! All decisions of a filed day have settled or been dropped for a reason of their own: a denial,
-//! a rejection, or an entry unfilled by its time. The time close is a market order. It fills at
-//! its time on the last quote of the venue, even with no quote since, as over a weekend. At a
-//! latency it fills on the first quote after it arrives. If none comes, it fills on the last
-//! quote at the next timer of the run, within the delay the replay runs past the day. So every
-//! build that replays a day stores it the same.
+//! All decisions of a filed day have settled or been dropped for a reason of their own: a
+//! rejection, or an entry unfilled by its time. A denial or a reference size of none fails the run
+//! instead. The time close is a market order. It fills at its time on the last quote of the venue,
+//! even with no quote since, as over a weekend. At a latency it fills on the first quote after it
+//! arrives. If none comes, it fills on the last quote at the next timer of the run, within the
+//! delay the replay runs past the day. So every build that replays a day stores it the same.
 //!
 //! A train at a time sees only what was settled then. `settled` replays the days it lacks to that
 //! time and no further, as `build` does. It files the days the replay settled. It takes the rows
@@ -83,7 +84,6 @@ use serde_json::json;
 use super::{
     blueprint::ModelBlueprint,
     decide::{self, DecisionRule},
-    deciding::SideRow,
     earnings::Trade,
     features::{FeatureSet, Fingerprint},
     targets::{self, PerSide, Side, TargetConfig, TargetRow},
@@ -100,7 +100,7 @@ use crate::{
 /// that code makes something else of the same data and config, a Nautilus pin bump included. The
 /// golden rows (`tests/backtest/backtest_golden_rows.rs`) fail on a change of their rows made
 /// without a bump. A change that reaches none of them is bumped all the same.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 13;
 
 const FEATURE_NAMES: &str = "feature_names";
 
@@ -222,6 +222,7 @@ impl Display for DatasetVenue {
             self.balance.as_decimal().normalize(),
             self.balance.currency.code
         )?;
+
         match self.latency {
             Some(latency) => write!(f, ", latency {latency}"),
             None => Ok(()),
@@ -372,7 +373,7 @@ impl Dataset {
     pub fn missing(&self, first: Date, last: Date) -> anyhow::Result<Vec<Date>> {
         let identifier = self.identifier();
         let missing = self
-            .catalog()
+            .catalog()?
             .get_missing_intervals_for_request(
                 UnixNanos::from(start_of(first)?).as_u64(),
                 end_of(last)?.as_u64(),
@@ -381,6 +382,7 @@ impl Dataset {
             )
             .with_context(|| format!("reading the days of the dataset {identifier}"))?;
         let mut days = BTreeSet::new();
+
         for (start, end) in missing {
             let (mut day, last) = (day_of(start.into()), day_of(end.into()));
             while day <= last {
@@ -405,6 +407,7 @@ impl Dataset {
         };
         let data_type = self.data_type()?;
         let mut by_day: BTreeMap<Date, Vec<CustomData>> = BTreeMap::new();
+
         for row in rows {
             let stored = DatasetRow::of(row);
             by_day
@@ -423,7 +426,7 @@ impl Dataset {
             }
         }
         let identifier = self.identifier();
-        let mut catalog = self.catalog();
+        let mut catalog = self.catalog()?;
         catalog
             .delete_data_range(
                 &row_type(),
@@ -432,6 +435,7 @@ impl Dataset {
                 Some(end_of(last)?),
             )
             .with_context(|| format!("deleting the days {first} to {last} of {identifier}"))?;
+
         for (first, last, mut data) in files {
             data.sort_by_key(|data| data.data.ts_init());
             catalog
@@ -455,7 +459,7 @@ impl Dataset {
     pub fn read(&self, from: Timestamp, to: Timestamp) -> anyhow::Result<Vec<DatasetRow>> {
         let identifier = self.identifier();
         let data = self
-            .catalog()
+            .catalog()?
             .query_custom_data_dynamic(
                 DatasetRow::type_name_static(),
                 Some(std::slice::from_ref(&identifier)),
@@ -495,6 +499,7 @@ impl Dataset {
                         self.feature_names.len()
                     )));
                 }
+
                 for payoff in [&row.long_payoff, &row.short_payoff] {
                     if payoff.len() != self.payoff_names.len() {
                         anyhow::bail!(SchemaMismatch(format!(
@@ -557,7 +562,7 @@ impl Dataset {
 
     fn directory(&self) -> anyhow::Result<PathBuf> {
         let directory = self
-            .catalog()
+            .catalog()?
             .make_path_custom_data(DatasetRow::type_name_static(), Some(&self.identifier()))?;
         Ok(self.catalog.join(directory))
     }
@@ -578,8 +583,11 @@ impl Dataset {
         ))
     }
 
-    fn catalog(&self) -> ParquetDataCatalog {
-        ParquetDataCatalog::new(&self.catalog, None, None, None, None)
+    fn catalog(&self) -> anyhow::Result<ParquetDataCatalog> {
+        ParquetDataCatalog::builder()
+            .uri(&self.catalog)
+            .build()
+            .with_context(|| format!("opening the catalog {}", self.catalog.display()))
     }
 }
 
@@ -623,21 +631,12 @@ impl DatasetRow {
         }
     }
 
-    /// Returns the row of `side` (`deciding::SideRow`).
+    /// Returns each side's payoff features.
     #[must_use]
-    pub fn side(&self, side: Side) -> SideRow {
-        match side {
-            Side::Long => SideRow::new(&self.features, &self.long_payoff),
-            Side::Short => SideRow::new(&self.features, &self.short_payoff),
-        }
-    }
-
-    /// Returns the row of each side (`side`).
-    #[must_use]
-    pub fn sides(&self) -> PerSide<SideRow> {
+    pub fn payoffs(&self) -> PerSide<&[f64]> {
         PerSide {
-            long: self.side(Side::Long),
-            short: self.side(Side::Short),
+            long: &self.long_payoff,
+            short: &self.short_payoff,
         }
     }
 }
@@ -725,9 +724,9 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            config::{Margins, ModelConfig},
+            config::{Levels, Margin, Margins, ModelConfig, NetR, SideMargin},
             decide::FeatureRow,
-            learner::LearnerConfig,
+            deciding::testing::net_r,
             targets::{BracketSpec, Distance, Exit, Outcome, Outcomes, Target},
         },
         strategy::{
@@ -791,6 +790,7 @@ mod tests {
                 instrument_id: InstrumentId::from(GOLD),
             }],
             custom: vec![],
+            options: vec![],
             warmup: SignedDuration::ZERO,
         }
     }
@@ -825,14 +825,15 @@ mod tests {
             .decision(rule)
             .target(target)
             .dataset(venue)
-            .window(SignedDuration::from_hours(24))
-            .calibration(SignedDuration::from_hours(6))
-            .margins(Margins {
-                long: Some(R::new(0.0)),
-                short: Some(R::new(0.0)),
+            .levels(Levels {
+                primary: net_r(NetR {
+                    margin: Margin::PerSide(Margins {
+                        long: Some(SideMargin::AtLeast(R::new(0.0))),
+                        short: Some(SideMargin::AtLeast(R::new(0.0))),
+                    }),
+                }),
+                meta: None,
             })
-            .min_rows(1)
-            .learner(LearnerConfig::Fake {})
             .build();
         ModelBlueprint::new(StrategyId::from(strategy), features, config, requirements).unwrap()
     }
@@ -855,8 +856,8 @@ mod tests {
 
     fn payoff() -> PerSide<Vec<f64>> {
         PerSide {
-            long: vec![1.4, 1.1, 0.07],
-            short: vec![1.3, 1.2, 0.08],
+            long: vec![1.4, 1.1, 0.05, 0.07],
+            short: vec![1.3, 1.2, 0.05, 0.08],
         }
     }
 
@@ -964,7 +965,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_row_answers_each_sides_trade_row_and_unit() {
+    fn a_row_answers_each_sides_trade_payoff_and_unit() {
         let row = DatasetRow {
             long_pnl: 0.25,
             long_commission: 0.75,
@@ -992,14 +993,10 @@ mod tests {
             }
         );
         assert_eq!(
-            row.sides(),
+            row.payoffs(),
             PerSide {
-                long: SideRow {
-                    features: vec![4000.5, -2.0, 1.4, 1.1, 0.07],
-                },
-                short: SideRow {
-                    features: vec![4000.5, -2.0, 1.3, 1.2, 0.08],
-                },
+                long: &[1.4, 1.1, 0.05, 0.07][..],
+                short: &[1.3, 1.2, 0.05, 0.08][..],
             }
         );
     }
@@ -1373,7 +1370,7 @@ mod tests {
         assert_eq!(manifest.feature_names, ["mid_0", "mid_1"]);
         assert_eq!(
             manifest.payoff_names,
-            ["take_profit_r", "stop_loss_r", "entry_cost"]
+            ["take_profit_r", "stop_loss_r", "spread_r", "commission_r"]
         );
         assert_eq!(manifest.target, target());
         assert_eq!(manifest.fingerprint, dataset.fingerprint().to_string());
@@ -1410,7 +1407,7 @@ mod tests {
 
         assert_eq!(
             dataset.identifier(),
-            "DATASET-001-ebabdcfdc08b9b3f91bb4242f96cab59906b9cbfea0e52869e73ef5d85125798"
+            "DATASET-001-033388dee8de83de6d2c774d7ab9144ce041af077d2f59a3f9dbcc7167e5abf2"
         );
     }
 

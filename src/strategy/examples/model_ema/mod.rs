@@ -179,11 +179,12 @@ impl DataActor for ModelEma {
 
     fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
         if decide::is_decision(event) {
-            return match Rc::clone(&self.model).decide(self)? {
+            return match Rc::clone(&self.model).decide(self, event)? {
                 Some(decision) => decision.trade().send(self, self.stake, self.rates),
                 None => Ok(()),
             };
         }
+
         if !orders::on_time_event(self, event)? {
             Rc::clone(&self.model).on_time_event(self, event)?;
         }
@@ -198,8 +199,8 @@ impl DataActor for ModelEma {
 
 #[cfg(all(test, feature = "strategy-tests"))]
 mod tests {
-    use std::{cell::RefCell, path::Path};
     use rstest::rstest;
+    use std::{cell::RefCell, path::Path};
 
     use jiff::SignedDuration;
     use nautilus_common::{
@@ -225,7 +226,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        model::{decide::DecisionRule, learner::LearnerConfig},
+        model::{decide::DecisionRule, learner::LearnerConfig, train::CALIBRATION_FOLDS},
         strategy::orders::{Exits, OrderIds, Trade},
     };
 
@@ -253,31 +254,35 @@ mod tests {
         decision = { every = "1h" }
         target = { limit = "30m", atr = { period = 14 } }
         retrain = "24h"
+
+        [model.primary]
         window = "48h"
-        calibration = "12h"
-        margins = { long = "0.5R", short = "0.5R" }
-        min_rows = 30
+        label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
+        min_horizons = 30
         learner = { kind = "baseline" }
     "#;
 
     #[rstest]
     fn the_example_config_loads() {
-        ModelEmaConfig::load(include_str!("../../../config/model_ema.toml")).unwrap();
+        ModelEmaConfig::load(include_str!("../../../../config/model_ema.toml")).unwrap();
     }
 
-    /// Window less calibration is 480 hours, which is 20 days and at least 14 weekdays of 23
-    /// trading hours. That makes 322 hourly decisions. A split leaves `min_data_in_leaf` rows on
-    /// each side.
+    /// A fold's models are fitted on four fifths of the window, 576 hours, which is 24 days and at
+    /// least 16 weekdays of 23 trading hours. That makes 368 hourly decisions (disjoint horizons,
+    /// as the 45-minute limit is shorter than the hourly cadence). A split leaves at least
+    /// `min_data_in_leaf` raw rows and `min_sum_hessian_in_leaf` horizons on each side.
     #[rstest]
     fn the_example_configs_leaves_split_on_the_rows_its_window_fits_on() {
-        let model = ModelEmaConfig::load(include_str!("../../../config/model_ema.toml"))
+        let model = ModelEmaConfig::load(include_str!("../../../../config/model_ema.toml"))
             .unwrap()
             .model();
-        let LearnerConfig::LightGbm(learner) = &model.learner else {
-            panic!("not LightGBM: {:?}", model.learner);
+        let primary = &model.levels.primary;
+        let LearnerConfig::LightGbm(learner) = &primary.learner else {
+            panic!("not LightGBM: {:?}", primary.learner);
         };
         let DecisionRule::Every(every) = model.decision;
-        let days = (model.window - model.calibration).as_hours() / 24;
+        let folds = i64::try_from(CALIBRATION_FOLDS).unwrap();
+        let days = primary.window.as_hours() * (folds - 1) / folds / 24;
         let weekdays = days / 7 * 5 + (days % 7 - 2).max(0);
         let rows = weekdays * 23 * 60 / every.as_mins();
 
@@ -285,6 +290,13 @@ mod tests {
             2 * i64::from(learner.min_data_in_leaf) <= rows,
             "leaves of {} rows on {rows} rows",
             learner.min_data_in_leaf
+        );
+        #[allow(clippy::cast_precision_loss, reason = "a count of fold rows")]
+        let horizons = rows as f64;
+        assert!(
+            2.0 * learner.min_sum_hessian_in_leaf <= horizons,
+            "leaves of {} horizons on {horizons} horizons",
+            learner.min_sum_hessian_in_leaf
         );
     }
 
@@ -432,6 +444,7 @@ mod tests {
             Some(UnixNanos::from(sent)),
             Some(account),
         );
+
         for event in [
             TestOrderEventStubs::submitted(&entry, account),
             TestOrderEventStubs::accepted(&entry, account, VenueOrderId::from("V-1")),

@@ -1,9 +1,9 @@
 //! Tests a strategy that declares book deltas as a tick series and custom data as a custom series,
 //! beside IC's gold quotes (`common::ic`). The run replays CME gold's deltas and `Imbalance`s
 //! (`common::glbx`) from the catalog to the probe's handlers, in time order with the quotes. It
-//! replays nothing else the catalog stores. A raw feature on the imbalances reads each from
-//! Nautilus' cache, where the data engine puts it before the strategy's handler. A model
-//! strategy's dataset run hands a feature both through its data hooks.
+//! replays nothing else the catalog stores. A strategy handing each imbalance to a feature of its
+//! last value (`LastValue`) reads it there. A model strategy's dataset run hands a feature both
+//! through its data hooks.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -16,6 +16,7 @@ use helix_trader::{
     strategy::{
         Declared, IndicatorArgs, Series,
         requirements::{CustomSeries, DataRequirements, TickSeries},
+        warmup::CustomIndicator,
     },
 };
 use jiff::SignedDuration;
@@ -107,7 +108,8 @@ impl DataActor for Reader {
         Ok(())
     }
 
-    fn on_data(&mut self, _data: &CustomData) -> anyhow::Result<()> {
+    fn on_data(&mut self, data: &CustomData) -> anyhow::Result<()> {
+        self.features.handle_custom(data);
         self.read.borrow_mut().push(self.features.values());
         Ok(())
     }
@@ -208,19 +210,10 @@ fn deltas_and_custom_data_the_strategy_does_not_declare_are_not_replayed() {
     assert_eq!(got.len(), 360);
 }
 
-/// The feature reads each replayed imbalance, because the data engine cached it first.
 #[rstest]
-fn a_raw_feature_reads_each_replayed_imbalance_from_the_cache() {
+fn a_feature_of_the_last_imbalance_reads_each_replayed_imbalance() {
     let catalog = catalog();
-    let features = FeatureSet::builder()
-        .custom(&imbalances(), "imbalance", |data| {
-            data.data
-                .as_any()
-                .downcast_ref::<glbx::Imbalance>()
-                .map_or(f64::NAN, |imbalance| imbalance.value)
-        })
-        .build()
-        .unwrap();
+    let features = glbx::last_imbalance(&imbalances());
     let read = Rc::new(RefCell::new(Vec::new()));
     let reader = Reader {
         core: StrategyCore::new(StrategyConfig {
@@ -326,6 +319,7 @@ fn a_feature_on_custom_data_and_quotes_gets_both_replayed_in_time_order() {
         bar_types: vec![],
         ticks: vec![quotes],
         custom: vec![imbalances()],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let (probe, _) = dataset::probe_reading(

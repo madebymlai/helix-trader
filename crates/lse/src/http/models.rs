@@ -44,17 +44,20 @@ pub struct LseRefusal {
     pub required_plan: Option<RequiredPlan>,
 }
 
-/// A page of LSE's catalogue (`/v3/pairs`).
+/// A page of LSE's catalogue (`/v3/pairs`), and how many listings the search holds.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct LsePairs {
     pub pairs: Vec<LsePair>,
+    pub total: u64,
 }
 
 /// A listing in LSE's catalogue, whose number names one instrument.
 ///
 /// The name of a CME contract carries its month (`GC futures 2026-12`). For some delisted
 /// contracts, the name is the symbol alone (`GCZ4`) (LSE's docs, "The market: cme", and
-/// `test_data/`). Some delisted listings have no name (`BRKD` of `nasdaq`).
+/// `test_data/`). Some delisted listings have no name (`BRKD` of `nasdaq`). A CME option's
+/// listing in `cme_options` has no dates of listing, but its right and the instant it expires
+/// (`OG 2026-12-28 3500 put on GCG7`, captured).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct LsePair {
     pub pair_id: u64,
@@ -62,6 +65,44 @@ pub struct LsePair {
     pub name: Option<String>,
     pub listed_date: Option<Date>,
     pub delisted_date: Option<Date>,
+    pub option_type: Option<LseOptionType>,
+    pub expires_at: Option<Timestamp>,
+}
+
+/// What a key may do (`/v3/usage`): its plan, as `free`, a tier as `cme:liteplus`, or
+/// `cme:ended` once its subscription has ended.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LseUsage {
+    pub plan: String,
+}
+
+impl LseUsage {
+    /// Returns how many contracts the key's CME Group plan streams at once at Level 1 on LSE's CME
+    /// stream: 500 on Lite, 10,000 on Lite+ and above (LSE's WebSocket documentation,
+    /// "Connection and subscription").
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the plan is no CME Group plan whose cap LSE's documentation gives, an
+    /// ended one among them, naming it.
+    pub fn cme_level_1_contracts(&self) -> anyhow::Result<u32> {
+        match self.plan.as_str() {
+            "cme:lite" => Ok(500),
+            "cme:liteplus" | "cme:standard" | "cme:standardplus" | "cme:ultimate" => Ok(10_000),
+            plan => anyhow::bail!(
+                "LSE names the CME key's plan {plan}, of which its documentation gives no Level 1 \
+                 contracts at once: CME Group Lite streams 500, Lite+ and above 10,000"
+            ),
+        }
+    }
+}
+
+/// An option's right in LSE's catalogue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LseOptionType {
+    Call,
+    Put,
 }
 
 impl Display for LsePair {
@@ -74,8 +115,13 @@ impl Display for LsePair {
         if let Some(listed) = self.listed_date {
             write!(f, ", listed {listed}")?;
         }
+
         if let Some(delisted) = self.delisted_date {
             write!(f, ", delisted {delisted}")?;
+        }
+
+        if let Some(expires) = self.expires_at {
+            write!(f, ", expiring {expires}")?;
         }
         f.write_str(")")
     }
@@ -344,11 +390,35 @@ mod tests {
     use super::*;
     use crate::testing::{
         ALLOWANCE_EXHAUSTED, EXPORT_TOO_WIDE, PAIRS_NASDAQ_BRK, PLAN_REQUIRED, REFERENCE_CATALOGUE,
-        ROWS_EXHAUSTED,
+        ROWS_EXHAUSTED, USAGE_CME_LITEPLUS,
     };
 
     fn refusal(body: &str) -> LseRefusal {
         serde_json::from_str(body).unwrap()
+    }
+
+    /// The CME Group Lite+ key's usage, captured, names `cme:liteplus`.
+    #[rstest]
+    #[case::lite_plus_captured(USAGE_CME_LITEPLUS.to_string(), Some(10_000))]
+    #[case::lite(r#"{"plan": "cme:lite"}"#.to_string(), Some(500))]
+    #[case::standard(r#"{"plan": "cme:standard"}"#.to_string(), Some(10_000))]
+    #[case::ended(r#"{"plan": "cme:ended"}"#.to_string(), None)]
+    #[case::a_nasdaq_plan(r#"{"plan": "nasdaq:standard"}"#.to_string(), None)]
+    fn a_cme_plan_streams_lse_s_documented_contracts_at_once_at_level_1(
+        #[case] body: String,
+        #[case] contracts: Option<u32>,
+    ) {
+        let usage: LseUsage = serde_json::from_str(&body).unwrap();
+
+        let streamed = usage.cme_level_1_contracts();
+
+        match contracts {
+            Some(contracts) => assert_eq!(streamed.unwrap(), contracts),
+            None => {
+                let err = streamed.unwrap_err().to_string();
+                assert!(err.contains(&usage.plan), "{err}");
+            }
+        }
     }
 
     #[rstest]

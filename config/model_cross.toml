@@ -1,0 +1,82 @@
+# Model cross (`src/strategy/examples/model_cross/`), read into `ModelCrossConfig`:
+# the example strategy of an event filter. It is Model EMA
+# (config/model_ema.toml, which describes the fields both have) deciding
+# only at the hours after its averages cross:
+#   cargo run --release -- train model_cross --config config/model_cross.toml --from ... --to ...
+#   cargo run --release -- backtest model_cross --config config/model_cross.toml ...
+# A backtest trains nothing: train the retrain times of its span first.
+# Every field is described in `src/strategy/README.md`; the event filter in
+# `src/model/README.md`, "Cadence and decision".
+
+# Defaults to MODEL_CROSS-001 when left out. The strategy id keys the
+# model's store.
+# [base]
+# strategy_id = "MODEL_CROSS-001"
+
+[data]
+# The series read, as Model EMA's: hourly bars of the mid of each
+# instrument, each giving the model its two averages. The cross reads the
+# bars of the traded instrument, which are listed once.
+series = [
+  { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
+  { data = "bars", instrument_id = "EURUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
+]
+# Model EMA's, in calendar time: 14 days hold about 230 of gold's hourly
+# bars across its weekend closure, enough for the slow averages' 30 bars and
+# the target's ATR to forget where a replay started, a holiday weekend
+# included.
+warmup = "336h"
+
+# The model's two averages of each bars series' closes, Nautilus
+# ExponentialMovingAverages, as Model EMA's: features named after their
+# bars and their table, XAUUSD.ICMARKETS-1-HOUR-MID-INTERNAL:fast and so on.
+[indicators.fast]
+period = 10
+
+[indicators.slow]
+period = 30
+
+# The event filter, never a model input: a cross either way of a fast over
+# a slow simple average of the traded instrument's closes, those of a
+# Nautilus MovingAverageConvergenceDivergence of SIMPLE averages and a
+# signal period of 1, by its constructor's arguments fast_period and
+# slow_period, the fast's below the slow's. A decision is made only when
+# such a cross came after the previous grid point, at most an hour after
+# it. Simple averages read their last closes alone, and the fast counts as
+# above the slow only by more than the rounding of their running sums, so
+# at periods like these a cross does not depend on where a replay starts,
+# as an exponential average's would (cross.rs gives the bound for long
+# periods). Here they have the features' periods; declared by its own
+# table, the cross may differ from them. Its arguments key the dataset and
+# the models by value, as a feature's.
+[indicators.cross]
+fast_period = 10
+slow_period = 30
+
+[trade]
+instruments = [{ instrument_id = "XAUUSD.ICMARKETS" }]
+risk = "0.5%"
+
+[model]
+# The hourly grid the cross is asked on: an hour without a cross has no
+# decision, dataset row, score or trade.
+decision = { every = "1h" }
+target = { bracket = { take_profit = { atr = 2.0 }, stop = { atr = 1.0 }, atr = { period = 14, ma_type = "WILDER" } }, limit = "45m" }
+# Averages of 10 and 30 hourly closes cross about once in 28 hours of a
+# random walk, near one row a trading day of gold's 23 hours. So the
+# models are retrained weekly on the last 180 days, about 128 weekdays and
+# 105 rows, calibrated out of fold over them in 5 folds of about 21 rows.
+retrain = "168h"
+dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
+
+[model.primary]
+label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
+window = "4320h"
+# A train fails, publishing nothing, if a fold's models are fitted on fewer
+# than 20 independent horizons.
+min_horizons = 20
+# LightGBM's trees of up to 4 leaves weighing at least 20.0 horizons (and
+# the default 20 raw rows) over 100 rounds at a rate of 0.05: a fold's 84
+# horizons or so split into up to four leaves, too few for the learner's
+# default min_sum_hessian_in_leaf of 200.0.
+learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.05, num_leaves = 4, min_sum_hessian_in_leaf = 20.0 }

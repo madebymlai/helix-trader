@@ -56,9 +56,9 @@ pub(super) fn features(config: &ModelEmaConfig) -> anyhow::Result<Rc<FeatureSet>
 #[cfg(all(test, feature = "strategy-tests"))]
 mod tests {
     use jiff::SignedDuration;
-    use rstest::rstest;
     use nautilus_common::actor::indicators::ActorIndicator;
     use nautilus_model::data::{Bar, BarType};
+    use rstest::rstest;
 
     use super::*;
     use crate::{model::ModelPart, strategy::model_ema::ModelEmaParams};
@@ -95,10 +95,11 @@ mod tests {
         decision = { every = "1h" }
         target = { limit = "30m", atr = { period = 3 } }
         retrain = "24h"
+
+        [model.primary]
         window = "48h"
-        calibration = "12h"
-        margins = { long = "0.5R", short = "0.5R" }
-        min_rows = 30
+        label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
+        min_horizons = 30
         learner = { kind = "baseline" }
     "#;
 

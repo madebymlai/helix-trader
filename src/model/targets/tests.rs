@@ -6,6 +6,7 @@ use nautilus_common::{
     clock::{Clock, VirtualClock},
     timer::{TimeEvent, TimeEventCallback},
 };
+use nautilus_core::UUID4;
 use nautilus_indicators::average::MovingAverageType;
 use nautilus_model::{
     data::NautilusDataType,
@@ -31,7 +32,6 @@ use crate::{
         config::ModelConfig,
         dataset::DatasetRow,
         deciding::testing::{self, GOLD, gold},
-        earnings::Example,
         features::testing::last_mid,
     },
     strategy::requirements::TickSeries,
@@ -141,6 +141,7 @@ fn reading(ticks: &[&str], bar_types: &[&str]) -> DataRequirements {
             })
             .collect(),
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }
@@ -180,16 +181,6 @@ fn atr_refused(rule: DecisionRule, requirements: &DataRequirements) -> String {
 #[case::hours(quotes(), every(60), "XAUUSD.ICMARKETS-1-HOUR-MID-INTERNAL")]
 #[case::two_hours(quotes(), every(120), "XAUUSD.ICMARKETS-2-HOUR-MID-INTERNAL")]
 #[case::days(quotes(), every(24 * 60), "XAUUSD.ICMARKETS-1-DAY-MID-INTERNAL")]
-#[case::seconds(
-    quotes(),
-    DecisionRule::Every(SignedDuration::from_secs(30)),
-    "XAUUSD.ICMARKETS-30-SECOND-MID-INTERNAL"
-)]
-#[case::milliseconds(
-    quotes(),
-    DecisionRule::Every(SignedDuration::from_millis(250)),
-    "XAUUSD.ICMARKETS-250-MILLISECOND-MID-INTERNAL"
-)]
 #[case::bars_of_quotes(
     reading(&[], &["XAUUSD.ICMARKETS-1-HOUR-BID-INTERNAL"]),
     rule(),
@@ -241,6 +232,31 @@ fn the_atr_is_on_the_instruments_prices_built_at_the_decision_cadence(
     #[case] expected: &str,
 ) {
     assert_eq!(atr_bar_type(rule, &requirements), expected);
+}
+
+/// An interval under a minute is the ATR's own, as the decision cadence is refused, and its step is
+/// in its largest whole unit.
+#[rstest]
+#[case::seconds(
+    SignedDuration::from_secs(30),
+    "XAUUSD.ICMARKETS-30-SECOND-MID-INTERNAL"
+)]
+#[case::milliseconds(
+    SignedDuration::from_millis(250),
+    "XAUUSD.ICMARKETS-250-MILLISECOND-MID-INTERNAL"
+)]
+fn an_atr_interval_under_a_minute_is_in_its_largest_whole_unit(
+    #[case] interval: SignedDuration,
+    #[case] expected: &str,
+) {
+    let target = of(toml::from_str(&format!(
+        "limit = '2h'\natr = {{ period = 14, bar_interval = '{interval:#}' }}"
+    ))
+    .unwrap());
+
+    let bars = atr_bars(&target, DecisionRule::Every(interval)).unwrap();
+
+    assert_eq!(bars.0, expected);
 }
 
 #[rstest]
@@ -313,6 +329,7 @@ fn an_atr_on_an_instrument_the_strategy_reads_no_prices_of_is_refused() {
             },
         ],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
 
@@ -748,10 +765,63 @@ fn a_target_whose_size_at_the_reference_stake_rounds_to_none_is_none() {
     assert_eq!(
         set,
         Err(NoTarget::NoSize {
+            instrument_id: InstrumentId::from(GOLD),
             side: Side::Long,
-            one_r: Decimal::from(3)
+            one_r: Decimal::from(3),
+            stake: Stake::new(risk()),
+            balance: Money::from("100 USD"),
         })
     );
+}
+
+/// Fails a run with a denial of the order `D7-L-E` at 00:00:02, and with a size of none at the
+/// decision of 00:00:00.000000001 on a dataset balance of 100 USD, in the order given; returns the
+/// run's failure (`SettledRows::take`).
+fn failed_by(denied_first: bool) -> String {
+    let mut probe = Probe::holding(Some(gold()));
+    probe.quoted_at(InstrumentId::from(GOLD), "4001.50", "4001.70");
+    let config = of(wide_take_profit());
+    let targets = Targets::new(
+        config.clone(),
+        rule(),
+        &reading_its_quotes(&config),
+        &holding("100 USD"),
+    )
+    .unwrap();
+    let rows = SettledRows::default();
+    let denied = OrderDenied::new(
+        TraderId::from("HELIX-001"),
+        StrategyId::from("S-001"),
+        InstrumentId::from(GOLD),
+        ClientOrderId::from("D7-L-E"),
+        Ustr::from("QUANTITY_BELOW_MINIMUM"),
+        UUID4::new(),
+        UnixNanos::from(2_000_000_000),
+        UnixNanos::from(2_000_000_000),
+    );
+
+    if denied_first {
+        targets.on_order_denied(&probe, &denied, &rows);
+    }
+    targets.open(&mut probe, decision(), &rows).unwrap();
+    if !denied_first {
+        targets.on_order_denied(&probe, &denied, &rows);
+    }
+    format!("{:#}", rows.take().unwrap_err())
+}
+
+#[rstest]
+#[case::a_denial_then_a_size_of_none(true, "D7-L-E", "00:00:00.000000001")]
+#[case::a_size_of_none_then_a_denial(false, "00:00:00.000000001", "D7-L-E")]
+fn a_dataset_run_failed_twice_reports_its_first_failure(
+    #[case] denied_first: bool,
+    #[case] first: &str,
+    #[case] second: &str,
+) {
+    let failure = failed_by(denied_first);
+
+    assert!(failure.contains(first), "{first}: {failure}");
+    assert!(!failure.contains(second), "{second}: {failure}");
 }
 
 /// A dataset run sends each side at the reference stake of the dataset balance, whatever the
@@ -762,7 +832,9 @@ fn a_dataset_run_sends_each_side_at_the_size_its_row_is_priced_at() {
     probe.quoted(InstrumentId::from(AUD), "0.70000");
     let targets = targets(on_aud(in_bps(20, 10)));
 
-    targets.open(&mut probe, decision()).unwrap();
+    targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap();
 
     for entry in ["D0-L-E", "D0-S-E"] {
         let order = probe.cache().order(&ClientOrderId::from(entry)).unwrap();
@@ -862,6 +934,7 @@ fn a_decision_with_no_rate_of_the_dataset_balance_sets_no_target() {
     assert_eq!(
         set,
         Err(NoTarget::NoRate {
+            instrument_id: InstrumentId::from(AUD),
             balance: Money::from("100000 EUR"),
             pnl: Currency::USD(),
             rates: config.conversions.rates(),
@@ -1013,6 +1086,7 @@ fn reading_its_quotes(config: &TargetConfig) -> DataRequirements {
             instrument_id: config.instrument_id,
         }],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }
@@ -1129,8 +1203,9 @@ fn a_trade_on_a_stop_worth_under_half_a_cent_realizes_over_its_exact_worth() {
         },
         settled_at: UnixNanos::from(2),
     });
+
     for side in [Side::Long, Side::Short] {
-        let realized = Example::of_side(&row, side).realized();
+        let realized = row.trade(side).realized();
         assert!((realized + 2.0).abs() < 1e-12, "{side:?}: {realized}");
     }
 }
@@ -1213,7 +1288,7 @@ fn a_target_with_no_price_to_set_it_from_says_so(#[case] spec: Target) {
 
     let set = warmed(setter(&of(spec)), &gold_bar()).at(&probe).unwrap();
 
-    assert_eq!(set, Err(NoTarget::NoPrice));
+    assert_eq!(set, Err(NoTarget::NoPrice(InstrumentId::from(GOLD))));
 }
 
 fn symmetric() -> TargetConfig {
@@ -1381,7 +1456,13 @@ fn a_target_with_an_exit_on_the_price_says_so_and_names_the_price() {
 
     let set = setter(&on_aud(tight_stop())).at(&probe).unwrap();
 
-    assert_eq!(set, Err(NoTarget::ExitOnPrice(Price::from("0.07000"))));
+    assert_eq!(
+        set,
+        Err(NoTarget::ExitOnPrice {
+            instrument_id: InstrumentId::from(AUD),
+            reference: Price::from("0.07000"),
+        })
+    );
 }
 
 /// Only an instrument seen to be inverse is refused. One missing from the cache is an error at each
@@ -1400,7 +1481,9 @@ fn a_stop_with_no_worth_at_a_decision_is_an_error_before_any_order() {
     probe.quoted(instrument.id(), "100000.00000");
     let targets = targets(trading(in_bps(20, 10), instrument.id()));
 
-    let err = targets.open(&mut probe, decision()).unwrap_err();
+    let err = targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap_err();
 
     assert!(format!("{err:#}").contains("inverse"), "{err:#}");
     assert_eq!(probe.orders(), Vec::<String>::new());
@@ -1417,12 +1500,16 @@ fn a_time_only_target_missing_its_instrument_errs_before_any_order() {
         .on_bar(&quarter(AUD, ["0.70000", "0.70050", "0.69950", "0.70000"]))
         .unwrap();
 
-    let err = targets.open(&mut probe, decision()).unwrap_err();
+    let err = targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap_err();
 
     assert!(format!("{err:#}").contains(AUD), "{err:#}");
     assert_eq!(probe.orders(), Vec::<String>::new());
     probe.cache_rc().borrow_mut().add_instrument(aud()).unwrap();
-    targets.open(&mut probe, decision()).unwrap();
+    targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap();
     assert_eq!(probe.orders(), ["D0-L-E", "D0-S-E"]);
 }
 
@@ -1475,22 +1562,27 @@ fn assert_near(got: &PerSide<Vec<f64>>, want: &PerSide<Vec<f64>>) {
 fn a_target_names_the_payoff_features_of_the_barriers_it_has() {
     assert_eq!(
         lot(wide_take_profit()).payoff_names(),
-        ["take_profit_r", "stop_loss_r", "entry_cost"]
+        ["take_profit_r", "stop_loss_r", "spread_r", "commission_r"]
     );
-    assert_eq!(lot(no_exits()).payoff_names(), ["entry_cost"]);
+    assert_eq!(lot(no_exits()).payoff_names(), ["spread_r", "commission_r"]);
 }
 
+/// Gold quoted at 4001.50/4001.70, a stop worth 300 USD on 100 ounces. The spread is 0.20 on 100
+/// ounces, 20 USD. At a rate of 0.00003, a fill at the ask costs 12.01 USD (12.0051) and one at the
+/// bid 12.00 (12.0045), 24.01 the round trip on either side; 3 USD an order is 6; 0.035 USD an
+/// ounce is 3.50 a fill, 7.
 #[rstest]
 #[case::at_a_rate(
     commission(),
-    [565.97, 334.01, 32.01],
-    [566.01, 334.01, 32.00]
+    [565.97, 334.01, 20.0, 24.01],
+    [566.01, 334.01, 20.0, 24.01]
 )]
-#[case::per_order(per_order(), [584.0, 316.0, 23.0], [584.0, 316.0, 23.0])]
+#[case::per_order(per_order(), [584.0, 316.0, 20.0, 6.0], [584.0, 316.0, 20.0, 6.0])]
+#[case::per_ounce(per_ounce(), [583.0, 317.0, 20.0, 7.0], [583.0, 317.0, 20.0, 7.0])]
 fn a_brackets_payoff_is_worked_out_by_hand_on_each_side(
     #[case] commission: Commission,
-    #[case] long: [f64; 3],
-    #[case] short: [f64; 3],
+    #[case] long: [f64; 4],
+    #[case] short: [f64; 4],
 ) {
     let payoff = payoff_quoted(wide_take_profit(), commission);
 
@@ -1503,27 +1595,57 @@ fn a_brackets_payoff_is_worked_out_by_hand_on_each_side(
     );
 }
 
+/// Gold quoted at 4001.50/4001.70, an ATR of 2 worth 300 USD on 150 ounces. The spread is 0.20 on
+/// 150 ounces, 30 USD. At a rate of 0.00003, a fill at the ask costs 18.01 USD (18.00765) and one
+/// at the bid 18.01 (18.00675), 36.02 the round trip on either side; 3 USD an order is 6; 0.035 USD
+/// an ounce is 5.25 a fill, 10.50.
 #[rstest]
-#[case::at_a_rate(commission(), 48.01, 48.01)]
-#[case::per_order(per_order(), 33.0, 33.0)]
-#[case::per_ounce(per_ounce(), 35.25, 35.25)]
-fn a_time_only_targets_entry_cost_is_over_the_worth_of_its_atr_on_each_side(
+#[case::at_a_rate(commission(), 36.02)]
+#[case::per_order(per_order(), 6.0)]
+#[case::per_ounce(per_ounce(), 10.5)]
+fn a_time_only_targets_spread_and_commission_are_over_the_worth_of_its_atr_on_each_side(
     #[case] commission: Commission,
-    #[case] long: f64,
-    #[case] short: f64,
+    #[case] round_trip: f64,
 ) {
     let payoff = payoff_quoted(no_exits(), commission);
 
+    let side = vec![30.0 / 300.0, round_trip / 300.0];
     assert_near(
         &payoff,
         &PerSide {
-            long: vec![long / 300.0],
-            short: vec![short / 300.0],
+            long: side.clone(),
+            short: side,
         },
     );
 }
 
-/// A trade of gold at 4001.60 with no quote. Both sides enter at the trade, with no spread.
+/// Gold's last bar closed at 4000.00, with no quote or trade: both sides enter and leave at the
+/// close, with no spread. 150 ounces at a rate of 0.00003 cost 18.00 USD a fill.
+#[rstest]
+#[case::at_a_rate(commission(), 36.0)]
+#[case::per_order(per_order(), 6.0)]
+#[case::per_ounce(per_ounce(), 10.5)]
+fn a_time_only_target_on_bars_alone_pays_the_round_trip_commission_at_the_close_and_no_spread(
+    #[case] commission: Commission,
+    #[case] round_trip: f64,
+) {
+    let probe = Probe::holding(Some(gold()));
+    probe.cache_rc().borrow_mut().add_bar(gold_bar()).unwrap();
+
+    let payoff = payoff_on(&probe, no_exits(), commission);
+
+    let side = vec![0.0, round_trip / 300.0];
+    assert_near(
+        &payoff,
+        &PerSide {
+            long: side.clone(),
+            short: side,
+        },
+    );
+}
+
+/// A trade of gold at 4001.60 with no quote. Both sides enter and leave at the trade, with no
+/// spread: 100 ounces at a rate of 0.00003 cost 12.00 USD (12.0048) a fill.
 #[rstest]
 fn a_bracket_on_trades_alone_reads_its_payoff_from_the_last_trade_with_no_spread() {
     let probe = Probe::holding(Some(gold()));
@@ -1546,8 +1668,8 @@ fn a_bracket_on_trades_alone_reads_its_payoff_from_the_last_trade_with_no_spread
     assert_near(
         &payoff,
         &PerSide {
-            long: vec![575.98 / 300.0, 324.0 / 300.0, 12.0 / 300.0],
-            short: vec![576.01 / 300.0, 324.01 / 300.0, 12.0 / 300.0],
+            long: vec![575.98 / 300.0, 324.0 / 300.0, 0.0, 24.0 / 300.0],
+            short: vec![576.01 / 300.0, 324.01 / 300.0, 0.0, 24.0 / 300.0],
         },
     );
 }
@@ -1580,13 +1702,19 @@ fn a_decision_with_no_price_takes_a_number_and_one_with_an_exit_on_the_price_non
     let aud = InstrumentId::from(AUD);
     let targets = targets(on_aud(tight_stop()));
 
-    targets.open(&mut probe, decision()).unwrap();
+    targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap();
     assert_eq!(probe.orders(), Vec::<String>::new());
     probe.quoted(aud, "0.07000");
-    targets.open(&mut probe, decision()).unwrap();
+    targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap();
     assert_eq!(probe.orders(), Vec::<String>::new());
     probe.quoted(aud, "0.70000");
-    targets.open(&mut probe, decision()).unwrap();
+    targets
+        .open(&mut probe, decision(), &SettledRows::default())
+        .unwrap();
 
     assert_eq!(
         probe.orders(),

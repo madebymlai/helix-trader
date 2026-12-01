@@ -12,9 +12,6 @@
 //! cargo test --test backtest backtest_warmup::
 //! ```
 
-#[path = "../common/mod.rs"]
-mod common;
-
 mod backtest_bars;
 mod backtest_book_deltas_and_custom_data;
 mod backtest_catalog_custom_series;
@@ -41,11 +38,14 @@ mod backtest_latency;
 mod backtest_max_drawdown;
 mod backtest_meta;
 mod backtest_model;
+mod backtest_model_cross;
 mod backtest_model_ema;
 mod backtest_model_ema_trained;
+mod backtest_model_option_flow;
 mod backtest_model_stake;
 mod backtest_okx_swap;
 mod backtest_okx_swap_funding;
+mod backtest_option_series;
 mod backtest_quote_gap;
 mod backtest_read_only_venue;
 mod backtest_retrain;
@@ -56,8 +56,11 @@ mod backtest_stake;
 mod backtest_targets;
 mod backtest_ticks;
 mod backtest_traded_quotes;
+mod backtest_trades;
 mod backtest_train;
 mod backtest_two_venues;
 mod backtest_warmup;
 mod backtest_without_session;
 mod cli;
+#[path = "../common/mod.rs"]
+mod common;

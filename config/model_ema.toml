@@ -1,4 +1,4 @@
-# Model EMA (`src/strategy/model_ema/`), read into `ModelEmaConfig`: an
+# Model EMA (`src/strategy/examples/model_ema/`), read into `ModelEmaConfig`: an
 # example strategy trading on a learned model, whose features are a fast
 # and a slow EMA of each bars series it reads, set in [indicators]:
 #   cargo run --release -- train model_ema --config config/model_ema.toml --from ... --to ...
@@ -27,9 +27,14 @@ series = [
   { data = "bars", instrument_id = "EURUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
 ]
 # How far back a live node's warmup request goes at start, and a dataset
-# build's lead-in: enough for the slow average's 30 bars and the target's
-# ATR.
-warmup = "72h"
+# build's lead-in, in calendar time: it counts no bars, so it must cover the
+# bars a weekend or holiday closure leaves out. 14 days hold about 230 of
+# gold's hourly bars (23 hours a day, 5 days a week), 7.7 times the slow
+# average's 30 and still over 5 times across a holiday weekend, so the
+# averages and the target's ATR forget where a replay started. It costs a
+# live start 14 days of each series' history, 15 requests of 23 hours, and
+# each dataset build 14 days of replay before its first missing day.
+warmup = "336h"
 
 # The model's two averages of each bars series' closes, each a Nautilus
 # ExponentialMovingAverage by its constructor's arguments, as the EMA
@@ -70,26 +75,9 @@ decision = { every = "1h" }
 # period = 14 } }` is a trade closed at its time alone, its P&L read over the
 # worth of its ATR, declared beside the limit, as a stop's distance.
 target = { bracket = { take_profit = { atr = 2.0 }, stop = { atr = 1.0 }, atr = { period = 14, ma_type = "WILDER" } }, limit = "45m" }
-# Retrained weekly on the last 30 days, the last 10 the calibration slice,
-# which the models are calibrated on and not fitted on. Nothing judges a
-# retrain: a backtest of the models over a span is their evidence.
+# Retrained weekly. Nothing judges a retrain: a backtest of the models over a
+# span is their evidence.
 retrain = "168h"
-window = "720h"
-calibration = "240h"
-# Both sides traded, each from an expected net 0.03R a trade, R the money
-# its stop risks: 3% of that, whatever the trade's size. A margin is in R,
-# written with its suffix.
-margins = { long = "0.03R", short = "0.03R" }
-# A train fails, publishing nothing, if its fit slice or its calibration
-# slice holds fewer than 100 rows: the calibration's 10 days hold 6 weekdays
-# at the fewest, 138 hourly decisions of gold's 23 hours a day.
-min_rows = 100
-# LightGBM, its trees of up to 31 leaves of 20 rows at least, over 100
-# rounds at a rate of 0.1: each side's model is fitted on the window less
-# the calibration slice, 20 days of which 14 or 15 are weekdays, 320 to 345
-# hourly decisions, too few for the learner's default leaves of 200 rows to
-# split.
-learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.1, num_leaves = 31, min_data_in_leaf = 20 }
 # The commission and balance its dataset runs are made at: their targets are
 # net of the commission, in the traded instrument's P&L currency, and sized
 # at [trade] risk of the balance, in that currency or one [trade]
@@ -97,4 +85,32 @@ learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.1, num_le
 # backtest and live all read the one store of this config,
 # whatever a backtest's own --commission and --balance: changing either
 # retrains the model. IC's Raw account charges 30 USD per million a side.
-dataset = { commission = { rate = "0.00003" }, balance = "10000 USD" }
+# Gold trades in whole ounces, so the reference stake of 500 USD covers a
+# one R up to 500 USD an ounce: a smaller stake rounds a volatile hour's size
+# to none, which fails the build. The commission is a rate, so a row's R is
+# the same at any size within the quote's.
+dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
+
+# The primary level of models, which decides first. Its label is what it
+# learns, with the rule it decides by: each side's net R, and a margin per
+# side, so it picks the side. Both sides traded, each from an expected net
+# 0.03R a trade, R the money its stop risks: 3% of that, whatever the
+# trade's size. A margin is in R, written with its suffix. A [model.meta]
+# table, with a single margin, `label = { net_r = { margin = "0.2R" } }`,
+# and the other keys of this table, would take or leave each side picked.
+[model.primary]
+label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
+# Fitted on the last 30 days, and calibrated out of fold over them: each of
+# 5 folds of the window's decisions is predicted by models fitted on the
+# others.
+window = "720h"
+# A train fails, publishing nothing, if a fold's models are fitted on fewer
+# than 100 independent horizons: a fold's are fitted on four fifths of the
+# window, 24 days of which 16 are weekdays at the fewest, 368 hourly
+# decisions of gold's 23 hours a day (disjoint at the 45-minute limit).
+min_horizons = 100
+# LightGBM, its trees of up to 31 leaves weighing at least 20.0 horizons
+# (and the default 20 raw rows) over 100 rounds at a rate of 0.1: a fold's
+# 368 hourly horizons at the fewest are too few for the learner's default
+# min_sum_hessian_in_leaf of 200.0 to split.
+learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.1, num_leaves = 31, min_sum_hessian_in_leaf = 20.0 }

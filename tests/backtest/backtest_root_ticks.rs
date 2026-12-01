@@ -107,6 +107,7 @@ fn requirements_of(mut ticks: Vec<TickSeries>) -> DataRequirements {
         bar_types: vec![],
         ticks,
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     }
 }

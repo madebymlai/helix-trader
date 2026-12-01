@@ -108,7 +108,7 @@ fn a_backtest_through_ib_on_a_balance_off_the_pnl_currency_is_refused_naming_why
         "GLBX",
         "EUR",
         "USD",
-        "update_balance_multi_currency",
+        "no base currency",
     ] {
         assert!(stderr.contains(named), "{named}: {stderr}");
     }
@@ -175,10 +175,11 @@ fn model_config() -> String {
         decision = {{ every = "1h" }}
         target = {{ bracket = {{ take_profit = {{ bps = 7.5 }}, stop = {{ bps = 7.5 }} }}, limit = "45m" }}
         retrain = "24h"
+
+        [model.primary]
         window = "46h"
-        calibration = "12h"
-        margins = {{ long = "0R", short = "0R" }}
-        min_rows = 1
+        label = {{ net_r = {{ margin = {{ long = "0R", short = "0R" }} }} }}
+        min_horizons = 1
         learner = {{ kind = "fake" }}
         "#,
         gold = glbx::INSTRUMENT_ID,
@@ -196,6 +197,7 @@ fn rows() -> Vec<TargetRow> {
         bar_types: requirements.bar_types,
         ticks: requirements.ticks,
         custom: requirements.custom,
+        options: vec![],
         start: ic::at("08:00:00"),
         end: ic::at("13:00:00"),
         commission: venue.commission,

@@ -22,24 +22,28 @@
 //! ```
 //!
 //! The test deletes the live node's Redis records (trader `HELIXTEST-043`) once the node has
-//! stopped cleanly. The gateway container is left running for the next run. Client ids 40 to 43, 48
+//! stopped cleanly. The gateway container is left running for the next run. Client ids 40 to 45, 48
 //! and 49 are separate from `fill-catalog`'s 10 and `live`'s 1.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
     process::Command,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
 use clap::{Args, FromArgMatches};
 use helix_trader::{
     live::Live,
+    option_series::{self, OptionProduct, OptionSeries, set_at},
     strategy::{
         ema::{EmaCross, EmaCrossConfig},
         requirements::DataRequirements,
     },
     venues::{
-        HistoryVenueArgs, fill_history,
+        self, HistoryVenueArgs, fill_history,
         ib::{IbAccount, IbHistory},
     },
 };
@@ -53,12 +57,27 @@ use ibapi::{
     contracts::Contract,
 };
 use jiff::{SignedDuration, Timestamp};
-use nautilus_common::{live::get_runtime, logging::logger::LoggerConfig};
+use nautilus_common::{
+    actor::{DataActor, DataActorConfig, DataActorCore},
+    enums::Environment,
+    live::get_runtime,
+    logging::logger::LoggerConfig,
+    messages::data::DataResponseEnvelope,
+    nautilus_actor,
+};
 use nautilus_core::UnixNanos;
+use nautilus_interactive_brokers::{
+    config::{InteractiveBrokersDataClientConfig, InteractiveBrokersInstrumentProviderConfig},
+    factories::InteractiveBrokersDataClientFactory,
+};
+use nautilus_live::{
+    builder::LiveNodeBuilder,
+    config::{LiveNodeConfig, RoutingConfig},
+};
 use nautilus_model::{
     data::{BarType, NautilusDataType},
     identifiers::{InstrumentId, TraderId},
-    instruments::Instrument,
+    instruments::{Instrument, InstrumentAny, OptionContract},
     types::{Currency, Price},
 };
 use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
@@ -116,6 +135,175 @@ async fn history_starts_or_reuses_the_paper_gateway_and_a_second_connection_reus
     assert_eq!(second.instruments(&[sxr8()]).await.unwrap().len(), 1);
 }
 
+/// The options of gold's GC under GLBX, OG and its Friday weeklies, at their two nearest expiries,
+/// as `config/model_option_flow.toml` reads them.
+fn gold_options() -> OptionSeries {
+    OptionSeries::new(
+        NautilusDataType::TradeTick,
+        InstrumentId::from("GC.GLBX"),
+        ["OG", "OG1", "OG2", "OG3", "OG4"]
+            .map(|product| OptionProduct::new(product).unwrap())
+            .to_vec(),
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .unwrap()
+}
+
+/// A definitions answer's instruments, or its failure.
+type Answer = Result<Vec<InstrumentAny>, String>;
+
+/// The instruments Nautilus' IB data client answered a definitions request with.
+#[derive(Debug)]
+struct Definitions {
+    core: DataActorCore,
+    series: OptionSeries,
+    /// The answer's definitions, or its failure.
+    answered: Rc<RefCell<Option<Answer>>>,
+}
+
+nautilus_actor!(Definitions);
+
+impl DataActor for Definitions {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let (client, params) =
+            venues::option_definitions(&self.series, option_series::first_window(&self.series))?;
+        self.request_instruments(
+            Some(self.series.underlying().venue),
+            None,
+            None,
+            Some(client),
+            Some(params),
+        )?;
+        Ok(())
+    }
+
+    fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
+        let venue = self.series.underlying().venue;
+
+        // The data engine caches an answer's definitions before it hands it on
+        let answered = match response.failure_reason() {
+            Some(reason) => Err(reason.to_string()),
+            None => Ok(self.cache().instruments(&venue, None)),
+        };
+        *self.answered.borrow_mut() = Some(answered);
+        self.shutdown_system(Some("the definitions were answered".to_string()));
+        Ok(())
+    }
+}
+
+/// Nautilus' IB data client answers a GLBX option series' definitions request (`venues::
+/// option_definitions`, the params of its `request_instruments`) with the series' contracts under
+/// the venue helix names them (`venues::ib::option_venues`): each under GLBX in Nautilus'
+/// two-digit form, on a dated GC future that the answer defines too, so that the set holds the two
+/// nearest expiries and every future it reads is in the cache before it is warmed or subscribed.
+/// A weekly IB lists no contract of now, as OG4 in a month whose fourth Friday has passed, is
+/// passed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn ib_answers_an_option_series_definitions_with_its_contracts_and_their_futures_under_glbx() {
+    if !opted_in(
+        "ib_answers_an_option_series_definitions_with_its_contracts_and_their_futures_under_glbx",
+    ) {
+        return;
+    }
+    let _gateway = GATEWAY.lock().await;
+    load_env();
+    let now = crate::now();
+    drop(
+        IbHistory::connect(44, IbHistory::latest_end(now).unwrap(), now)
+            .await
+            .unwrap(),
+    );
+    let series = gold_options();
+    let ib = InteractiveBrokersDataClientConfig {
+        host: "127.0.0.1".to_string(),
+        port: 4002,
+        client_id: 45,
+        instrument_provider: InteractiveBrokersInstrumentProviderConfig {
+            symbol_to_mic_venue: venues::ib::option_venues(std::slice::from_ref(&series), &[])
+                .unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let config = LiveNodeConfig {
+        environment: Environment::Live,
+        trader_id: TraderId::from("IB-OPTIONS-001"),
+        load_state: false,
+        save_state: false,
+        ..Default::default()
+    };
+    let mut node = LiveNodeBuilder::from_config(config)
+        .unwrap()
+        .with_name("IB-OPTIONS")
+        .with_delay_post_stop_secs(0)
+        .add_data_client_with_routing(
+            None,
+            Box::new(InteractiveBrokersDataClientFactory::new()),
+            Box::new(ib),
+            RoutingConfig::default(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    let answered = Rc::new(RefCell::new(None));
+    node.add_actor(Definitions {
+        core: DataActorCore::new(DataActorConfig::default()),
+        series: series.clone(),
+        answered: Rc::clone(&answered),
+    })
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(600), node.run())
+        .await
+        .expect("IB answers within 10 minutes")
+        .unwrap();
+    node.dispose();
+
+    let answered = answered.take().expect("no answer").unwrap();
+    let unlisted = series.unlisted(&answered).unwrap();
+    println!(
+        "{} instruments answered, no contract of {unlisted:?} listed now",
+        answered.len()
+    );
+    assert!(unlisted.len() < series.products().len());
+
+    // As the live rotator counts the contracts the start's answer lists, from the latest refresh
+    let defined: Vec<OptionContract> = answered
+        .iter()
+        .filter_map(|instrument| match instrument {
+            InstrumentAny::OptionContract(contract) if series.reads(contract) => {
+                Some(OptionContract {
+                    ts_init: UnixNanos::default(),
+                    ..contract.clone()
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    let set = set_at(&series, &defined, now);
+    let expiries: BTreeSet<UnixNanos> = defined
+        .iter()
+        .filter(|contract| set.members().contains(&contract.id))
+        .map(|contract| contract.expiration_ns)
+        .collect();
+    assert_eq!(expiries.len(), 2, "{expiries:?}");
+    assert!(set.members().len() > 100, "{} members", set.members().len());
+    for member in set.members() {
+        assert_eq!(member.venue.as_str(), "GLBX", "{member}");
+    }
+    let futures: Vec<InstrumentId> = answered
+        .iter()
+        .filter(|instrument| matches!(instrument, InstrumentAny::FuturesContract(_)))
+        .map(Instrument::id)
+        .collect();
+    println!("futures answered: {futures:?}");
+    assert!(!set.underlyings().is_empty());
+
+    for underlying in set.underlyings() {
+        assert!(futures.contains(underlying), "{underlying} not answered");
+    }
+}
+
 /// IB's cash FX pair. IB serves no TRADES bars for it, so its history is its 1-MINUTE BID and ASK
 /// bars.
 const EUR_USD: &str = "EUR/USD.IDEALPRO";
@@ -142,6 +330,7 @@ async fn fill_catalog_fills_an_idealpro_pairs_bid_and_ask_minute_bars() {
         bar_types: vec![bid, ask],
         ticks: vec![],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let start: Timestamp = "2026-11-12T10:00:00Z".parse().unwrap();
@@ -164,7 +353,9 @@ async fn fill_catalog_fills_an_idealpro_pairs_bid_and_ask_minute_bars() {
     let [bids, asks] = [bid, ask].map(|bar_type| {
         let identifier = bar_type.to_string();
         let bars = catalog
-            .bars(Some(vec![identifier.clone()]), None, None)
+            .bars()
+            .identifiers(vec![identifier.clone()])
+            .execute()
             .unwrap();
         println!("{identifier}: {} bars", bars.len());
         assert!(!bars.is_empty(), "{identifier}: no bars");
@@ -532,8 +723,10 @@ async fn trade_until_holding(client: &Client, account: &IbAccount, shares: f64, 
     } else {
         vec![("SXR8".to_string(), holding)]
     };
+
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_secs(2)).await;
+
         if positions(client, account).await == expected {
             return;
         }
@@ -546,6 +739,7 @@ async fn samples_apart(client: &Client, account: &IbAccount) -> (Sample, Sample)
     println!("first: {first:?}");
     let started = Instant::now();
     let mut last = first.clone();
+
     while started.elapsed() < PNL_WAIT
         && (last.updated == first.updated || (last.pnl - first.pnl).abs() < PNL_MOVE)
     {

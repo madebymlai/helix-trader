@@ -155,6 +155,50 @@ pub const PAIRS_ESZ26: &str = include_str!("../test_data/pairs_cme_esz26.json");
 /// GCG7 is the next GC contract after GCZ6 on the CME stream (`CME_GCZ6_GCG7`).
 pub const PAIRS_GCG7: &str = include_str!("../test_data/pairs_cme_gcg7.json");
 
+/// LSE's `cme_options` listing of OGF7 P3500 (`/v3/pairs?market=cme_options&symbol=OGF7 P3500`):
+/// OG's 3500 put expiring on 28 December 2026 at 18:30 UTC, on GCG7, pair 7000498055.
+pub const PAIRS_CME_OPTIONS_OGF7_P3500: &str =
+    include_str!("../test_data/pairs_cme_options_ogf7_p3500.json");
+/// The trades of OGF7 P3500 by pair id over 14:00 to 16:00 UTC on 25 November 2026: 21 trades,
+/// 15 bought and 6 sold.
+pub const OGF27_P3500_TRADES: &[u8] =
+    include_bytes!("../test_data/export_ogf7_p3500_trades.parquet");
+/// The option of `PAIRS_CME_OPTIONS_OGF7_P3500`, as Nautilus' Databento decoder writes its id.
+pub const OGF27_P3500: &str = "OGF27 P3500.GLBX";
+/// The expiry of `OGF27_P3500`, as LSE and Databento give it.
+pub const OGF27_EXPIRY: &str = "2026-12-28T18:30:00Z";
+
+/// The CME Group Lite+ key's `/v3/usage`, captured on 2026-11-28, its key's name left out.
+pub const USAGE_CME_LITEPLUS: &str = include_str!("../test_data/usage_cme_liteplus.json");
+
+/// LSE's `cme_options` listing of the options on GCG7 (`/v3/pairs?market=cme_options&underlying=
+/// GCG7&limit=10000`), trimmed to nine of its 8,996 rows: OGF7 P3500 and its 3500 call and 3700
+/// call, OG3Z6's 3700 call and put, and OGG7 C2100 and P2100 of both 2017 and 2027, LSE listing
+/// the options on 2017's GCG7 and 2027's under one underlying, by the names CME gives both.
+pub const PAIRS_CME_OPTIONS_GCG7: &str =
+    include_str!("../test_data/pairs_cme_options_underlying_gcg7.json");
+/// LSE's `cme_options` answer for the options on GCG27, the two-digit name (`underlying=GCG27`):
+/// none.
+pub const PAIRS_CME_OPTIONS_GCG27: &str =
+    include_str!("../test_data/pairs_cme_options_underlying_gcg27.json");
+/// `PAIRS_CME_OPTIONS_GCG7` without OG3Z6 P3700, standing for a strike the exchange lists and
+/// LSE does not.
+pub const PAIRS_CME_OPTIONS_GCG7_WITHOUT_OG3Z6_P3700: &str =
+    include_str!("../test_data/pairs_cme_options_underlying_gcg7_without_og3z6_p3700.json");
+/// `PAIRS_CME_OPTIONS_GCG7` as two pages, its first five rows and its last four from offset 5.
+pub const PAIRS_CME_OPTIONS_GCG7_FIRST: &str =
+    include_str!("../test_data/pairs_cme_options_underlying_gcg7_first.json");
+pub const PAIRS_CME_OPTIONS_GCG7_REST: &str =
+    include_str!("../test_data/pairs_cme_options_underlying_gcg7_rest.json");
+/// The trades of OG3Z6 C3700 by pair id over 25 November 2026: three, bought, sold and bought.
+/// LSE stores no trade of the put that day (`DATA_UNAVAILABLE`'s answer).
+pub const OG3Z26_C3700_TRADES: &[u8] =
+    include_bytes!("../test_data/export_og3z6_c3700_trades.parquet");
+/// The options of `OG3Z26_C3700_TRADES` and of its put, as Nautilus' Databento decoder writes
+/// their ids.
+pub const OG3Z26_C3700: &str = "OG3Z26 C3700.GLBX";
+pub const OG3Z26_P3700: &str = "OG3Z26 P3700.GLBX";
+
 /// The pair id LSE gives GCZ6 of 2026, `GCZ26.GLBX`.
 pub const GCZ26_PAIR_ID: u64 = 4_000_000_002;
 /// The trades and quotes of GCZ6 of 2026 by pair id.
@@ -337,6 +381,40 @@ pub fn gcz26() -> InstrumentAny {
     )
 }
 
+/// `OGF27_P3500` as Nautilus' Databento decoder gives it from Databento's definition of
+/// `OGF7 P3500` in `GLBX.MDP3` of 25 November 2026: on `GCG27`, 100 troy ounces, priced to 0.10,
+/// expiring at `OGF27_EXPIRY`. It is stamped at that day's snapshot.
+#[must_use]
+pub fn ogf27_p3500() -> InstrumentAny {
+    let at = |time: &str| UnixNanos::from(time.parse::<jiff::Timestamp>().expect("a time"));
+    InstrumentAny::OptionContract(
+        OptionContract::builder()
+            .instrument_id(InstrumentId::from(OGF27_P3500))
+            .raw_symbol(Symbol::from("OGF7 P3500"))
+            .asset_class(AssetClass::Commodity)
+            .exchange("XCEC".into())
+            .underlying("GCG27".into())
+            .option_kind(OptionKind::Put)
+            .strike_price(Price::from("3500.00"))
+            .strike_currency(Currency::USD())
+            .quote_currency(Currency::USD())
+            .settlement_currency(Currency::USD())
+            .activation_ns(at("2025-02-27T22:30:00Z"))
+            .expiration_ns(at(OGF27_EXPIRY))
+            .price_precision(2)
+            .price_increment(Price::from("0.10"))
+            .multiplier(Quantity::from(100))
+            .lot_size(Quantity::from(1))
+            .min_quantity(Quantity::from(1))
+            .exercise_style(ExerciseStyle::American)
+            .settlement_type(SettlementType::Physical)
+            .ts_event(at("2026-11-25T00:00:00Z"))
+            .ts_init(at("2026-11-25T00:00:00Z"))
+            .build()
+            .expect("a valid option contract"),
+    )
+}
+
 /// ESZ6 of 2026, `ESZ26.GLBX`, the contract of `CME_ESZ6_DOCUMENTED`.
 ///
 /// It was listed on 17 September 2021 as `PAIRS_ESZ6` lists it. Trading ends on the third Friday
@@ -400,7 +478,9 @@ pub fn aapl_call() -> InstrumentAny {
             .underlying("AAPL".into())
             .option_kind(OptionKind::Call)
             .strike_price(Price::from("355.00"))
-            .currency(Currency::USD())
+            .strike_currency(Currency::USD())
+            .quote_currency(Currency::USD())
+            .settlement_currency(Currency::USD())
             .activation_ns(UnixNanos::default())
             .expiration_ns(at("2026-11-20T21:00:00Z"))
             .price_precision(2)
@@ -585,6 +665,7 @@ impl MockLse {
         let calls: Arc<Mutex<Vec<Call>>> = Arc::default();
         let log = Arc::clone(&calls);
         let script = Arc::new(Mutex::new(script.into_iter()));
+
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
@@ -614,6 +695,7 @@ impl MockLse {
 fn serve(stream: TcpStream, log: &Mutex<Vec<Call>>, script: &Mutex<std::vec::IntoIter<Reply>>) {
     let mut reader = BufReader::new(stream.try_clone().expect("a stream"));
     let mut writer = stream;
+
     loop {
         let mut request_line = String::new();
         if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
@@ -621,6 +703,7 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<Call>>, script: &Mutex<std::vec::Int
         }
         let received = Instant::now();
         let mut api_key = None;
+
         loop {
             let mut header = String::new();
             if reader.read_line(&mut header).unwrap_or(0) == 0 {
@@ -630,6 +713,7 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<Call>>, script: &Mutex<std::vec::Int
             if header.is_empty() {
                 break;
             }
+
             if let Some((name, value)) = header.split_once(':')
                 && name.eq_ignore_ascii_case("x-api-key")
             {
@@ -665,6 +749,7 @@ fn serve(stream: TcpStream, log: &Mutex<Vec<Call>>, script: &Mutex<std::vec::Int
             reason(reply.status),
             reply.body.len()
         );
+
         for (name, value) in &reply.headers {
             head.push_str(&format!("{name}: {value}\r\n"));
         }

@@ -8,14 +8,15 @@ use std::{collections::VecDeque, path::PathBuf, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::ModelConfig,
+        config::{Margin, ModelConfig, NetR},
         dataset::DatasetRow,
-        features::{Feature, FeatureSet},
+        features::{Feature, FeatureSet, Fingerprint},
         targets::{BracketSpec, Distance, Target, TargetConfig},
     },
     strategy::{
         Declared, IndicatorArgs, Series,
         requirements::{DataRequirements, TickSeries},
+        risk::R,
     },
 };
 use jiff::{SignedDuration, Timestamp, civil::Date};
@@ -30,10 +31,10 @@ use tempfile::TempDir;
 
 use crate::common::{
     dataset::{
-        Lcg, MID, blueprint, config, features, mid_tables, replay, replay_of, replay_on, target,
-        walk,
+        Lcg, MID, blueprint, config, features, level, mid_tables, replay, replay_of, replay_on,
+        target, walk,
     },
-    features::tables,
+    features::{SmaArgs, tables},
     ic,
 };
 
@@ -83,6 +84,74 @@ fn a_second_build_of_the_same_span_replays_no_day_and_rows_read_back_as_written(
 
     assert_eq!(written.len(), 48);
     assert_eq!(dataset.read(ic::at("00:00:00"), end).unwrap(), written);
+}
+
+const MEAN_2: Declared<SmaArgs> = Declared::new("mean_2");
+
+/// The last mid, then the mean of the last two as `mean_2` declares it.
+fn mid_and(mean_2: Declared<SmaArgs>) -> Rc<FeatureSet> {
+    let quotes = [Series::quotes(InstrumentId::from(ic::INSTRUMENT_ID))];
+    let tables = tables(
+        r#"
+        mid = { period = 1, price_type = "MID" }
+        mean_2 = { period = 2, price_type = "MID" }
+        "#,
+    );
+    FeatureSet::builder()
+        .feature(&quotes, MID, &tables)
+        .feature(&quotes, mean_2, &tables)
+        .build()
+        .unwrap()
+}
+
+/// `config` with a filtering meta from 0R, so a feature may be the meta's alone.
+fn with_meta() -> ModelConfig {
+    let mut config = config();
+    config.levels.meta = Some(level(
+        SignedDuration::from_hours(46),
+        NetR {
+            margin: Margin::Single(R::new(0.0)),
+        },
+    ));
+    config
+}
+
+/// The rows a replay of the 21st settles on `features`, and the fingerprint of their dataset.
+fn the_21st_on(features: Rc<FeatureSet>) -> (Vec<Vec<f64>>, Fingerprint) {
+    let catalog = walk(
+        ic::at("00:00:00") - SignedDuration::from_hours(1),
+        ic::at("00:00:00") + SignedDuration::from_hours(27),
+    );
+    let fingerprint = blueprint(Rc::clone(&features), with_meta())
+        .fingerprint()
+        .unwrap();
+    let rows = replay_of(
+        &catalog,
+        features,
+        &with_meta(),
+        ic::at("00:00:00"),
+        ic::at("00:00:00") + SignedDuration::from_hours(26),
+    )
+    .unwrap();
+    let features = rows.into_iter().map(|row| row.decision.features).collect();
+    (features, fingerprint)
+}
+
+/// The same quotes give the same rows, each feature's value among them, whichever level reads
+/// `mean_2`. Its level alone keys the dataset.
+#[rstest]
+fn a_features_level_keys_the_dataset_and_its_rows_keep_every_feature() {
+    let (both, of_both) = the_21st_on(mid_and(MEAN_2));
+    let (primary, of_primary) = the_21st_on(mid_and(MEAN_2.primary()));
+    let (meta, of_meta) = the_21st_on(mid_and(MEAN_2.meta()));
+
+    assert!(!both.is_empty());
+    assert!(both.iter().all(|features| features.len() == 2), "{both:?}");
+    assert_eq!(primary, both);
+    assert_eq!(meta, both);
+    assert_ne!(of_both, of_primary);
+    assert_ne!(of_both, of_meta);
+    assert_ne!(of_primary, of_meta);
 }
 
 /// The mean of the last `period` mids.
@@ -382,6 +451,7 @@ fn reading_quotes(warmup: SignedDuration) -> DataRequirements {
         }],
         custom: vec![],
         warmup,
+        options: vec![],
     }
 }
 

@@ -326,6 +326,7 @@ impl Streamed {
             Some(3) => sent(dbn_frames(level_3)),
             _ => sent(opening[..4].to_vec()),
         };
+
         match self {
             Self::Gcz26 => MockExchangeStream::cme(script),
             Self::Nvda => MockExchangeStream::nasdaq(script),
@@ -337,6 +338,7 @@ impl Streamed {
             .base_url_http(lse.url().to_string())
             .build();
         let url = stream.map(|stream| stream.url().to_string());
+
         match self {
             Self::Gcz26 => {
                 config.cme_api_key = Some(SecretString::from(CME_API_KEY));
@@ -347,6 +349,7 @@ impl Streamed {
                 config.base_url_ws_nasdaq = url;
             }
         }
+
         if stream.is_some() {
             config.stream_ids = vec![self.id()];
         }
@@ -496,15 +499,16 @@ fn nvda_on_nasdaq(lse: &MockLse, stream: &MockExchangeStream) -> LseDataClientCo
 }
 
 /// Level 1 as LSE's documentation records it, for ESZ6 on the CME stream and NVDA on the Nasdaq
-/// stream. The last record is a trade with no aggressor side.
+/// stream. The last record is a trade with its aggressor side: ESZ6's a seller who took the bid,
+/// NVDA's a buyer who took the offer.
 #[rstest]
 #[case::a_cme_contract(
     MockLse::start(vec![Reply::json(PAIRS_ESZ6)]),
     MockExchangeStream::cme(|_, _| held(dbn_frames(CME_ESZ6_DOCUMENTED), 4)),
     esz26_on_cme,
     esz26(),
-    (("7569.75", 2), ("7570.00", 11)),
-    ("7570.00", 1),
+    (("7012.75", 2), ("7013.25", 1)),
+    ("7012.75", 1, AggressorSide::Sell),
     &["ESZ6"],
 )]
 #[case::an_xnas_stock(
@@ -513,7 +517,7 @@ fn nvda_on_nasdaq(lse: &MockLse, stream: &MockExchangeStream) -> LseDataClientCo
     nvda_on_nasdaq,
     nvda(),
     (("211.15", 200), ("211.17", 900)),
-    ("211.17", 100),
+    ("211.17", 100, AggressorSide::Buy),
     &[],
 )]
 #[tokio::test]
@@ -523,7 +527,7 @@ async fn the_data_tester_receives_an_instrument_s_quotes_and_trades_from_lse(
     #[case] config: fn(&MockLse, &MockExchangeStream) -> LseDataClientConfig,
     #[case] definition: InstrumentAny,
     #[case] ((bid, bid_size), (ask, ask_size)): ((&str, u64), (&str, u64)),
-    #[case] (traded, traded_size): (&str, u64),
+    #[case] (traded, traded_size, side): (&str, u64, AggressorSide),
     #[case] looked_up: &[&str],
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -580,11 +584,7 @@ async fn the_data_tester_receives_an_instrument_s_quotes_and_trades_from_lse(
     let trade = trades.borrow()[0];
     assert_eq!(
         (trade.price, trade.size, trade.aggressor_side),
-        (
-            Price::from(traded),
-            Quantity::from(traded_size),
-            AggressorSide::NoAggressor
-        )
+        (Price::from(traded), Quantity::from(traded_size), side)
     );
     let symbols: Vec<_> = lse
         .calls()

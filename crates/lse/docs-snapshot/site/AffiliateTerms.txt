@@ -1,5 +1,5 @@
-2026-11-14
-14 November 2026
+2026-11-21
+21 November 2026
 Affiliate Terms
 These terms
 These terms are the Affiliate Agreement between you and London Strategic Edge ("we"). You sign the agreement in your affiliate account, where it carries these terms and the two percentages set for you, and it applies from the date you sign it. It applies in addition to our [Terms of Service](/terms).
@@ -16,7 +16,7 @@ Only subscriptions bought through the checkout on our website count. Commission 
 When you are paid
 A commission becomes payable 30 calendar days after we receive the customer's payment on which it was earned.
 Your balance is kept in US dollars, and the smallest payment is US$100. You can request payment from your affiliate account when your payable balance reaches US$100. A smaller balance stays in your account until it reaches that amount.
-We pay by bank transfer to the bank account you enter in your affiliate account. That bank account must be in your own name, or in the name of the company that holds the affiliate account, and we may ask for proof of identity before we pay. You are responsible for the bank details being correct and for any tax due on what you earn.
+We pay by bank transfer to the bank account, or by PayPal to the PayPal account, that you enter in your affiliate account. That account must be in your own name, or in the name of the company that holds the affiliate account, and we may ask for proof of identity before we pay. You are responsible for the payment details being correct and for any tax due on what you earn.
 Refunds and chargebacks
 If a customer's payment is refunded, reversed or charged back, the commission earned on that payment is cancelled. Where we have already paid that commission to you, we may deduct it from commission that later becomes payable or ask you to repay it.
 What you must not do

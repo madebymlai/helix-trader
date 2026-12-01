@@ -9,6 +9,8 @@ use nautilus_indicators::{
 use nautilus_model::enums::PriceType;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, de::DeserializeOwned};
 
+use crate::model::config::Level;
+
 /// The `[indicators]` table.
 ///
 /// Each `[indicators.<name>]` table holds the arguments of the indicator that the strategy
@@ -37,10 +39,12 @@ pub trait IndicatorArgs: DeserializeOwned + Serialize {
 /// An indicator the strategy reads, declared as a constant in `Part::INDICATORS`
 /// (`IndicatorsConfig::build`).
 ///
-/// It has a name in `[indicators]` and arguments `A`.
+/// It has a name in `[indicators]` and arguments `A`. As a feature it is read by both model
+/// levels, unless declared for one alone (`primary`, `meta`).
 #[derive(Debug)]
 pub struct Declared<A> {
     name: &'static str,
+    level: Option<Level>,
     args: PhantomData<fn() -> A>,
 }
 
@@ -49,7 +53,33 @@ impl<A> Declared<A> {
     pub const fn new(name: &'static str) -> Self {
         Self {
             name,
+            level: None,
             args: PhantomData,
+        }
+    }
+
+    /// Declares the feature for the primary alone (`[model.primary]`).
+    #[must_use]
+    pub const fn primary(self) -> Self {
+        self.only(Level::Primary)
+    }
+
+    /// Declares the feature for the meta alone (`[model.meta]`).
+    #[must_use]
+    pub const fn meta(self) -> Self {
+        self.only(Level::Meta)
+    }
+
+    /// The one level that reads the feature, or `None` if both do.
+    #[must_use]
+    pub const fn level(&self) -> Option<Level> {
+        self.level
+    }
+
+    const fn only(self, level: Level) -> Self {
+        Self {
+            level: Some(level),
+            ..self
         }
     }
 }
@@ -201,10 +231,12 @@ impl IndicatorsConfig {
                 errors.push(ConfigError::missing_field(field));
                 continue;
             };
+
             if let Err(e) = declaration.check(table) {
                 errors.push(ConfigError::invalid_value(field, e.to_string()));
             }
         }
+
         for name in self.0.keys() {
             errors.check(
                 declared

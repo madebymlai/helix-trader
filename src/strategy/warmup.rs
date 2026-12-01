@@ -143,14 +143,13 @@
 //!   the catalog and is written into it from outside helix (`venues::serves_custom`), and a client
 //!   would fail the request.
 //!
-//! Raw features read custom data from Nautilus' cache. The data engine puts each point it
-//! processes there, live or replayed, but not a request's response (`docs/concepts/cache.md`,
-//! "Custom data"). So the warmup adds the response's points to the cache itself, oldest first, as
-//! Nautilus' docs ask (`Cache::add_custom_data`). It skips a point no later than the latest the
-//! cache holds of its type (`Warmup::on_historical_data`). No source's live client streams a custom
-//! series yet, so a live start refuses a run reading one (`venues::streams_custom`) and no run
-//! reaches this request today. This is the warmup half of such a run, kept for when a source
-//! streams it.
+//! A live warmup leaves its custom data in Nautilus' cache, as a replay does. The data engine puts
+//! each point it processes there, live or replayed, but not a request's response, which Nautilus
+//! leaves to the requesting actor (`docs/concepts/cache.md`, "Event histories"). The warmup
+//! requests for the strategy, whose `on_historical_data` it owns (`model_data_hooks!`), so it adds
+//! the response's points to the cache itself, oldest first (`Cache::add_custom_data`): the strategy
+//! reads the same custom history from the cache live as in a backtest. It skips a point no later
+//! than the latest the cache holds of its type (`Warmup::on_historical_data`).
 //!
 //! A strategy holds a `Warmup` and delegates its hooks to it: `start` from `on_start`, the
 //! `Warmup::on_*` methods from the hooks of the same names, then `continuous_bars` on a root's
@@ -399,6 +398,28 @@ impl Warmup {
         A: DataActor + DataActorNative + Debug + 'static,
     {
         let now = actor.clock().utc_now();
+        self.start_reading(actor, now, &[], &[])?;
+        Ok(now)
+    }
+
+    /// Starts the warmup of `actor` up to `now`, as `start` does, with the history of the option
+    /// series' contracts read at `now` beside its own series: `read`, each a contract and its data
+    /// kind, the members of the sets and the futures they sit on, and `fed`, those of them a fed
+    /// indicator reads, which the merge orders with its other series.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a live request fails (see `start`).
+    pub fn start_reading<A>(
+        &self,
+        actor: &mut A,
+        now: Timestamp,
+        read: &[TickSeries],
+        fed: &[TickSeries],
+    ) -> anyhow::Result<()>
+    where
+        A: DataActor + DataActorNative + Debug + 'static,
+    {
         if self.start == Start::Request {
             self.end.set(UnixNanos::from(now));
             self.group.set(UUID4::new());
@@ -407,10 +428,17 @@ impl Warmup {
             // Temporary: the hold of live data, helix-trader#16
             self.hold.hold();
 
+            let mut ticks = self.ticks.clone();
+            for tick in read {
+                if !ticks.contains(tick) {
+                    ticks.push(tick.clone());
+                }
+            }
             let requirements = DataRequirements {
                 bar_types: self.built(),
-                ticks: self.ticks.clone(),
+                ticks,
                 custom: self.custom.clone(),
+                options: vec![],
                 warmup: self.length,
             };
             let requested = start(
@@ -430,8 +458,9 @@ impl Warmup {
             };
             let fed = DataRequirements {
                 bar_types: self.fed_bars.clone(),
-                ticks: self.fed_ticks.clone(),
+                ticks: self.fed_ticks.iter().chain(fed).cloned().collect(),
                 custom: self.fed_custom.clone(),
+                options: vec![],
                 warmup: self.length,
             };
             self.merge.start(&requested, &own, &fed, now);
@@ -441,7 +470,7 @@ impl Warmup {
                 self.end()?;
             }
         }
-        Ok(now)
+        Ok(())
     }
 
     /// Reads `response`, from the actor's `on_data_response`.
@@ -774,6 +803,7 @@ where
         let id = actor.request_instrument(instrument_id, None, None, Some(client), None)?;
         requested.push(Requested::of(id));
     }
+
     for bar_type in &continuous_bars {
         let params = continuous.params(bar_type.instrument_id());
         let id = actor.request_bars(
@@ -790,6 +820,7 @@ where
 
         requested.push(Requested::of(id));
     }
+
     for (source, built) in sources {
         if let Err(e) = venues::serves(&source) {
             let bars: Vec<String> = built.iter().map(ToString::to_string).collect();
@@ -871,6 +902,7 @@ where
 
     // Each series once, a root's on its front contract, as Nautilus takes no windows on custom data
     let mut warmed: Vec<CustomSeries> = Vec::new();
+
     for series in &requirements.custom {
         let read = series.at(now);
         if warmed.contains(&read) {
@@ -947,6 +979,7 @@ where
 {
     let cache = actor.cache();
     let mut undefined: Vec<InstrumentId> = Vec::new();
+
     for (source, _) in sources {
         let instrument_id = source.instrument_id();
         if !undefined.contains(&instrument_id) && cache.instrument(&instrument_id).is_none() {
@@ -974,11 +1007,13 @@ fn requests(
             None => requests.push((source, built.into_iter().collect())),
         }
     }
+
     for tick in ticks {
         let source = CatalogSeries::Ticks(TickSeries {
             data: tick.data.clone(),
             instrument_id: front(tick.instrument_id, now),
         });
+
         if !requests.iter().any(|(of, _)| *of == source) {
             requests.push((source, vec![]));
         }
@@ -1002,6 +1037,7 @@ fn batches(deltas: &[OrderBookDelta]) -> Vec<OrderBookDeltas> {
             ));
         }
     }
+
     if let Some(last) = batch.last() {
         batches.push(OrderBookDeltas::new(last.instrument_id, batch));
     }
@@ -1077,6 +1113,7 @@ where
 pub fn cache_config(bar_types: &[BarType], warmup: SignedDuration) -> anyhow::Result<CacheConfig> {
     let headroom = CacheConfig::default().bar_capacity;
     let mut longest: Option<(BarType, usize)> = None;
+
     for bar_type in bar_types {
         let needed = warmup_bars(bar_type, warmup)?;
         if longest.is_none_or(|(_, most)| needed > most) {
@@ -1298,6 +1335,7 @@ mod tests {
     ) -> Vec<(InstrumentId, Option<ClientId>, usize)> {
         let mut data_requests = 0;
         let mut asked = Vec::new();
+
         for command in commands.get_messages() {
             match command {
                 DataCommand::Request(RequestCommand::Instrument(request)) => {
@@ -1397,6 +1435,7 @@ mod tests {
             bar_types: bar_types.iter().map(|&b| BarType::from(b)).collect(),
             ticks: vec![],
             custom: vec![],
+            options: vec![],
             warmup: DAY,
         }
     }
@@ -1953,6 +1992,7 @@ mod tests {
         for live in [depth_at(2), depth_at(5)] {
             warmup.on_book_depth(&live).unwrap();
         }
+
         for live in [deltas_at(3), deltas_at(6)] {
             warmup.on_book_deltas(&live).unwrap();
         }
@@ -2061,6 +2101,7 @@ mod tests {
         );
         let (mut probe, commands) = registered();
         warmup.start(&mut probe).unwrap();
+
         for bar_type in [hour_mid, composite.standard()] {
             let bar = Bar {
                 bar_type,

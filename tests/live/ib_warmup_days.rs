@@ -86,6 +86,7 @@ impl DataActor for Probe {
         if let Err(e) = Rc::clone(&self.warmup).on_data_response(self, response) {
             self.record.borrow_mut().failure = Some(e.to_string());
         }
+
         if !self.warmup.is_warming() {
             self.shutdown_system(Some("the warmup ended".to_string()));
         }
@@ -110,6 +111,7 @@ async fn a_warmup_of_days_holds_every_minute_bar_of_ibs_history_and_builds_each_
         bar_types: vec![composite()],
         ticks: vec![],
         custom: vec![],
+        options: vec![],
         warmup: WARMUP,
     };
     let fed = Rc::new(crate::FedBars::default());

@@ -28,7 +28,7 @@ use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{Bar, BarType, Data, NautilusDataType},
     identifiers::InstrumentId,
-    types::{Price, Quantity},
+    types::{Money, Price, Quantity},
 };
 use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 use rstest::rstest;
@@ -71,6 +71,7 @@ fn minute_bars(from: Timestamp, to: Timestamp) -> Vec<Bar> {
     let minute = SignedDuration::from_mins(1);
     let mut close = from;
     let mut bars = vec![];
+
     while close <= to {
         if close > at("06:00") {
             bars.push(minute_bar(close));
@@ -144,7 +145,8 @@ fn hour_bars_built_from_stored_minute_bars_have_the_prices_of_their_minutes() {
 const CLOSE: Declared<SmaArgs> = Declared::new("close");
 
 /// A dataset run from 10:30 to 15:00 on a hedging venue decides 10 ms after each hour bar is built.
-/// The hour closing 15:00 is built after the run's end.
+/// The hour closing 15:00 is built after the run's end. Its dataset balance of 10M EUR makes the
+/// reference stake 4 EUR, which buys shares on a stop of 7.5 bps.
 #[rstest]
 fn a_decision_on_hour_bars_reads_the_bar_closing_on_its_grid() {
     let dir = tempfile::tempdir().unwrap();
@@ -162,6 +164,7 @@ fn a_decision_on_hour_bars_reads_the_bar_closing_on_its_grid() {
         bar_types: vec![hour_bars],
         ticks: vec![],
         custom: vec![],
+        options: vec![],
         warmup: SignedDuration::ZERO,
     };
     let mut backtest = common::backtest(dir.path(), at("10:30"), at("15:00"), "0 EUR");
@@ -172,7 +175,7 @@ fn a_decision_on_hour_bars_reads_the_bar_closing_on_its_grid() {
         },
         dataset: DatasetVenue {
             commission: backtest.commission,
-            balance: backtest.balance,
+            balance: Money::from("10000000 EUR"),
             latency: None,
         },
         ..dataset::config()

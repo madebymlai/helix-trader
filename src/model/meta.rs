@@ -1,56 +1,54 @@
-//! Meta-labeling. The side models pick the side of a trade, and a meta model decides whether to
-//! take it.
+//! Meta-labeling. The primary's models pick the side of a trade, and a meta model decides whether
+//! to take it.
 //!
-//! `deciding` picks the side among the side models by each side's calibrated expected R
+//! `deciding` picks the side by each side's calibrated expected R from the primary's pair
 //! (`store::Pair::expect`, `payoff::pick`). The meta decides only when a side is picked. Its
-//! input is the strategy's features without the payoff features of either side, then the side
-//! picked and the decision's calibrated level and side call (`PICKED_FEATURES`).
+//! input is the features it reads (`features::LevelFeatures`), then the picked side's payoff
+//! features, then the side picked, its calibrated expected R, the calibrated side call signed by
+//! the side and the decision's calibrated level (`PICKED_FEATURES`).
 //!
-//! The meta learns the realized net R of the trade on the side picked, as a regression. That R is
-//! the trade's net P&L over its unit. The meta reads both from its row, as the side models do
-//! (`dataset::DatasetRow`). A row opens a long and a short at every decision, so the meta needs no
-//! replay of its own. It takes the trade when its calibrated expected R clears its margin
-//! (`earnings::MetaMargin`).
+//! The meta learns, as a regression, the residual of the realized net R of the trade on the side
+//! picked over the primary's `E'` of it. That R is the trade's net P&L over its unit. The meta
+//! reads both from its row, as the primary's models do (`dataset::DatasetRow`). A row opens a long
+//! and a short at every decision, so the meta needs no replay of its own. It expects the pick's
+//! `E'` plus its calibrated residual, and takes the trade when that clears its margin
+//! (`R::reached_by`). A meta whose features add nothing to the primary's has its slope shrunk
+//! toward nought, so it expects about the primary's `E'` and keeps most of its ranking of the
+//! picks. Its slope is exactly nought only where its predictions never vary, as a baseline meta's
+//! do, and then it expects the primary's `E'` to the bit.
 //!
 //! The meta's rows come from its window, which reaches back from its train. Each row is decided
 //! through the code a strategy decides through (`deciding::DecidingModels::pick_among`). The
 //! decider is the out-of-fold pair that the train fits as of the window's start (`train`), so the
-//! rows are out of sample. No store holds the out-of-fold pair. The meta decides beside the sides
+//! rows are out of sample. No store holds the out-of-fold pair. The meta decides beside the primary
 //! that its train fits as of its own time, in the one model set the train publishes. A row with no
 //! side picked is not a row of the meta.
 //!
 //! There are two levels at most: a meta section has no meta of its own (`config`).
 
-use super::{
-    dataset::DatasetRow,
-    deciding::{Picked, SideRow},
-    earnings::Example,
-    features::meta_row,
-    targets::PerSide,
-};
+use super::{dataset::DatasetRow, deciding::Picked, earnings::Example, features::LevelFeatures};
 
 /// Returns the meta's examples from the dataset `rows`, in time order.
 ///
-/// Each row on which `pick` picks a side gives one example. It holds the row's features with that
-/// side and the decision's level and side call, and the trade on that side with its unit.
+/// Each row on which `pick` picks a side gives one example. It holds the meta's row of the pick
+/// (`LevelFeatures::meta_row`), the trade on that side with its unit, and the pick's `E'`.
 ///
 /// # Errors
 ///
 /// Returns an error if `pick` fails.
 pub(super) fn examples(
     rows: &[&DatasetRow],
-    mut pick: impl FnMut(&PerSide<SideRow>) -> anyhow::Result<Option<Picked>>,
+    features: &LevelFeatures,
+    mut pick: impl FnMut(&DatasetRow) -> anyhow::Result<Option<Picked>>,
 ) -> anyhow::Result<Vec<Example>> {
     let mut examples = vec![];
 
     for row in rows {
-        let Some(picked) = pick(&row.sides())? else {
+        let Some(picked) = pick(row)? else {
             continue;
         };
-        examples.push(Example {
-            features: meta_row(&row.features, picked.side.order_side(), picked.expected),
-            ..Example::of_side(row, picked.side)
-        });
+        let meta_row = features.meta_row(&row.features, row.payoffs(), picked);
+        examples.push(Example::on(row, picked, meta_row));
     }
     Ok(examples)
 }
@@ -65,7 +63,8 @@ mod tests {
     use crate::{
         model::{
             calibration::Expected,
-            deciding::testing::at,
+            config::Level,
+            deciding::testing::{at, features},
             targets::{Exit, Side},
         },
         strategy::risk::R,
@@ -93,6 +92,11 @@ mod tests {
         }
     }
 
+    /// The meta's features: the last mid alone.
+    fn meta_features() -> LevelFeatures {
+        features().level(Level::Meta)
+    }
+
     fn picked(side: Side) -> Picked {
         Picked {
             side,
@@ -113,14 +117,14 @@ mod tests {
         ];
         let mut picks = [None, Some(picked(Side::Long)), Some(picked(Side::Short))].into_iter();
 
-        let examples = examples(&rows.iter().collect::<Vec<_>>(), |_| {
+        let examples = examples(&rows.iter().collect::<Vec<_>>(), &meta_features(), |_| {
             Ok(picks.next().unwrap())
         })
         .unwrap();
 
         let sides_and_units: Vec<(f64, f64)> = examples
             .iter()
-            .map(|example| (example.features[1], example.trade.unit))
+            .map(|example| (example.features[2], example.trade.unit))
             .collect();
         assert_eq!(sides_and_units, [(1.0, 2.0), (-1.0, 4.0)]);
     }
@@ -129,7 +133,7 @@ mod tests {
     fn a_pick_failing_fails_the_metas_examples() {
         let rows = [row("2026-01-06T08:00:00Z")];
 
-        let err = examples(&rows.iter().collect::<Vec<_>>(), |_| {
+        let err = examples(&rows.iter().collect::<Vec<_>>(), &meta_features(), |_| {
             anyhow::bail!("the model fails to predict")
         })
         .unwrap_err();
