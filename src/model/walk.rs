@@ -208,12 +208,7 @@ impl WalkForward {
                 && let Some(verdict) = pick.meta
             {
                 let side = pick.picked.side;
-                let meta_row = features.meta_row(
-                    &row.features,
-                    row.payoffs().of(side),
-                    side.order_side(),
-                    pick.picked.expected,
-                );
+                let meta_row = features.meta_row(&row.features, row.payoffs(), pick.picked);
                 let (expected, taken) = match verdict {
                     MetaVerdict::Accepted(r) => (r.as_f64(), true),
                     MetaVerdict::Declined(r) => (r, false),
@@ -357,6 +352,9 @@ fn earned(f: &mut std::fmt::Formatter<'_>, earnings: &Earnings) -> std::fmt::Res
 }
 
 #[cfg(test)]
+mod calibrated;
+
+#[cfg(test)]
 mod tests {
     use std::{path::Path, rc::Rc};
 
@@ -400,7 +398,7 @@ mod tests {
     }
 
     /// A fake learner on hourly decisions with a time-only target of 1 hour. It is retrained
-    /// daily, and its last 6 hours are held out.
+    /// daily.
     fn config() -> ModelConfig {
         ModelConfig::builder()
             .decision(DecisionRule::Every(SignedDuration::from_hours(1)))
@@ -433,14 +431,12 @@ mod tests {
             .build()
     }
 
-    /// A fake learner labeled with the net R `rule`, its window `window` hours, the last 6 its
-    /// calibration.
+    /// A fake learner labeled with the net R `rule`, its window `window` hours.
     fn level(window: i64, rule: NetR) -> LevelConfig {
         LevelConfig::builder()
             .label(Label::NetR(rule))
             .window(SignedDuration::from_hours(window))
-            .calibration(SignedDuration::from_hours(6))
-            .min_rows(1)
+            .min_horizons(1)
             .learner(LearnerConfig::Fake {})
             .build()
     }
@@ -524,8 +520,8 @@ mod tests {
                 ts_init: ns,
             },
             payoff: PerSide {
-                long: vec![0.07],
-                short: vec![0.08],
+                long: vec![0.05, 0.07],
+                short: vec![0.05, 0.08],
             },
             outcomes: Outcomes {
                 long: outcome(long),
@@ -1012,8 +1008,8 @@ mod tests {
         row.outcomes.long.unit = Money::new(long, Currency::USD());
         row.outcomes.short.unit = Money::new(short, Currency::USD());
         row.payoff = PerSide {
-            long: vec![1.4, 1.1, 0.07],
-            short: vec![1.3, 1.2, 0.08],
+            long: vec![1.4, 1.1, 0.05, 0.07],
+            short: vec![1.3, 1.2, 0.05, 0.08],
         };
         row
     }

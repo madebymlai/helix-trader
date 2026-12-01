@@ -109,7 +109,6 @@ fn with_meta() -> ModelConfig {
     let mut config = config();
     config.levels.meta = Some(level(
         SignedDuration::from_hours(46),
-        SignedDuration::from_hours(12),
         NetR {
             margin: Margin::Single(R::new(0.0)),
         },

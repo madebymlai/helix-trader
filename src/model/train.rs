@@ -10,8 +10,8 @@
 //! (`earnings::Example::realized`) on a row's values of the primary's features
 //! (`features::LevelFeatures`), then the side's payoff features
 //! (`dataset::DatasetRow::side`). It uses the names its model store checks
-//! (`store::ModelLevel::feature_names`). The sides share rows, window and calibration. The meta's
-//! single `margin` gives it one model.
+//! (`store::ModelLevel::feature_names`). The sides share rows, window, folds and calibration. The
+//! meta's single `margin` gives it one model.
 //!
 //! A train publishes the models as one model set (`store::StoredModelSet`) valid from its time, or
 //! publishes nothing. A decision uses the primary and meta of one train together.
@@ -28,49 +28,65 @@
 //! `t'`. The purge is the target's limit, by construction. One replay builds the dataset's missing
 //! days (`Dataset::settled`).
 //!
-//! The last `C` of the window is the calibration slice (`LevelConfig::calibration`). The rest
-//! before it is the fit slice. Both slices are purged the same way (`split`).
-//! - Each side is fitted on the rows of `[t' - W, t' - C)` settled by `t' - C`.
-//! - The pair is calibrated together (`calibration::Ksplit`) on both sides' predictions and R, on
-//!   the rows of `[t' - C, t')` settled by `t'`.
+//! A level is calibrated out of fold over its whole window (`Fitting::cross_fit`):
+//! - The window's rows, in time order, split into `CALIBRATION_FOLDS` contiguous folds of as many
+//!   rows as can be (`folds`).
+//! - The models published are fitted on the whole window, each row weighted by its uniqueness among
+//!   the window's spans (`spans::Spans::uniqueness`), so they are as fresh as the train and
+//!   clusters of overlapping trades do not outweigh isolated horizons.
+//! - Each fold's models are fitted on the window's other rows whose trades share no time with any
+//!   of the fold's, from its first decision to its last settlement, weighted by their uniqueness
+//!   within that fold's training set, and predict the fold's rows. Each fold's predictions are
+//!   re-based from that fold model's unweighted mean prediction over the whole window to the
+//!   full-window model's unweighted mean prediction over the whole window (reading features alone,
+//!   never the fold's labels), removing leave-one-fold-out base-score anti-correlation under
+//!   drifting labels and aligning the calibration's center and intercept with the published models.
+//! - The re-based predictions of all folds, one for each row of the window, calibrate the level
+//!   unweighted (`calibration::Ksplit`), over the spans of the rows' trades (`spans::Spans`),
+//!   whose Gram kernel accounts for overlap in the HC2 slope variance. A pair is calibrated
+//!   together on both sides' predictions and R.
 //!
 //! There is no holdout and no gate. Out-of-sample evidence comes from a backtest
 //! (`walk::WalkForward::scores`). A train fails, and publishes nothing, when:
-//! - A slice has fewer rows than its level's minimum (`LevelConfig::min_rows`).
-//! - A model's prediction on a calibration row, or a calibration, is no finite number.
+//! - A fold's training set holds fewer independent horizons (`spans::Horizons`) than the level's
+//!   minimum (`LevelConfig::min_horizons`).
+//! - A model predicts no finite number on a row of its window, or a calibration is no finite
+//!   number.
 //! - A model reloaded from what it saved does not predict its probes as fitted. A reader makes this
 //!   check before use (`store::StoredModel`).
 //!
 //! Otherwise the model set publishes whole (`store::ModelStore::publish`). It holds:
 //! - The primary's sides, with the pair's calibration.
-//! - Each model's baseline: the training mean of R on the rows it was fitted and calibrated on.
-//! - A manifest that probes each model on rows of the calibration slice.
+//! - Each model's baseline: the uniqueness-weighted training mean of R on the rows of its window.
+//! - A manifest that probes each model on rows spread across its window.
 //!
 //! The manifest is written last, and it makes the set visible.
 //!
 //! A meta's rows are the picks of an out-of-fold pair. The train fits the pair in the same train on
-//! the same replay as of `t - Wm`, where `Wm` is the meta's window (`LevelConfig::window`). The
-//! pair is held to the primary's minimum, so a short slice fails the train, naming the pair.
+//! the same replay as of `t - Wm`, where `Wm` is the meta's window (`LevelConfig::window`), as a
+//! train at `t - Wm` fits its primary, folds and calibration included. The pair is held to the
+//! primary's minimum, so a short fold fails the train, naming the pair.
 //!
 //! The pair decides every row of `[t - Wm, t)` settled by `t` through the decision path, and its
 //! picks come before any meta (`deciding::DecidingModels::pick_among`). It does so whatever the
-//! store holds. These rows are out of sample for the pair (`meta::examples`).
+//! store holds. These rows are out of sample for the pair (`meta::examples`), so the meta's own
+//! folds leak nothing of the primary's fits.
 //!
-//! The meta regresses the realized net R of the picked side's trade. It has its own calibration
-//! slice (`LevelConfig::calibration`) and is calibrated by its level line alone. It is held to its
-//! own minimum (`LevelConfig::min_rows`) and checked as a side is. Its manifest records the pair's
-//! time (`store::ModelManifest::out_of_fold`). The pair is not published: the model set ships the
+//! The meta regresses the realized net R of the picked side's trade. It is calibrated out of fold
+//! over its picks as a level is, by its level line alone. It is held to its own minimum
+//! (`LevelConfig::min_horizons`) and checked as a side is. Its manifest records the pair's time
+//! (`store::ModelManifest::out_of_fold`). The pair is not published: the model set ships the
 //! primary fitted as of `t`. Every model set of a strategy with a meta holds a meta.
 //!
 //! A train never errors. A failure is an outcome with its reason (`Failure`). It publishes nothing,
 //! and the current model set keeps deciding. `Reached` holds the figures the train reached, whether
-//! it failed or not: the days read, and the rows of each slice beside their minimum
-//! (`model::report`).
+//! it failed or not: the days read, and the rows of each window and of its smallest fold's training
+//! beside the minimum (`model::report`).
 
-use std::{fmt::Display, path::PathBuf};
+use std::{fmt::Display, ops::Range, path::PathBuf};
 
 use anyhow::Context;
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use nautilus_core::UnixNanos;
 
 use super::{
@@ -81,15 +97,19 @@ use super::{
     deciding::DecidingModels,
     earnings::Example,
     features::LevelFeatures,
-    learner::{LearnerConfig, SavedModel, TrainingSet},
+    learner::{LearnerConfig, Model, SavedModel, TrainingSet},
     meta,
     schedule::{Fit, Fits, Plan, Schedule},
+    spans::{Horizons, Span, Spans},
     store::{
-        Baselined, ModelLevel, ModelManifest, ModelStore, Pair, Probe, SideModel, StoredLevel,
-        StoredModel, StoredModelSet,
+        ModelLevel, ModelManifest, ModelStore, Pair, Probe, SideModel, StoredLevel, StoredModel,
+        StoredModelSet,
     },
     targets::{Side, TargetConfig, TargetRow},
 };
+
+/// The number of folds a level's window is calibrated in.
+pub const CALIBRATION_FOLDS: usize = 5;
 
 const PROBES: usize = 16;
 
@@ -110,8 +130,7 @@ struct Fitting {
     /// The features the level reads.
     features: LevelFeatures,
     feature_names: Vec<String>,
-    calibration: SignedDuration,
-    min_rows: usize,
+    min_horizons: usize,
     learner: LearnerConfig,
 }
 
@@ -125,16 +144,36 @@ struct Fitted {
     probes: Vec<Probe>,
 }
 
-#[derive(Debug)]
-struct SideFit {
-    side: Side,
-    model: SideModel,
-    saved: SavedModel,
-}
-
 struct PairFit {
     pair: Pair,
     sides: Vec<Fitted>,
+}
+
+/// A fold of a window's rows: the rows it holds, and the rows its models are fitted on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fold {
+    /// Its place among the `CALIBRATION_FOLDS`, from nought.
+    index: usize,
+    /// The fold's rows, a contiguous range of the window's.
+    held: Range<usize>,
+    /// The time from the fold's first decision to its last settlement. No row its models are
+    /// fitted on has a trade open within it.
+    spanned: Span,
+    /// The window's rows that its models are fitted on, in time order.
+    training: Vec<usize>,
+}
+
+/// A level's models fitted on its whole window, with its out-of-fold calibration.
+struct CrossFitted {
+    calibration: Ksplit,
+    models: Vec<Refit>,
+}
+
+/// A model fitted on its whole window, with its baseline and its probes.
+struct Refit {
+    model: Model,
+    baseline: f64,
+    probes: Vec<Probe>,
 }
 
 /// What a train did, and the figures it reached doing it.
@@ -156,31 +195,39 @@ pub enum Outcome {
 }
 
 /// The figures a train reached. A train whose model set is already published reached none.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Reached {
     /// The days of the dataset it read.
     pub days: Option<DaysRead>,
-    /// The slices of the primary fitted as of its time.
-    pub primary: Option<Slices>,
-    /// The slices of the out-of-fold pair, if the strategy has a meta.
-    pub out_of_fold: Option<Slices>,
-    /// The slices of the meta.
-    pub meta: Option<Slices>,
+    /// The rows of the primary fitted as of its time.
+    pub primary: Option<Rows>,
+    /// The rows of the out-of-fold pair, if the strategy has a meta.
+    pub out_of_fold: Option<Rows>,
+    /// The rows of the meta.
+    pub meta: Option<Rows>,
 }
 
-/// The rows of a fit's two slices, and the fewest each must hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Slices {
-    pub fit: usize,
-    pub calibration: usize,
-    pub min_rows: usize,
+/// A slice's rows, and the independent horizons they hold (`spans::Horizons`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Slice {
+    pub rows: usize,
+    pub horizons: Horizons,
+}
+
+/// The rows and horizons of a level's window, the smallest fold's training set (by horizons), and
+/// the fewest horizons each fold must reach.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rows {
+    pub window: Slice,
+    pub fold_training: Slice,
+    pub min_horizons: usize,
 }
 
 /// Why a train failed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Failure {
-    /// The replay, the dataset, a fit, a check or the store failed, or a slice had fewer rows than
-    /// the minimum. Holds the error.
+    /// The replay, the dataset, a fit, a check or the store failed, or a fold's models would be
+    /// fitted on fewer rows than the minimum. Holds the error.
     Error(String),
     /// The dataset holds rows that do not match the strategy's features. Holds the mismatch.
     SchemaMismatch(String),
@@ -246,8 +293,9 @@ impl Training {
     ///
     /// # Errors
     ///
-    /// Returns an error if the replay, a fit, a check or the store fails, or a slice has fewer rows
-    /// than its level's minimum. An error for the out-of-fold pair or the meta names it.
+    /// Returns an error if the replay, a fit, a check or the store fails, or a fold's models would
+    /// be fitted on fewer rows than their level's minimum. An error for the out-of-fold pair or the
+    /// meta names it.
     ///
     /// # Panics
     ///
@@ -336,95 +384,66 @@ impl Training {
             DecidingModels::pick_among(&pair, margins, &sides)
         })
         .context("making the meta model's rows")?;
-        let fitted = level
-            .fit(at, out_of_fold.at, examples, &mut reached.meta)
+        let mut cross = level
+            .cross_fit(&[examples], &["meta"], &mut reached.meta)
             .context("fitting the meta model")?;
+        let refit = cross.models.remove(0);
+        let fitted = Fitted {
+            saved: refit.model.save()?,
+            side: None,
+            calibration: Some(cross.calibration.level),
+            out_of_fold: Some(out_of_fold.at),
+            baseline: refit.baseline,
+            probes: refit.probes,
+        };
         self.stored(level, fitted)
             .context("checking the meta model")
     }
 
-    /// Fits the primary's pair of the sides `margins` trade on `rows` as `fit` says, and calibrates
-    /// them together (`Ksplit::fit`).
+    /// Fits the primary's pair of the sides `margins` trade on the window of `fit` in `rows`, and
+    /// calibrates them together out of fold (`Fitting::cross_fit`).
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - A slice has fewer rows than the minimum.
-    /// - A side's fit fails, naming the side.
-    /// - A model fails to predict or predicts no finite number.
-    /// - The calibration is no finite line.
+    /// Returns an error if `Fitting::cross_fit` fails, or if the models make no pair.
     fn pair(
         &self,
         margins: Margins,
         fit: Fit,
         rows: &[DatasetRow],
-        slices: &mut Option<Slices>,
+        reached: &mut Option<Rows>,
     ) -> anyhow::Result<PairFit> {
-        let at = fit.at;
         let level = &self.levels.primary;
-        let cut = at - level.calibration;
-        let (fitted, calibrating) =
-            split(in_fit(rows, fit), cut, |row| (row.ts_event, row.settled_at));
-        level.ensure_rows((cut, at), fitted.len(), calibrating.len(), slices)?;
-        let fits = margins
-            .sides()
-            .map(|(side, _)| {
-                fit_side(side, level, &fitted, &calibrating)
-                    .with_context(|| format!("fitting the {} model", side.name()))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let predicted = calibrating
+        let window = in_fit(rows, fit);
+        let sides: Vec<Side> = margins.sides().map(|(side, _)| side).collect();
+        let examples: Vec<Vec<Example>> = sides
             .iter()
-            .map(|row| {
-                fits.iter()
-                    .map(|fit| {
-                        let example = Example::of_side(row, fit.side, &level.features);
-                        let prediction = finite_prediction(
-                            fit.model.predict(&example.features)?,
-                            fit.side.name(),
-                            row.ts_event,
-                        )?;
-                        Ok((prediction, example.realized()))
-                    })
+            .map(|&side| {
+                window
+                    .iter()
+                    .map(|row| Example::of_side(row, side, &level.features))
                     .collect()
             })
-            .collect::<anyhow::Result<Vec<Vec<(f64, f64)>>>>()?;
-        let calibration =
-            Ksplit::fit(&predicted).context("calibrating the pair on the calibration slice")?;
-        anyhow::ensure!(
-            [
-                calibration.level.alpha,
-                calibration.level.beta,
-                calibration.side_call.unwrap_or(0.0)
-            ]
-            .iter()
-            .all(|value| value.is_finite()),
-            "the pair's calibration {calibration:?} is not finite"
-        );
+            .collect();
+        let names: Vec<&str> = sides.iter().map(|side| side.name()).collect();
+        let cross = level.cross_fit(&examples, &names, reached)?;
         let mut models = vec![];
-        let mut sides = vec![];
+        let mut fitted = vec![];
 
-        for (i, fit) in fits.into_iter().enumerate() {
-            let probes = spread(calibrating.len())
-                .map(|row| Probe {
-                    row: calibrating[row].side(fit.side, &level.features).features,
-                    prediction: predicted[row][i].0,
-                })
-                .collect();
-            let fitted = Fitted {
-                side: Some(fit.side),
+        for (side, refit) in sides.into_iter().zip(cross.models) {
+            fitted.push(Fitted {
+                saved: refit.model.save()?,
+                side: Some(side),
                 calibration: None,
                 out_of_fold: None,
-                baseline: fit.model.baseline(),
-                saved: fit.saved,
-                probes,
-            };
-            sides.push(fitted);
-            models.push((fit.side, fit.model));
+                baseline: refit.baseline,
+                probes: refit.probes,
+            });
+            models.push((side, SideModel::new(refit.model, refit.baseline)));
         }
         Ok(PairFit {
-            pair: Pair::new(models, calibration)?,
-            sides,
+            pair: Pair::new(models, cross.calibration)?,
+            sides: fitted,
         })
     }
 
@@ -463,109 +482,214 @@ impl Fitting {
             label: config.label,
             features: level.features().clone(),
             feature_names: level.feature_names().to_vec(),
-            calibration: config.calibration,
-            min_rows: config.min_rows,
+            min_horizons: config.min_horizons,
             learner: config.learner.clone(),
         }
     }
 
-    /// Refuses a slice with fewer rows than the level's minimum, naming the slice, its count and
-    /// the minimum.
+    /// Fits the level's models on their window and calibrates them out of fold.
     ///
-    /// Both counts go in `slices` first, refused or not.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a slice has fewer rows than the minimum.
-    fn ensure_rows(
-        &self,
-        (cut, at): (Timestamp, Timestamp),
-        fitted: usize,
-        calibrating: usize,
-        slices: &mut Option<Slices>,
-    ) -> anyhow::Result<()> {
-        let min_rows = self.min_rows;
-        *slices = Some(Slices {
-            fit: fitted,
-            calibration: calibrating,
-            min_rows,
-        });
-        anyhow::ensure!(
-            fitted >= min_rows,
-            "{fitted} rows in the fit slice before {cut}, fewer than min_rows {min_rows}"
-        );
-        anyhow::ensure!(
-            calibrating >= min_rows,
-            "{calibrating} rows in the calibration slice from {cut} to {at}, fewer than \
-             min_rows {min_rows}"
-        );
-        Ok(())
-    }
-
-    /// Fits the meta model as of `at` on `examples`, in time order.
-    ///
-    /// The meta is calibrated by its level line alone.
+    /// `examples` holds each model's examples, `names` its name, each list the same rows of the
+    /// window in time order. Each model is fitted on the whole window first, weighted by the
+    /// window's span uniqueness (`Spans::uniqueness`), giving its published fit, its weighted
+    /// baseline, its probes spread across the window, and its unweighted mean prediction over the
+    /// window (`full_mean`). For each fold (`folds`), each model is fitted on the fold's training
+    /// rows weighted by uniqueness within that fold's training spans, and evaluated on every row of
+    /// the window (reading features alone) to obtain its unweighted window mean (`fold_mean`); each
+    /// held row's prediction is re-based by `pred - fold_mean + full_mean` so leave-one-fold-out
+    /// drift shifts do not anti-correlate with held labels. Those re-based predictions, one for
+    /// each row, calibrate the models unweighted (`Ksplit::fit`) over the rows' spans.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - A slice has fewer rows than the minimum.
-    /// - A label is no finite number.
-    /// - The learner fails.
-    /// - A prediction on the calibration slice is no finite number, or the line is not finite.
-    fn fit(
+    /// - A fold's training set holds fewer independent horizons than the minimum (`ensure_rows`).
+    /// - A label is no finite number, or the learner fails, naming the model and the fold.
+    /// - A model predicts no finite number on a row of its window.
+    /// - The calibration is not finite.
+    fn cross_fit(
         &self,
-        at: Timestamp,
-        out_of_fold: Timestamp,
-        examples: Vec<Example>,
-        slices: &mut Option<Slices>,
-    ) -> anyhow::Result<Fitted> {
-        let cut = at - self.calibration;
-        let (fitted, calibrating) = split(examples, cut, |row| (row.ts_event, row.settled_at));
-        self.ensure_rows((cut, at), fitted.len(), calibrating.len(), slices)?;
-        let set = |rows: &[&Example]| {
-            TrainingSet::new(
-                self.feature_names.len(),
-                rows.iter().flat_map(|row| row.features.clone()).collect(),
-                rows.iter().map(|row| row.realized()).collect(),
-            )
-        };
-        let model = self
-            .learner
-            .fit(&set(&fitted.iter().collect::<Vec<_>>()).context("fitting on the fit slice")?)?;
-        let predictions = calibrating
+        examples: &[Vec<Example>],
+        names: &[&str],
+        reached: &mut Option<Rows>,
+    ) -> anyhow::Result<CrossFitted> {
+        let spans: Vec<Span> = examples[0]
             .iter()
-            .map(|row| finite_prediction(model.predict(&row.features)?, "meta", row.ts_event))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let line = Ksplit::fit(
-            &predictions
-                .iter()
-                .zip(&calibrating)
-                .map(|(&prediction, row)| vec![(prediction, row.realized())])
-                .collect::<Vec<_>>(),
-        )
-        .context("calibrating on the calibration slice")?
-        .level;
-        anyhow::ensure!(
-            line.alpha.is_finite() && line.beta.is_finite(),
-            "the meta's calibration {line:?} is not finite"
-        );
-        let trained: Vec<&Example> = fitted.iter().chain(&calibrating).collect();
-        let baseline = baseline(&set(&trained)?, &trained[0].features)?;
-        let probes = spread(calibrating.len())
-            .map(|i| Probe {
-                row: calibrating[i].features.clone(),
-                prediction: predictions[i],
+            .map(|example| Span {
+                start: example.ts_event,
+                end: example.settled_at,
             })
             .collect();
-        Ok(Fitted {
-            saved: model.save()?,
-            side: None,
-            calibration: Some(line),
-            out_of_fold: Some(out_of_fold),
-            baseline,
-            probes,
+        let window_spans = Spans::new(spans.iter().copied());
+        let window_weights = window_spans.uniqueness();
+        let folds = folds(&spans);
+        let fold_weights: Vec<Vec<f64>> = folds
+            .iter()
+            .map(|fold| Spans::new(fold.training.iter().map(|&j| spans[j])).uniqueness())
+            .collect();
+        self.ensure_rows(&window_weights, &folds, &fold_weights, reached)?;
+        let mut models = Vec::with_capacity(examples.len());
+        let mut full_means = Vec::with_capacity(examples.len());
+
+        for (model, &name) in examples.iter().zip(names) {
+            let window: Vec<&Example> = model.iter().collect();
+            let fitted = self
+                .fit_model(&window, &window_weights)
+                .with_context(|| format!("fitting the {name} model on its window"))?;
+            let predictions = window_predictions(&fitted, model, name)?;
+            full_means.push(mean_prediction(&predictions));
+            let probes = spread(model.len())
+                .map(|i| Probe {
+                    row: model[i].features.clone(),
+                    prediction: predictions[i],
+                })
+                .collect();
+            models.push(Refit {
+                baseline: self.baseline(&window, &window_weights)?,
+                model: fitted,
+                probes,
+            });
+        }
+
+        let mut predicted = vec![vec![]; spans.len()];
+
+        for (fold, weights) in folds.iter().zip(&fold_weights) {
+            for ((model, &name), &full_mean) in examples.iter().zip(names).zip(&full_means) {
+                let training: Vec<&Example> = fold.training.iter().map(|&j| &model[j]).collect();
+                let fitted = self.fit_model(&training, weights).with_context(|| {
+                    format!(
+                        "fitting the {name} model of fold {} of {CALIBRATION_FOLDS}",
+                        fold.index + 1
+                    )
+                })?;
+                let predictions = window_predictions(&fitted, model, name)?;
+                let fold_mean = mean_prediction(&predictions);
+
+                for i in fold.held.clone() {
+                    let rebased = if fold_mean == full_mean {
+                        predictions[i]
+                    } else {
+                        (predictions[i] - fold_mean) + full_mean
+                    };
+                    predicted[i].push((rebased, model[i].realized()));
+                }
+            }
+        }
+        let calibration = Ksplit::fit(&predicted, &window_spans)
+            .context("calibrating on the out-of-fold predictions")?;
+        let side_call = calibration
+            .side_call
+            .map_or([0.0, 0.0], |slope| [slope.center, slope.beta]);
+        anyhow::ensure!(
+            [calibration.level.alpha, calibration.level.beta]
+                .iter()
+                .chain(&side_call)
+                .all(|value| value.is_finite()),
+            "the calibration {calibration:?} is not finite"
+        );
+        Ok(CrossFitted {
+            calibration,
+            models,
         })
+    }
+
+    /// Refuses folds whose training sets hold fewer independent horizons than the level's minimum,
+    /// naming the fold, its rows, its horizons, the purged span and the minimum. A window of no row
+    /// is refused as one fitting none.
+    ///
+    /// The window's rows and horizons, and those of the fold holding the fewest horizons, go in
+    /// `reached` first, refused or not.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a fold's training set holds fewer horizons than the minimum.
+    fn ensure_rows(
+        &self,
+        window_weights: &[f64],
+        folds: &[Fold],
+        fold_weights: &[Vec<f64>],
+        reached: &mut Option<Rows>,
+    ) -> anyhow::Result<()> {
+        let min_horizons = self.min_horizons;
+        let window = Slice {
+            rows: window_weights.len(),
+            horizons: Horizons::of(window_weights),
+        };
+        let fold_slices: Vec<Slice> = fold_weights
+            .iter()
+            .map(|weights| Slice {
+                rows: weights.len(),
+                horizons: Horizons::of(weights),
+            })
+            .collect();
+        let fold_training = fold_slices
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                a.horizons
+                    .as_f64()
+                    .total_cmp(&b.horizons.as_f64())
+                    .then_with(|| a.rows.cmp(&b.rows))
+            })
+            .unwrap_or_default();
+        *reached = Some(Rows {
+            window,
+            fold_training,
+            min_horizons,
+        });
+        anyhow::ensure!(
+            !folds.is_empty(),
+            "no row in the window, fewer than min_horizons {min_horizons}"
+        );
+
+        for (fold, slice) in folds.iter().zip(&fold_slices) {
+            anyhow::ensure!(
+                slice.horizons.reach(min_horizons),
+                "{} rows to fit fold {} of {CALIBRATION_FOLDS} on, those of the window \
+                 settled by {} or decided from {}, hold {} horizons, fewer than min_horizons \
+                 {min_horizons}",
+                slice.rows,
+                fold.index + 1,
+                fold.spanned.start.to_rfc3339(),
+                fold.spanned.end.to_rfc3339(),
+                slice.horizons
+            );
+        }
+        Ok(())
+    }
+
+    /// Fits the level's learner on `examples` weighted by `weights`, as every model of the level is
+    /// fitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a label is no finite number, or the learner fails.
+    fn fit_model(&self, examples: &[&Example], weights: &[f64]) -> anyhow::Result<Model> {
+        self.learner.fit(&self.training_set(examples, weights)?)
+    }
+
+    /// Returns the uniqueness-weighted training mean of R on `examples`, which the baseline learner
+    /// predicts on any row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a label is no finite number, or the learner fails.
+    fn baseline(&self, examples: &[&Example], weights: &[f64]) -> anyhow::Result<f64> {
+        LearnerConfig::Baseline {}
+            .fit(&self.training_set(examples, weights)?)?
+            .predict(&examples[0].features)
+    }
+
+    fn training_set(&self, examples: &[&Example], weights: &[f64]) -> anyhow::Result<TrainingSet> {
+        TrainingSet::weighted(
+            self.feature_names.len(),
+            examples
+                .iter()
+                .flat_map(|example| example.features.clone())
+                .collect(),
+            examples.iter().map(|example| example.realized()).collect(),
+            weights.to_vec(),
+        )
     }
 }
 
@@ -595,9 +719,31 @@ fn failed(e: &anyhow::Error) -> Outcome {
     })
 }
 
+/// Evaluates `fitted` on every row of `model`, checking that each prediction is finite.
+fn window_predictions(fitted: &Model, model: &[Example], name: &str) -> anyhow::Result<Vec<f64>> {
+    model
+        .iter()
+        .map(|example| {
+            finite_prediction(fitted.predict(&example.features)?, name, example.ts_event)
+        })
+        .collect()
+}
+
+/// The unweighted mean of `predictions`, exact when every prediction is identical to the bit so
+/// constant models re-base to zero deviation without summation rounding.
+fn mean_prediction(predictions: &[f64]) -> f64 {
+    let first = predictions[0];
+    if predictions.iter().all(|&prediction| prediction == first) {
+        return first;
+    }
+    #[allow(clippy::cast_precision_loss, reason = "a count of rows")]
+    let count = predictions.len() as f64;
+    predictions.iter().sum::<f64>() / count
+}
+
 /// Returns `prediction` if it is finite.
 ///
-/// `prediction` is the `model`'s on the calibration row of `ts_event`.
+/// `prediction` is the `model`'s on the row of `ts_event`.
 ///
 /// # Errors
 ///
@@ -605,54 +751,10 @@ fn failed(e: &anyhow::Error) -> Outcome {
 fn finite_prediction(prediction: f64, model: &str, ts_event: UnixNanos) -> anyhow::Result<f64> {
     anyhow::ensure!(
         prediction.is_finite(),
-        "the {model} model predicts {prediction} on the calibration row of {}",
+        "the {model} model predicts {prediction} on the row of {}",
         ts_event.to_rfc3339()
     );
     Ok(prediction)
-}
-
-/// Fits the `side` model of `level` on the fit slice.
-///
-/// The model is not calibrated yet.
-///
-/// # Errors
-///
-/// Returns an error if a label is no finite number, or the learner fails.
-fn fit_side(
-    side: Side,
-    level: &Fitting,
-    fitted: &[&DatasetRow],
-    calibrating: &[&DatasetRow],
-) -> anyhow::Result<SideFit> {
-    let width = level.feature_names.len();
-    let set = |rows: &[Example]| {
-        TrainingSet::new(
-            width,
-            rows.iter().flat_map(|row| row.features.clone()).collect(),
-            rows.iter().map(Example::realized).collect(),
-        )
-    };
-    let fitting: Vec<Example> = fitted
-        .iter()
-        .map(|row| Example::of_side(row, side, &level.features))
-        .collect();
-    let model = level
-        .learner
-        .fit(&set(&fitting).context("fitting on the fit slice")?)?;
-    let trained: Vec<Example> = fitting
-        .into_iter()
-        .chain(
-            calibrating
-                .iter()
-                .map(|row| Example::of_side(row, side, &level.features)),
-        )
-        .collect();
-    let baseline = baseline(&set(&trained)?, &trained[0].features)?;
-    Ok(SideFit {
-        side,
-        saved: model.save()?,
-        model: SideModel::new(model, baseline),
-    })
 }
 
 fn in_fit(rows: &[DatasetRow], Fit { from, at }: Fit) -> Vec<&DatasetRow> {
@@ -662,42 +764,51 @@ fn in_fit(rows: &[DatasetRow], Fit { from, at }: Fit) -> Vec<&DatasetRow> {
         .collect()
 }
 
-/// Splits settled `items` at `cut`, the start of the calibration slice.
+/// Splits a window's rows, each `Span` of `spans` in time order, into `CALIBRATION_FOLDS`
+/// contiguous folds, fold `k` holding the rows from `k n / K` up to `(k + 1) n / K`, rounded down.
+/// A fold of no row, of a window of fewer rows than folds, is left out.
 ///
-/// Returns two slices:
-/// - The fit slice: the items before `cut` that settled by `cut`.
-/// - The calibration slice: the items from `cut` on.
-///
-/// An item before `cut` that settles after it is in neither. `of` reads an item's decision time and
-/// settlement.
-fn split<T>(
-    items: Vec<T>,
-    cut: Timestamp,
-    of: impl Fn(&T) -> (UnixNanos, UnixNanos),
-) -> (Vec<T>, Vec<T>) {
-    let cut = UnixNanos::from(cut);
-    let (mut fitted, mut calibrating) = (vec![], vec![]);
-
-    for item in items {
-        let (ts_event, settled_at) = of(&item);
-        if ts_event >= cut {
-            calibrating.push(item);
-        } else if settled_at <= cut {
-            fitted.push(item);
-        }
-    }
-    (fitted, calibrating)
-}
-
-/// Returns the training mean of the labels of `set`.
-///
-/// The baseline learner predicts this mean on any row, `row` say.
-///
-/// # Errors
-///
-/// Returns an error if the learner fails.
-fn baseline(set: &TrainingSet, row: &[f64]) -> anyhow::Result<f64> {
-    LearnerConfig::Baseline {}.fit(set)?.predict(row)
+/// A fold's models are fitted on the rows outside it settled by its first decision or decided from
+/// its last settlement on, so that no row they are fitted on shares time with a row they predict.
+fn folds(spans: &[Span]) -> Vec<Fold> {
+    let n = spans.len();
+    (0..CALIBRATION_FOLDS)
+        .map(|index| {
+            (
+                index,
+                index * n / CALIBRATION_FOLDS..(index + 1) * n / CALIBRATION_FOLDS,
+            )
+        })
+        .filter(|(_, held)| !held.is_empty())
+        .map(|(index, held)| {
+            let first = held
+                .clone()
+                .map(|i| spans[i].start)
+                .min()
+                .unwrap_or_default();
+            let last = held.clone().map(|i| spans[i].end).max().unwrap_or_default();
+            let training = (0..n)
+                .filter(|j| !held.contains(j))
+                .filter(|&j| {
+                    let Span { start, end } = spans[j];
+                    if start == end {
+                        end < first || start > last
+                    } else {
+                        end <= first || start >= last
+                    }
+                })
+                .collect();
+            Fold {
+                index,
+                held,
+                spanned: Span {
+                    start: first,
+                    end: last,
+                },
+                training,
+            }
+        })
+        .collect()
 }
 
 fn spread(len: usize) -> impl Iterator<Item = usize> {
@@ -734,7 +845,7 @@ mod tests {
     use nautilus_model::{
         data::NautilusDataType,
         identifiers::{InstrumentId, StrategyId},
-        types::Money,
+        types::{Currency, Money},
     };
     use rstest::rstest;
     use rust_decimal::Decimal;
@@ -744,13 +855,13 @@ mod tests {
         backtest::Commission,
         model::{
             blueprint::ModelBlueprint,
-            calibration::Line,
+            calibration::{CenteredSlope, Line},
             config::{Level, LevelConfig, Margins, ModelConfig},
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
             deciding::testing::unchanged,
             features::FeatureSet,
-            learner::LearnerConfig,
+            learner::{LearnerConfig, LightGbmConfig},
             schedule::Retrain,
             store::ModelStore,
             targets::{
@@ -825,14 +936,12 @@ mod tests {
             .build()
     }
 
-    /// A level labeled with the net R `rule`, its window `window` hours, the last 12 its
-    /// calibration.
+    /// A level labeled with the net R `rule`, its window `window` hours.
     fn level(window: i64, rule: NetR) -> LevelConfig {
         LevelConfig::builder()
             .label(Label::NetR(rule))
             .window(SignedDuration::from_hours(window))
-            .calibration(SignedDuration::from_hours(12))
-            .min_rows(1)
+            .min_horizons(1)
             .learner(LearnerConfig::Fake {})
             .build()
     }
@@ -903,11 +1012,15 @@ mod tests {
         }
     }
 
-    fn slices(fit: usize, calibration: usize, min_rows: usize) -> Slices {
-        Slices {
-            fit,
-            calibration,
-            min_rows,
+    fn counted(window: usize, fold_training: usize, min_horizons: usize) -> Rows {
+        let disjoint = |rows| Slice {
+            rows,
+            horizons: Horizons::of(&vec![1.0; rows]),
+        };
+        Rows {
+            window: disjoint(window),
+            fold_training: disjoint(fold_training),
+            min_horizons,
         }
     }
 
@@ -981,8 +1094,8 @@ mod tests {
 
     fn bracket_payoff() -> PerSide<Vec<f64>> {
         PerSide {
-            long: vec![1.4, 1.1, 0.07],
-            short: vec![1.3, 1.2, 0.08],
+            long: vec![1.4, 1.1, 0.05, 0.07],
+            short: vec![1.3, 1.2, 0.05, 0.08],
         }
     }
 
@@ -990,23 +1103,20 @@ mod tests {
         SignedDuration::from_hours(1)
     }
 
-    /// The decisions of the 6th. The wins at 0.1 lie outside the fit and calibration slices, and
-    /// would change them if taken.
+    /// The decisions of the 6th. In the window of a train at the 7th, each side's R is
+    /// `5 mid_0 - 1.5` to the rounding: 1.5 at 0.6, -1 at 0.1 and, its unit twice the others',
+    /// -0.5 at 0.2. Its mean R is 0.6 and its mean `mid_0` 0.42. The wins at 0.1, the first
+    /// decided before the window and the last settled after it, would break that line if taken.
     fn rows() -> Vec<TargetRow> {
-        let both = |time, p, wins, after| row_of(time, vec![p], (wins, wins), after);
+        let both = |time, p, wins| row_of(time, vec![p], (wins, wins), hour());
         let mut rows = vec![
-            both("2026-01-05T23:00:00Z", 0.1, true, hour()),
-            both("2026-01-06T08:00:00Z", 0.9, true, hour()),
-            both("2026-01-06T10:00:00Z", 0.9, false, hour()),
-            both(
-                "2026-01-06T11:30:00Z",
-                0.1,
-                true,
-                SignedDuration::from_mins(60),
-            ),
-            both("2026-01-06T13:00:00Z", 0.25, false, hour()),
-            both("2026-01-06T15:00:00Z", 0.75, true, hour()),
-            both("2026-01-06T23:30:00Z", 0.1, true, hour()),
+            both("2026-01-05T23:00:00Z", 0.1, true),
+            both("2026-01-06T08:00:00Z", 0.6, true),
+            both("2026-01-06T10:00:00Z", 0.1, false),
+            both("2026-01-06T11:30:00Z", 0.6, true),
+            both("2026-01-06T13:00:00Z", 0.2, false),
+            both("2026-01-06T15:00:00Z", 0.6, true),
+            both("2026-01-06T23:30:00Z", 0.1, true),
         ];
         let outcomes = &mut rows[4].outcomes;
         for outcome in [&mut outcomes.long, &mut outcomes.short] {
@@ -1019,17 +1129,25 @@ mod tests {
         assert!((actual - expected).abs() < 1e-4, "{actual} != {expected}");
     }
 
-    /// The pair's calibration on `rows`: a side call of nought and the level line.
-    const LINES: Ksplit = Ksplit {
-        level: Line {
-            alpha: -0.25,
-            beta: 1.5,
-        },
-        side_call: Some(0.0),
-    };
+    /// The pair's calibration on the window of `rows`, which the fake predicts out of fold as
+    /// it does in: the line `R = 5 C - 1.5`, steeper than 1.5 whatever its shrinkage, clipped to
+    /// 1.5 through the means, `0.6 - 1.5 * 0.42`, and a side call of nought on sides predicting
+    /// alike.
+    fn assert_lines(calibration: Ksplit, side_call: Option<CenteredSlope>) {
+        close(calibration.level.alpha, -0.03);
+        close(calibration.level.beta, 1.5);
+        assert_eq!(calibration.side_call, side_call);
+    }
 
+    const NO_SIDE_CALL: Option<CenteredSlope> = Some(CenteredSlope {
+        center: 0.0,
+        beta: 0.0,
+    });
+
+    /// The fake predicts the mean R of the rows it was fitted on where `mid_0` is missing: 0.6, the
+    /// whole window's.
     #[rstest]
-    fn a_train_fits_on_rows_settled_by_the_calibrations_start_and_calibrates_on_the_rest_settled_by_its_time()
+    fn a_train_calibrates_on_its_windows_rows_out_of_fold_and_publishes_models_fitted_on_all_of_them()
      {
         let dir = tempfile::tempdir().unwrap();
         let training = training(dir.path(), config());
@@ -1043,13 +1161,13 @@ mod tests {
                 outcome: published(dir.path(), &config(), t),
                 reached: Reached {
                     days: Some(days(1, 0)),
-                    primary: Some(slices(2, 2, 1)),
+                    primary: Some(counted(5, 4, 1)),
                     ..Reached::default()
                 },
             }
         );
         let model_set = model_set(dir.path(), &config(), t);
-        assert_eq!(primary_of(&model_set).1, LINES);
+        assert_lines(primary_of(&model_set).1, NO_SIDE_CALL);
         for side in Side::BOTH {
             let stored = side_of(&model_set, side);
             assert_eq!(stored.manifest.calibration, None, "{side:?}");
@@ -1057,19 +1175,163 @@ mod tests {
 
             let payoff = bracket_payoff().of(side).clone();
             let row = |feature| [&[feature][..], &payoff].concat();
-            assert_eq!(fake.predict(&row(f64::NAN)).unwrap(), 0.25, "{side:?}");
-            let probes: Vec<(Vec<f64>, f64)> = stored
+            close(fake.predict(&row(f64::NAN)).unwrap(), 0.6);
+        }
+    }
+
+    /// A baseline learner on 37 drifting rows (unequal folds and non-exact decimal means) re-bases
+    /// every fold's constant prediction to the full-window baseline, fitting no slope and centering
+    /// the side call on the full-window baseline difference.
+    #[rstest]
+    fn a_baseline_learner_on_drifting_labels_fits_no_slope_and_centers_on_its_window_difference() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut baseline_config = config();
+        baseline_config.levels.primary.learner = LearnerConfig::Baseline {};
+        baseline_config.levels.primary.window = SignedDuration::from_hours(48);
+        let start = at("2026-01-06T00:00:00Z");
+        let end = at("2026-01-08T00:00:00Z");
+        let usd = Currency::USD();
+        let outcome = |r: f64| TargetOutcome {
+            pnl: Money::new(r * 100.0, usd),
+            commission: Money::new(0.0, usd),
+            exit: Exit::Time,
+            unit: Money::new(100.0, usd),
+        };
+        let count = 37_usize;
+        let rows: Vec<TargetRow> = (0..count)
+            .map(|i| {
+                let t = start + SignedDuration::from_hours(i64::try_from(i).unwrap());
+                let ns = UnixNanos::from(t);
+                let (long_r, short_r) = if i < 20 { (0.6, -0.4) } else { (-0.3, 0.5) };
+                TargetRow {
+                    decision: FeatureRow {
+                        strategy_id: StrategyId::from(STRATEGY),
+                        features: vec![0.1],
+                        ts_event: ns,
+                        ts_init: ns,
+                    },
+                    payoff: bracket_payoff(),
+                    outcomes: Outcomes {
+                        long: outcome(long_r),
+                        short: outcome(short_r),
+                    },
+                    settled_at: UnixNanos::from(t + SignedDuration::from_mins(30)),
+                }
+            })
+            .collect();
+        let expected_long = (20.0 * 0.6 + 17.0 * -0.3) / 37.0;
+        let expected_short = (20.0 * -0.4 + 17.0 * 0.5) / 37.0;
+        let expected_mean_r = f64::midpoint(expected_long, expected_short);
+
+        let trained = training(dir.path(), baseline_config.clone()).train_at(end, |_, _| Ok(rows));
+
+        assert!(trained.succeeded(), "{trained:?}");
+        let model_set = model_set(dir.path(), &baseline_config, end);
+        let calibration = primary_of(&model_set).1;
+        assert_eq!(calibration.level.beta, 0.0);
+        assert!(
+            (calibration.level.alpha - expected_mean_r).abs() < 1e-12,
+            "{} != {expected_mean_r}",
+            calibration.level.alpha
+        );
+        let side_call = calibration.side_call.unwrap();
+        assert_eq!(side_call.beta, 0.0);
+        assert!(
+            (side_call.center - (expected_long - expected_short)).abs() < 1e-12,
+            "{} != {}",
+            side_call.center,
+            expected_long - expected_short
+        );
+    }
+
+    /// A reversing drift over the window (`+0.5` in the first half, `-0.5` in the second) with a
+    /// genuine signal (`ic = 0.14`) would inject negative leave-one-fold-out covariance into `D`
+    /// without fold re-basing and zero out `beta_D`. Re-basing each fold's predictions to the
+    /// full-window model's mean preserves a positive side-call slope.
+    #[rstest]
+    fn a_reversing_drift_over_the_window_preserves_the_side_calls_positive_slope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lgbm_config = config();
+        lgbm_config.levels.primary.learner =
+            LearnerConfig::LightGbm(LightGbmConfig::builder().build());
+        lgbm_config.levels.primary.window = SignedDuration::from_hours(24 * 12);
+        let start = at("2026-01-01T00:00:00Z");
+        let end = at("2026-01-13T00:00:00Z");
+        let mut rng = fastrand::Rng::with_seed(42);
+        let mut normal = || {
+            let (u, v) = (1.0 - rng.f64(), rng.f64());
+            (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+        };
+        let usd = Currency::USD();
+        let outcome = |r: f64| TargetOutcome {
+            pnl: Money::new(r * 100.0, usd),
+            commission: Money::new(0.0, usd),
+            exit: Exit::Time,
+            unit: Money::new(100.0, usd),
+        };
+        let count = 1000_usize;
+        let ic = 0.14_f64;
+        let rows: Vec<TargetRow> = (0..count)
+            .map(|i| {
+                let t = start + SignedDuration::from_mins(15 * i64::try_from(i).unwrap());
+                let ns = UnixNanos::from(t);
+                let x = normal();
+                let noise = normal();
+                let drift = if i < count / 2 { 0.5 } else { -0.5 };
+                let m = ic.mul_add(x, (1.0 - ic * ic).sqrt() * noise) + drift;
+                TargetRow {
+                    decision: FeatureRow {
+                        strategy_id: StrategyId::from(STRATEGY),
+                        features: vec![x],
+                        ts_event: ns,
+                        ts_init: ns,
+                    },
+                    payoff: bracket_payoff(),
+                    outcomes: Outcomes {
+                        long: outcome(m - 0.05),
+                        short: outcome(-m - 0.05),
+                    },
+                    settled_at: UnixNanos::from(t + SignedDuration::from_mins(15)),
+                }
+            })
+            .collect();
+
+        let trained = training(dir.path(), lgbm_config.clone()).train_at(end, |_, _| Ok(rows));
+
+        assert!(trained.succeeded(), "{trained:?}");
+        let model_set = model_set(dir.path(), &lgbm_config, end);
+        let side_call = primary_of(&model_set).1.side_call.unwrap();
+        assert!(side_call.beta > 0.3, "{side_call:?}");
+    }
+
+    /// The window's 5 rows are fewer than the probes, so each is one.
+    #[rstest]
+    fn a_published_models_probes_are_rows_across_its_window_predicted_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = at("2026-01-07T00:00:00Z");
+
+        training(dir.path(), config()).train_at(t, |_, _| Ok(rows()));
+
+        let model_set = model_set(dir.path(), &config(), t);
+
+        for side in Side::BOTH {
+            let payoff = bracket_payoff().of(side).clone();
+            let probes: Vec<(Vec<f64>, f64)> = side_of(&model_set, side)
                 .manifest
                 .probes
                 .iter()
                 .map(|probe| (probe.row.clone(), probe.prediction))
                 .collect();
-            assert_eq!(probes, [(row(0.25), 0.25), (row(0.75), 0.75)], "{side:?}");
+            let expected: Vec<(Vec<f64>, f64)> = [0.6, 0.1, 0.6, 0.2, 0.6]
+                .into_iter()
+                .map(|mid| ([&[mid][..], &payoff].concat(), mid))
+                .collect();
+            assert_eq!(probes, expected, "{side:?}");
         }
     }
 
     #[rstest]
-    fn a_prediction_on_the_calibration_slice_that_is_no_finite_number_fails_the_train() {
+    fn an_out_of_fold_prediction_that_is_no_finite_number_fails_the_train() {
         let dir = tempfile::tempdir().unwrap();
         let mut rows = rows();
         rows[5].decision.features = vec![f64::INFINITY];
@@ -1087,11 +1349,12 @@ mod tests {
         assert_eq!(model_sets(dir.path(), &config()), []);
     }
 
+    /// The mean of two predictions of `f64::MAX` overflows.
     #[rstest]
     fn a_calibration_that_is_no_finite_line_fails_the_train() {
         let dir = tempfile::tempdir().unwrap();
         let mut rows = rows();
-        rows[4].decision.features = vec![-f64::MAX];
+        rows[4].decision.features = vec![f64::MAX];
         rows[5].decision.features = vec![f64::MAX];
 
         let trained =
@@ -1165,13 +1428,7 @@ mod tests {
             matches!(trained.outcome, Outcome::Published { .. }),
             "{trained:?}"
         );
-        assert_eq!(
-            primary_of(&model_set(dir.path(), &long_only, t)).1,
-            Ksplit {
-                side_call: None,
-                ..LINES
-            }
-        );
+        assert_lines(primary_of(&model_set(dir.path(), &long_only, t)).1, None);
     }
 
     #[rstest]
@@ -1268,7 +1525,13 @@ mod tests {
 
         assert_eq!(
             manifest.feature_names,
-            ["mid_0", "take_profit_r", "stop_loss_r", "entry_cost"]
+            [
+                "mid_0",
+                "take_profit_r",
+                "stop_loss_r",
+                "spread_r",
+                "commission_r"
+            ]
         );
         assert_eq!(
             manifest.fingerprint,
@@ -1279,8 +1542,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_published_sides_baseline_is_the_training_mean_of_the_rows_it_was_fitted_and_calibrated_on()
-    {
+    fn a_published_sides_baseline_is_the_training_mean_of_its_windows_rows() {
         let dir = tempfile::tempdir().unwrap();
         let t = at("2026-01-07T00:00:00Z");
 
@@ -1293,10 +1555,48 @@ mod tests {
         let model_set = model_set(dir.path(), &config(), t);
 
         for side in Side::BOTH {
-            assert_eq!(
-                side_of(&model_set, side).manifest.baseline,
-                0.375,
-                "{side:?}"
+            close(side_of(&model_set, side).manifest.baseline, 0.6);
+        }
+    }
+
+    /// Three identical overlapping losses at 10:00 weigh 1/3 each, one horizon total beside the
+    /// two isolated wins at 08:00 and 13:00: the unweighted mean R is 0, while the weighted mean R
+    /// is `(1.5 - 1.0 + 1.5) / 3 = 2/3` in both the published model and its manifest baseline.
+    #[rstest]
+    fn overlapping_window_rows_weight_both_the_published_model_and_its_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut baseline_config = config();
+        baseline_config.levels.primary.learner = LearnerConfig::Baseline {};
+        let t = at("2026-01-07T00:00:00Z");
+        let both = |time, wins| row_of(time, vec![0.5], (wins, wins), hour());
+        let overlapping = vec![
+            both("2026-01-06T08:00:00Z", true),
+            both("2026-01-06T10:00:00Z", false),
+            both("2026-01-06T10:00:00Z", false),
+            both("2026-01-06T10:00:00Z", false),
+            both("2026-01-06T13:00:00Z", true),
+        ];
+
+        let trained =
+            training(dir.path(), baseline_config.clone()).train_at(t, |_, _| Ok(overlapping));
+
+        assert!(trained.succeeded(), "{trained:?}");
+        let model_set = model_set(dir.path(), &baseline_config, t);
+        let expected = 2.0 / 3.0;
+
+        for side in Side::BOTH {
+            let stored = side_of(&model_set, side);
+            assert!(
+                (stored.manifest.baseline - expected).abs() < 1e-12,
+                "{side:?}: {} != {expected}",
+                stored.manifest.baseline
+            );
+            let model = LearnerConfig::Baseline {}.load(&stored.model).unwrap();
+            let row = [&[0.5][..], bracket_payoff().of(side)].concat();
+            let prediction = model.predict(&row).unwrap();
+            assert!(
+                (prediction - expected).abs() < 1e-12,
+                "{side:?}: {prediction} != {expected}"
             );
         }
     }
@@ -1344,31 +1644,274 @@ mod tests {
         assert_eq!(model_sets(dir.path(), &config()), []);
     }
 
+    /// The 11:30 decision settles at 15:30, overlapping both 13:00 and 15:00: folds 1 and 2 hold
+    /// 3.0625 horizons (>= 3), while fold 3 purges both later rows and keeps only 2 rows (2.00
+    /// horizons).
     #[rstest]
-    fn a_calibration_slice_of_fewer_rows_than_the_minimum_fails() {
+    fn a_fold_fitted_on_fewer_rows_than_the_minimum_once_purged_fails_naming_it() {
         let dir = tempfile::tempdir().unwrap();
-        let training = training(dir.path(), config());
+        let mut three = config();
+        three.levels.primary.min_horizons = 3;
         let mut rows = rows();
-        rows.drain(4..6);
+        rows[3].settled_at = UnixNanos::from(at("2026-01-06T15:30:00Z"));
+        let window_horizons = Spans::new(rows[1..6].iter().map(|row| Span {
+            start: row.decision.ts_event,
+            end: row.settled_at,
+        }))
+        .horizons();
 
-        let trained = training.train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows));
+        let trained = training(dir.path(), three.clone())
+            .train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows));
 
         let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
             panic!("{trained:?}");
         };
 
-        for fact in ["calibration slice", "0 rows", "min_rows 1"] {
+        for fact in [
+            "2 rows",
+            "fold 3 of 5",
+            "2026-01-06T11:30:00",
+            "2026-01-06T15:30:00",
+            "2.00 horizons",
+            "min_horizons 3",
+        ] {
             assert!(why.contains(fact), "{fact}: {why}");
         }
         assert_eq!(
             trained.reached,
             Reached {
                 days: Some(days(1, 0)),
-                primary: Some(slices(2, 0, 1)),
+                primary: Some(Rows {
+                    window: Slice {
+                        rows: 5,
+                        horizons: window_horizons,
+                    },
+                    fold_training: Slice {
+                        rows: 2,
+                        horizons: Horizons::of(&[1.0; 2]),
+                    },
+                    min_horizons: 3,
+                }),
                 ..Reached::default()
             }
         );
-        assert_eq!(model_sets(dir.path(), &config()), []);
+        assert_eq!(model_sets(dir.path(), &three), []);
+    }
+
+    /// Six rows with three identical overlapping spans at 10:00: fold 1 has 5 raw rows (>= 4) but
+    /// only 3.00 horizons (< 4), and fold 5 holds the fewest horizons (4 rows, 2.00 horizons) even
+    /// though fold 2 has fewer raw rows (3 rows, 3.00 horizons).
+    #[rstest]
+    fn a_fold_holding_fewer_horizons_than_the_minimum_fails_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut four = config();
+        four.levels.primary.min_horizons = 4;
+        let both = |time, wins| row_of(time, vec![0.5], (wins, wins), hour());
+        let overlapping = vec![
+            both("2026-01-06T08:00:00Z", true),
+            both("2026-01-06T10:00:00Z", false),
+            both("2026-01-06T10:00:00Z", false),
+            both("2026-01-06T10:00:00Z", false),
+            both("2026-01-06T13:00:00Z", true),
+            both("2026-01-06T15:00:00Z", true),
+        ];
+
+        let trained = training(dir.path(), four.clone())
+            .train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(overlapping));
+
+        let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
+            panic!("{trained:?}");
+        };
+
+        for fact in [
+            "5 rows",
+            "fold 1 of 5",
+            "2026-01-06T08:00:00",
+            "2026-01-06T09:00:00",
+            "3.00 horizons",
+            "min_horizons 4",
+        ] {
+            assert!(why.contains(fact), "{fact}: {why}");
+        }
+        let primary = trained.reached.primary.unwrap();
+        assert_eq!(primary.window.rows, 6);
+        close(primary.window.horizons.as_f64(), 4.0);
+        assert_eq!(primary.fold_training.rows, 4);
+        close(primary.fold_training.horizons.as_f64(), 2.0);
+        assert_eq!(primary.min_horizons, 4);
+        assert_eq!(model_sets(dir.path(), &four), []);
+    }
+
+    #[rstest]
+    fn a_window_of_no_row_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = rows();
+        rows.drain(1..6);
+
+        let trained =
+            training(dir.path(), config()).train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(rows));
+
+        let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
+            panic!("{trained:?}");
+        };
+        assert!(
+            why.contains("no row") && why.contains("min_horizons 1"),
+            "{why}"
+        );
+        assert_eq!(trained.reached.primary, Some(counted(0, 0, 1)));
+    }
+
+    /// Spans in hours, worked by hand. Of 7 rows the folds hold 1, 1, 2, 1 and 2.
+    #[rstest]
+    fn each_fold_is_fitted_on_the_rows_outside_it_sharing_no_time_with_it() {
+        let hours = |h: f64| UnixNanos::from((h * 3.6e12) as u64);
+        let spans: Vec<Span> = [
+            (0.0, 2.0),
+            (1.0, 3.0),
+            (3.0, 4.0),
+            (4.0, 7.0),
+            (5.0, 6.0),
+            (8.0, 9.0),
+            (8.5, 10.0),
+        ]
+        .into_iter()
+        .map(|(from, to)| Span {
+            start: hours(from),
+            end: hours(to),
+        })
+        .collect();
+
+        let folds = folds(&spans);
+
+        let shape: Vec<(Range<usize>, Vec<usize>)> = folds
+            .iter()
+            .map(|fold| (fold.held.clone(), fold.training.clone()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (0..1, vec![2, 3, 4, 5, 6]),
+                (1..2, vec![2, 3, 4, 5, 6]),
+                (2..4, vec![0, 1, 5, 6]),
+                (4..5, vec![0, 1, 2, 5, 6]),
+                (5..7, vec![0, 1, 2, 3, 4]),
+            ]
+        );
+        assert_eq!(
+            folds[2].spanned,
+            Span {
+                start: hours(3.0),
+                end: hours(7.0),
+            }
+        );
+    }
+
+    /// Of 2 rows, the 3rd fold holds the first and the 5th the second, `k 2 / 5` rounded down.
+    #[rstest]
+    fn a_window_of_fewer_rows_than_folds_leaves_out_its_empty_folds_and_keeps_the_others_places() {
+        let hour = 3_600_000_000_000_u64;
+        let spans = [
+            Span {
+                start: UnixNanos::from(0),
+                end: UnixNanos::from(hour),
+            },
+            Span {
+                start: UnixNanos::from(2 * hour),
+                end: UnixNanos::from(3 * hour),
+            },
+        ];
+
+        let folds = folds(&spans);
+
+        let shape: Vec<(usize, Range<usize>, Vec<usize>)> = folds
+            .into_iter()
+            .map(|fold| (fold.index, fold.held, fold.training))
+            .collect();
+        assert_eq!(shape, [(2, 0..1, vec![1]), (4, 1..2, vec![0])]);
+    }
+
+    /// Two spans of no length at the same time share it, so neither fits the other's fold.
+    #[rstest]
+    fn zero_duration_spans_at_the_same_time_are_purged_from_each_others_folds() {
+        let spans: Vec<Span> = [(10, 10), (10, 10), (20, 30), (40, 50), (60, 70)]
+            .into_iter()
+            .map(|(from, to)| Span {
+                start: UnixNanos::from(from),
+                end: UnixNanos::from(to),
+            })
+            .collect();
+
+        let folds = folds(&spans);
+
+        let shape: Vec<(Range<usize>, Vec<usize>)> = folds
+            .into_iter()
+            .map(|fold| (fold.held, fold.training))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (0..1, vec![2, 3, 4]),
+                (1..2, vec![2, 3, 4]),
+                (2..3, vec![0, 1, 3, 4]),
+                (3..4, vec![0, 1, 2, 4]),
+                (4..5, vec![0, 1, 2, 3]),
+            ]
+        );
+    }
+
+    /// Drawn windows of rows on a quarter-hour grid, some of no length, in time order.
+    #[rstest]
+    fn no_row_a_fold_is_fitted_on_shares_time_with_a_row_it_holds_and_none_sharing_none_is_left_out()
+     {
+        for seed in 0..50 {
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let quarter = 900_000_000_000_u64;
+            let count = rng.usize(5..60);
+            let mut spans: Vec<Span> = (0..count)
+                .map(|_| {
+                    let from = rng.u64(0..400) * quarter;
+                    let to = from + rng.u64(0..24) * quarter;
+                    Span {
+                        start: UnixNanos::from(from),
+                        end: UnixNanos::from(to),
+                    }
+                })
+                .collect();
+            spans.sort_by_key(|span| (span.start, span.end));
+
+            let folds = folds(&spans);
+
+            assert_eq!(folds.len(), CALIBRATION_FOLDS, "seed {seed}");
+            let held: Vec<usize> = folds.iter().flat_map(|fold| fold.held.clone()).collect();
+            assert_eq!(held, (0..count).collect::<Vec<_>>(), "seed {seed}");
+
+            for fold in &folds {
+                let shares = |j: usize| {
+                    fold.held
+                        .clone()
+                        .any(|i| spans[j].start < spans[i].end && spans[i].start < spans[j].end)
+                        || fold.held.clone().any(|i| spans[i] == spans[j])
+                };
+
+                for (j, &Span { start, end }) in spans.iter().enumerate() {
+                    let outside = !fold.held.contains(&j);
+                    let clear = if start == end {
+                        end < fold.spanned.start || start > fold.spanned.end
+                    } else {
+                        end <= fold.spanned.start || start >= fold.spanned.end
+                    };
+                    assert_eq!(
+                        fold.training.contains(&j),
+                        outside && clear,
+                        "seed {seed}, fold {fold:?}, row {j}"
+                    );
+
+                    if fold.training.contains(&j) {
+                        assert!(!shares(j), "seed {seed}, fold {fold:?}, row {j}");
+                    }
+                }
+            }
+        }
     }
 
     #[rstest]
@@ -1486,13 +2029,14 @@ mod tests {
         }
     }
 
-    /// The decisions of the 7th, for the sides as `rows` fit them (`LINES`). Below 1R the short,
-    /// from 0.5R, is picked alone.
+    /// The decisions of the 7th, for the sides as `rows` calibrate them (`assert_lines`): each
+    /// expects 0.795R at 0.55 and 0.945R at 0.65, so the short, from 0.5R, is picked alone. Each
+    /// side's R is 1.5 at 0.65 and -1 at 0.55, the line `R = 25 mid_0 - 14.75`, its mean 0.25.
     fn decisions_of_the_seventh() -> Vec<TargetRow> {
         let short = |time, p, wins| row_of(time, vec![p], (wins, wins), hour());
         vec![
-            short("2026-01-07T08:00:00Z", 0.6, true),
-            short("2026-01-07T10:00:00Z", 0.6, false),
+            short("2026-01-07T08:00:00Z", 0.65, true),
+            short("2026-01-07T10:00:00Z", 0.55, false),
             short("2026-01-07T13:00:00Z", 0.55, false),
             short("2026-01-07T15:00:00Z", 0.65, true),
         ]
@@ -1529,7 +2073,8 @@ mod tests {
         *meta
     }
 
-    /// The meta's level line, calibrated on its slice of the 7th's shorts.
+    /// The meta's level line, calibrated on the 7th's shorts: their line clipped to 1.5, through
+    /// their means, `0.25 - 1.5 * 0.6`.
     const META_LINE: Line = Line {
         alpha: -0.65,
         beta: 1.5,
@@ -1557,9 +2102,9 @@ mod tests {
             trained.reached,
             Reached {
                 days: Some(days(2, 0)),
-                primary: Some(slices(2, 2, 1)),
-                out_of_fold: Some(slices(2, 2, 1)),
-                meta: Some(slices(2, 2, 1)),
+                primary: Some(counted(4, 3, 1)),
+                out_of_fold: Some(counted(5, 4, 1)),
+                meta: Some(counted(4, 3, 1)),
             }
         );
         assert_eq!(models.model_sets().unwrap(), [eighth]);
@@ -1569,7 +2114,7 @@ mod tests {
             [
                 &["mid_0"][..],
                 &PAYOFF,
-                &["picked_side", "level", "side_call"]
+                &["picked_side", "expected_r", "signed_side_call", "level"]
             ]
             .concat()
         );
@@ -1583,24 +2128,24 @@ mod tests {
             .iter()
             .map(|p| (&p.row, p.prediction))
             .collect();
-        let [(first, at_first), (second, at_second)] = probes[..] else {
-            panic!("{probes:?}");
-        };
-        let short_payoff = [1.3, 1.2, 0.08];
-        assert_eq!(
-            (first[0], &first[1..4], first[4], first[6], at_first),
-            (0.55, &short_payoff[..], -1.0, 0.0, 0.55)
-        );
-        close(first[5], 0.575);
-        assert_eq!(
-            (second[0], &second[1..4], second[4], second[6], at_second),
-            (0.65, &short_payoff[..], -1.0, 0.0, 0.65)
-        );
-        close(second[5], 0.725);
+        let short_payoff = [1.3, 1.2, 0.05, 0.08];
+        assert_eq!(probes.len(), 4, "{probes:?}");
+        for ((row, prediction), (mid, level)) in
+            probes
+                .into_iter()
+                .zip([(0.65, 0.945), (0.55, 0.795), (0.55, 0.795), (0.65, 0.945)])
+        {
+            assert_eq!(
+                (row[0], &row[1..5], row[5], row[7], prediction),
+                (mid, &short_payoff[..], -1.0, 0.0, mid)
+            );
+            close(row[6], level);
+            close(row[8], level);
+        }
         let model = LearnerConfig::Fake {}.load(&meta.model).unwrap();
         assert_eq!(
             model
-                .predict(&[f64::NAN, 1.3, 1.2, 0.08, -1.0, 0.6, 0.0])
+                .predict(&[f64::NAN, 1.3, 1.2, 0.05, 0.08, -1.0, 0.6, 0.0, 0.6])
                 .unwrap(),
             0.25
         );
@@ -1643,12 +2188,12 @@ mod tests {
         )
     }
 
-    const PAYOFF: [&str; 3] = ["take_profit_r", "stop_loss_r", "entry_cost"];
+    const PAYOFF: [&str; 4] = ["take_profit_r", "stop_loss_r", "spread_r", "commission_r"];
 
-    /// The rows of each of the primary's sides: `mid_0` at a probe of the calibration slice, then
-    /// `with`, then the side's payoff features.
+    /// The rows of each of the primary's sides: `mid_0` of each row of its window, then `with`,
+    /// then the side's payoff features.
     fn side_probes(side: Side, with: &[f64]) -> Vec<Vec<f64>> {
-        [0.55, 0.65]
+        [0.65, 0.55, 0.55, 0.65]
             .map(|mid| [&[mid][..], with, bracket_payoff().of(side)].concat())
             .to_vec()
     }
@@ -1681,16 +2226,24 @@ mod tests {
             [
                 &["mid_0", "mid_1"][..],
                 &PAYOFF,
-                &["picked_side", "level", "side_call"]
+                &["picked_side", "expected_r", "signed_side_call", "level"]
             ]
             .concat()
         );
         let probes: Vec<[f64; 3]> = probe_rows(&meta)
             .iter()
-            .map(|row| [row[0], row[1], row[5]])
+            .map(|row| [row[0], row[1], row[6]])
             .collect();
-        assert_eq!(probes, [[0.55, 9.0, -1.0], [0.65, 9.0, -1.0]]);
-        assert!(probe_rows(&meta).iter().all(|row| row.len() == 8));
+        assert_eq!(
+            probes,
+            [
+                [0.65, 9.0, -1.0],
+                [0.55, 9.0, -1.0],
+                [0.55, 9.0, -1.0],
+                [0.65, 9.0, -1.0]
+            ]
+        );
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 10));
     }
 
     #[rstest]
@@ -1710,16 +2263,19 @@ mod tests {
             [
                 &["mid_0"][..],
                 &PAYOFF,
-                &["picked_side", "level", "side_call"]
+                &["picked_side", "expected_r", "signed_side_call", "level"]
             ]
             .concat()
         );
         let probes: Vec<[f64; 2]> = probe_rows(&meta)
             .iter()
-            .map(|row| [row[0], row[4]])
+            .map(|row| [row[0], row[5]])
             .collect();
-        assert_eq!(probes, [[0.55, -1.0], [0.65, -1.0]]);
-        assert!(probe_rows(&meta).iter().all(|row| row.len() == 7));
+        assert_eq!(
+            probes,
+            [[0.65, -1.0], [0.55, -1.0], [0.55, -1.0], [0.65, -1.0]]
+        );
+        assert!(probe_rows(&meta).iter().all(|row| row.len() == 9));
     }
 
     #[rstest]
@@ -1740,14 +2296,14 @@ mod tests {
         let model_set = models.read(at("2026-01-08T00:00:00Z")).unwrap();
 
         let calibration = primary_of(&model_set).1;
-        close(calibration.level.alpha, -0.65);
-        close(calibration.level.beta, 1.5);
-        assert_eq!(calibration.side_call, Some(0.0));
+        close(calibration.level.alpha, META_LINE.alpha);
+        close(calibration.level.beta, META_LINE.beta);
+        assert_eq!(calibration.side_call, NO_SIDE_CALL);
 
         for side in Side::BOTH {
             let stored = side_of(&model_set, side);
             let probes: Vec<f64> = stored.manifest.probes.iter().map(|p| p.row[0]).collect();
-            assert_eq!(probes, [0.55, 0.65], "{side:?}");
+            assert_eq!(probes, [0.65, 0.55, 0.55, 0.65], "{side:?}");
             assert_eq!(stored.manifest.out_of_fold, None, "{side:?}");
         }
         assert_eq!(
@@ -1823,11 +2379,13 @@ mod tests {
         );
     }
 
+    /// The primary as of the 8th holds 6 rows, 5 fitting each fold; the out-of-fold pair as of
+    /// the 7th holds 5, 4 fitting each fold.
     #[rstest]
-    fn an_out_of_fold_pairs_slice_of_fewer_rows_than_the_sides_minimum_fails_the_train_naming_it() {
+    fn an_out_of_fold_pairs_fold_of_fewer_rows_than_the_sides_minimum_fails_the_train_naming_it() {
         let dir = tempfile::tempdir().unwrap();
-        let mut three = day_meta();
-        three.levels.primary.min_rows = 3;
+        let mut five = day_meta();
+        five.levels.primary.min_horizons = 5;
         let short = |time, wins| row_of(time, vec![0.6], (wins, wins), hour());
         let mut rows = two_days();
         rows.extend([
@@ -1835,7 +2393,7 @@ mod tests {
             short("2026-01-07T14:00:00Z", false),
         ]);
 
-        let (models, trained, _) = at_the_eighth(dir.path(), three, rows);
+        let (models, trained, _) = at_the_eighth(dir.path(), five, rows);
 
         let Outcome::Failed(Failure::Error(why)) = &trained.outcome else {
             panic!("{trained:?}");
@@ -1844,9 +2402,9 @@ mod tests {
         for fact in [
             "out-of-fold pair",
             "2026-01-07T00:00:00Z",
-            "fit slice",
-            "2 rows",
-            "min_rows 3",
+            "fold 1 of 5",
+            "4 rows",
+            "min_horizons 5",
         ] {
             assert!(why.contains(fact), "{fact}: {why}");
         }
@@ -1854,7 +2412,7 @@ mod tests {
             trained.reached,
             Reached {
                 days: Some(days(2, 0)),
-                out_of_fold: Some(slices(2, 2, 3)),
+                out_of_fold: Some(counted(5, 4, 5)),
                 ..Reached::default()
             }
         );
@@ -1871,8 +2429,8 @@ mod tests {
         rows.into_iter()
             .map(|row| TargetRow {
                 payoff: PerSide {
-                    long: vec![0.07],
-                    short: vec![0.08],
+                    long: vec![0.05, 0.07],
+                    short: vec![0.05, 0.08],
                 },
                 outcomes: Outcomes {
                     long: at_its_time(row.outcomes.long),
@@ -1883,10 +2441,19 @@ mod tests {
             .collect()
     }
 
+    /// At a unit of 1 a side's R on the 6th is 3 or -2, the line of `mid_0` steeper than 1.5
+    /// whatever its shrinkage, so through the means `1 - 1.5 * 0.42`: each side expects 1.195R at
+    /// 0.55 and 1.345R at 0.65 on the 7th, the short picked alone from 1R.
     #[rstest]
     fn a_meta_model_on_a_time_only_target_learns_from_its_out_of_fold_pairs_trades() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = day_meta();
+        let mut config = with_margins(
+            day_meta(),
+            Margins {
+                long: Some(R::new(2.0)),
+                short: Some(R::new(1.0)),
+            },
+        );
         config.target.spec = Target::builder()
             .limit(SignedDuration::from_hours(1))
             .atr(crate::model::targets::DEFAULT_ATR)
@@ -1918,24 +2485,24 @@ mod tests {
 
         let meta = meta_of_the_eighth(&models);
         let probes: Vec<&Vec<f64>> = meta.manifest.probes.iter().map(|p| &p.row).collect();
-        let [first, second] = probes[..] else {
-            panic!("{probes:?}");
-        };
-        let long_payoff = [1.4, 1.1, 0.07];
-        assert_eq!(
-            (first[0], &first[1..4], first[4], first[6]),
-            (0.55, &long_payoff[..], 1.0, 0.0)
-        );
-        close(first[5], 0.575);
-        assert_eq!(
-            (second[0], &second[1..4], second[4], second[6]),
-            (0.65, &long_payoff[..], 1.0, 0.0)
-        );
-        close(second[5], 0.725);
+        let long_payoff = [1.4, 1.1, 0.05, 0.07];
+        assert_eq!(probes.len(), 4, "{probes:?}");
+        for (row, (mid, level)) in
+            probes
+                .into_iter()
+                .zip([(0.65, 0.945), (0.55, 0.795), (0.55, 0.795), (0.65, 0.945)])
+        {
+            assert_eq!(
+                (row[0], &row[1..5], row[5], row[7]),
+                (mid, &long_payoff[..], 1.0, 0.0)
+            );
+            close(row[6], level);
+            close(row[8], level);
+        }
     }
 
     #[rstest]
-    fn a_meta_prediction_on_its_calibration_slice_that_is_no_finite_number_fails_its_fit() {
+    fn a_metas_out_of_fold_prediction_that_is_no_finite_number_fails_its_fit() {
         let level = Fitting {
             label: Label::NetR(NetR {
                 margin: Margin::Single(R::new(0.5)),
@@ -1944,15 +2511,14 @@ mod tests {
             feature_names: features()
                 .level(Level::Meta)
                 .meta_names(&config().target.payoff_names()),
-            calibration: SignedDuration::from_hours(12),
-            min_rows: 1,
+            min_horizons: 1,
             learner: LearnerConfig::Fake {},
         };
         let example = |time, p| {
             Example::on(
                 &DatasetRow::of(&row_of(time, vec![p], (true, true), hour())),
                 Side::Short,
-                vec![p, 1.3, 1.2, 0.08, -1.0, 0.65, 0.0],
+                vec![p, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0, 0.65],
             )
         };
         let examples = vec![
@@ -1962,13 +2528,9 @@ mod tests {
         ];
 
         let err = level
-            .fit(
-                at("2026-01-08T00:00:00Z"),
-                at("2026-01-07T00:00:00Z"),
-                examples,
-                &mut None,
-            )
-            .unwrap_err();
+            .cross_fit(&[examples], &["meta"], &mut None)
+            .err()
+            .unwrap();
 
         let why = format!("{err:#}");
         assert!(

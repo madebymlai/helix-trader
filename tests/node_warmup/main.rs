@@ -2253,8 +2253,7 @@ mod model_handle {
                         }),
                     }))
                     .window(SignedDuration::from_hours(48))
-                    .calibration(SignedDuration::from_hours(12))
-                    .min_rows(1)
+                    .min_horizons(1)
                     .learner(LearnerConfig::Baseline {})
                     .build(),
                 meta: None,

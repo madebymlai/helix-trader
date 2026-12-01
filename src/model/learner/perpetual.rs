@@ -75,7 +75,7 @@ impl Learner for PerpetualConfig {
         booster.fit(
             &Matrix::new(&columns, rows.len(), width),
             set.labels(),
-            None,
+            Some(set.weights()),
             None,
         )?;
         booster.insert_metadata(WIDTH.to_string(), width.to_string());
@@ -183,6 +183,75 @@ mod tests {
             let predicted = model.predict(&[value]).unwrap();
             assert!((predicted - expected).abs() < 0.01, "{value}: {predicted}");
         }
+    }
+
+    /// One feature of one value leaves nothing to split on: the model predicts the weighted mean of
+    /// the labels, `(300 * 2 - 300 * 0.5) / (300 * 1.5) = 1` with the -1s weighing half, where the
+    /// unweighted mean is 0.5.
+    #[rstest]
+    #[case::unweighted(1.0, 0.5)]
+    #[case::the_losses_weighing_half(0.5, 1.0)]
+    fn a_set_of_one_value_predicts_the_weighted_mean_of_its_labels(
+        #[case] loss_weight: f64,
+        #[case] mean: f64,
+    ) {
+        let labels: Vec<f64> = (0..600)
+            .map(|i| if i % 2 == 0 { 2.0 } else { -1.0 })
+            .collect();
+        let weights = labels
+            .iter()
+            .map(|&label| if label > 0.0 { 1.0 } else { loss_weight })
+            .collect();
+        let set = TrainingSet::weighted(1, vec![0.5; 600], labels, weights).unwrap();
+
+        let model = LearnerConfig::Perpetual(config()).fit(&set).unwrap();
+
+        let predicted = model.predict(&[0.5]).unwrap();
+        assert!((predicted - mean).abs() < 1e-6, "{predicted}");
+    }
+
+    /// Pins that PerpetualBooster's budget stops boosting where it would whatever the scale of the
+    /// sample weights. In perpetual 3.0.0-rc.2, `fit_trees` averages the weighted squared loss over
+    /// the rows (`src/booster/core.rs:2370`), and each tree's target loss decrement is that
+    /// average times a factor of the budget (`base_target_loss_decrement`, `core.rs:1812`, through
+    /// `adaptive_target_loss_decrement`, `core.rs:1824`, called at `core.rs:2512`). A tree stops
+    /// growing once its own weighted loss decrement, averaged over the rows, passes that target
+    /// (`src/tree/core.rs:260`), so scaling every weight scales both sides alike.
+    ///
+    /// `PerpetualConfig::fit` relies on it: it passes the set's weights, the rows' uniqueness
+    /// (`model::spans`) not rescaled, as `sample_weight`, and rows overlapping 45 at a time, of
+    /// `1/45` each, are to be boosted as rows of weight 1 are, not stopped near their mean.
+    ///
+    /// 900 rows of `2 x - 3 y` and noise of ±1 hold 20 horizons. Their mean label is -0.5, and
+    /// their expected label is 1 at `(0.8, 0.2)` and -2 at `(0.2, 0.8)`. How near a fit comes to
+    /// those depends on the draws and the trees, so the model is held to past the midpoints, 0.25
+    /// and -1.25: boosted at least half way from the mean.
+    #[rstest]
+    #[case::at_the_default_budget(0.5)]
+    #[case::at_a_budget_of_1(1.0)]
+    fn drift_perpetual_boosts_rows_of_small_weights_past_their_mean(#[case] budget: f32) {
+        let mut rng = fastrand::Rng::with_seed(0x5eed);
+        let mut features = vec![];
+        let mut labels = vec![];
+
+        for _ in 0..900 {
+            let row = [rng.f64(), rng.f64(), rng.f64()];
+            labels.push(2.0f64.mul_add(row[0], -3.0 * row[1]) + 2.0 * (rng.f64() - 0.5));
+            features.extend(row);
+        }
+        let set = TrainingSet::weighted(3, features, labels, vec![1.0 / 45.0; 900]).unwrap();
+        let config = PerpetualConfig::builder()
+            .memory_limit(1.0)
+            .budget(budget)
+            .build();
+
+        let model = LearnerConfig::Perpetual(config).fit(&set).unwrap();
+
+        let (high, low) = (
+            model.predict(&[0.8, 0.2, 0.5]).unwrap(),
+            model.predict(&[0.2, 0.8, 0.5]).unwrap(),
+        );
+        assert!(high > 0.25 && low < -1.25, "{high}, {low}");
     }
 
     #[rstest]

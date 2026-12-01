@@ -233,8 +233,9 @@ impl Decision {
     /// last trade, else the last close. It is either a bracket with the target's exits on the
     /// instrument's ticks, or a market entry closed at the time limit (`strategy::orders`). One R
     /// is the stop's distance or, for a time-only target, the target's ATR. The trade has no
-    /// quantity: it is sized as it is sent. Its send tags the entry with `expected_r`
-    /// (`orders::entry_expected_r`), which a dataset run's trade lacks.
+    /// quantity: it is sized as it is sent. Its send tags the entry with the expected R of the
+    /// level that took it (`orders::entry_expected_r`), `meta_expected_r` with a meta, else
+    /// `expected_r`, which a dataset run's trade lacks.
     #[must_use]
     pub const fn trade(&self) -> Trade {
         self.trade
@@ -882,7 +883,7 @@ impl Deciding {
             trade: targets
                 .of(taken.side)
                 .trade(self.instrument_id, taken.side)
-                .expecting(taken.expected_r),
+                .expecting(taken.meta_expected_r.unwrap_or(taken.expected_r)),
         }))
     }
 }
@@ -1295,6 +1296,7 @@ mod tests {
                 None
             )
         );
+        assert_eq!(decision.trade(), unit_long().expecting(R::new(0.1)));
     }
 
     mod entry;
@@ -1647,6 +1649,22 @@ mod tests {
         hour_bar(
             "2026-10-22T12:00:00Z",
             ["0.70000", "0.70050", "0.69950", "0.70000"],
+        )
+    }
+
+    /// Returns the long of `config()`'s time-only target from the mid, 0.70000, once `started`.
+    /// Its one R is `unit_bar`'s ATR, the bar's range in f64, `0.70050 - 0.69950`, as a decimal: a
+    /// hair over 0.00100.
+    fn unit_long() -> Trade {
+        Trade::new(
+            InstrumentId::from(AUD),
+            OrderSide::Buy,
+            Price::from("0.70000"),
+            Decimal::try_from(0.700_50 - 0.699_50).unwrap(),
+            Exits {
+                bracket: None,
+                time_limit: Some(SignedDuration::from_hours(1)),
+            },
         )
     }
 
@@ -2407,6 +2425,8 @@ mod tests {
         .unwrap()
     }
 
+    /// The meta takes the long the primary expects 0.1R of, expecting 0.25R of it itself, and
+    /// tags its trade with its own expected R.
     #[rstest]
     fn a_meta_model_from_its_margin_takes_the_trade_of_the_side_picked() {
         let models = tempfile::tempdir().unwrap();
@@ -2433,6 +2453,7 @@ mod tests {
                 Some(R::new(0.25))
             )
         );
+        assert_eq!(decision.trade(), unit_long().expecting(R::new(0.25)));
     }
 
     #[rstest]

@@ -46,7 +46,6 @@ fn features() -> Rc<FeatureSet> {
 fn meta() -> LevelConfig {
     level(
         SignedDuration::from_hours(46),
-        SignedDuration::from_hours(6),
         NetR {
             margin: Margin::Single(R::new(f64::MIN)),
         },

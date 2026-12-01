@@ -405,8 +405,8 @@ fn settled(rows: &[TargetRow]) -> Vec<Settled> {
 
 /// Asserts that each row has the payoff features `long` and `short`, each within 1e-12.
 ///
-/// A bracket has the take profit's R, the stop's nominal loss and the entry cost, a time-only
-/// target the entry cost.
+/// A bracket has the take profit's R, the stop's nominal loss, the spread and the round trip's
+/// commission, a time-only target the spread and the commission.
 fn assert_payoff(rows: &[TargetRow], long: &[f64], short: &[f64]) {
     assert!(!rows.is_empty());
     for row in rows {
@@ -467,7 +467,8 @@ pub(crate) fn hand_worked_quotes() -> Vec<QuoteTick> {
 }
 
 /// A long enters at the ask, 4000.20, and a short at the bid, 4000.00. The payoff features are over
-/// 3 USD: a take profit nets 2.90 - 0.24, a stop loses 3.10 + 0.24, an entry costs 0.20 + 0.12.
+/// 3 USD: a take profit nets 2.90 - 0.24, a stop loses 3.10 + 0.24, the spread is 0.20 and the
+/// round trip's commission at the ask and the bid 0.12 + 0.12.
 #[rstest]
 fn targets_on_quotes_are_the_outcomes_worked_out_by_hand() {
     let (from, to) = (ic::at("08:00:00"), ic::at("13:00:00"));
@@ -515,7 +516,7 @@ fn targets_on_quotes_are_the_outcomes_worked_out_by_hand() {
     ];
     let record = record.borrow();
     assert_eq!(settled(&record.rows), expected);
-    let side = [2.66 / 3.0, 3.34 / 3.0, 0.32 / 3.0];
+    let side = [2.66 / 3.0, 3.34 / 3.0, 0.20 / 3.0, 0.24 / 3.0];
     assert_payoff(&record.rows, &side, &side);
     let take_profit = record.rows[1].outcomes.long;
     assert!((take_profit.pnl.as_f64() / take_profit.unit.as_f64() - side[0]).abs() < 1e-12);
@@ -597,7 +598,7 @@ fn a_backtest_and_a_dataset_run_charge_a_commission_per_quantity_alike() {
     ];
     assert_eq!(settled(&dataset.rows), expected);
     assert_eq!(settled(&backtest.rows), expected);
-    let side = [2.82 / 3.0, 3.18 / 3.0, 0.24 / 3.0];
+    let side = [2.82 / 3.0, 3.18 / 3.0, 0.20 / 3.0, 0.08 / 3.0];
     assert_payoff(&dataset.rows, &side, &side);
     assert_payoff(&backtest.rows, &side, &side);
 }
@@ -699,7 +700,8 @@ fn time_only_targets_on_quotes_are_the_outcomes_worked_out_by_hand() {
     let record = record.borrow();
     assert_eq!(settled(&record.rows), expected);
     for (row, unit) in record.rows.iter().zip([1.6, 2.4]) {
-        assert_payoff(std::slice::from_ref(row), &[0.32 / unit], &[0.32 / unit]);
+        let side = [0.20 / unit, 0.24 / unit];
+        assert_payoff(std::slice::from_ref(row), &side, &side);
     }
     assert!(record.filled[0].starts_with("D0-"), "{:?}", record.filled);
 }
@@ -1024,8 +1026,8 @@ fn targets_on_minute_bars_are_the_outcomes_worked_out_by_hand() {
     assert_eq!(settled(&record.rows), expected);
     assert_payoff(
         &record.rows,
-        &[-0.0005, 1.9995, 0.5],
-        &[0.0005, 2.0005, 0.5],
+        &[-0.0005, 1.9995, 0.0, 1.0],
+        &[0.0005, 2.0005, 0.0, 1.0],
     );
 
     // A take profit can lose net of fees, so its sign is the P&L's
@@ -1069,7 +1071,7 @@ fn time_only_targets_on_minute_bars_are_the_outcomes_worked_out_by_hand() {
     let record = record.borrow();
     assert_eq!(settled(&record.rows), expected);
 
-    assert_payoff(&record.rows, &[0.5 / 1.5], &[0.5 / 1.5]);
+    assert_payoff(&record.rows, &[0.0, 1.0 / 1.5], &[0.0, 1.0 / 1.5]);
     assert_eq!(
         record.fills.first(),
         Some(&UnixNanos::from(ic::at("10:00:00.010")))
@@ -1321,8 +1323,8 @@ fn targets_an_atr_of_cadence_bars_of_trades_away_are_the_outcomes_worked_out_by_
 
     assert_payoff(
         &record.rows,
-        &[0.09945 / 0.825, 1.8245875 / 0.825, 0.5 / 0.825],
-        &[0.10055 / 0.825, 1.8254125 / 0.825, 0.5 / 0.825],
+        &[0.09945 / 0.825, 1.8245875 / 0.825, 0.0, 1.0 / 0.825],
+        &[0.10055 / 0.825, 1.8254125 / 0.825, 0.0, 1.0 / 0.825],
     );
 
     assert_eq!(

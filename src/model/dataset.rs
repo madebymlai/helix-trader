@@ -101,7 +101,7 @@ use crate::{
 /// that code makes something else of the same data and config, a Nautilus pin bump included. The
 /// golden rows (`tests/backtest/backtest_golden_rows.rs`) fail on a change of their rows made
 /// without a bump. A change that reaches none of them is bumped all the same.
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 const FEATURE_NAMES: &str = "feature_names";
 
@@ -864,8 +864,8 @@ mod tests {
 
     fn payoff() -> PerSide<Vec<f64>> {
         PerSide {
-            long: vec![1.4, 1.1, 0.07],
-            short: vec![1.3, 1.2, 0.08],
+            long: vec![1.4, 1.1, 0.05, 0.07],
+            short: vec![1.3, 1.2, 0.05, 0.08],
         }
     }
 
@@ -1006,10 +1006,10 @@ mod tests {
                 .side_rows(&row.features, row.payoffs()),
             PerSide {
                 long: SideRow {
-                    features: vec![4000.5, -2.0, 1.4, 1.1, 0.07],
+                    features: vec![4000.5, -2.0, 1.4, 1.1, 0.05, 0.07],
                 },
                 short: SideRow {
-                    features: vec![4000.5, -2.0, 1.3, 1.2, 0.08],
+                    features: vec![4000.5, -2.0, 1.3, 1.2, 0.05, 0.08],
                 },
             }
         );
@@ -1384,7 +1384,7 @@ mod tests {
         assert_eq!(manifest.feature_names, ["mid_0", "mid_1"]);
         assert_eq!(
             manifest.payoff_names,
-            ["take_profit_r", "stop_loss_r", "entry_cost"]
+            ["take_profit_r", "stop_loss_r", "spread_r", "commission_r"]
         );
         assert_eq!(manifest.target, target());
         assert_eq!(manifest.fingerprint, dataset.fingerprint().to_string());
@@ -1421,7 +1421,7 @@ mod tests {
 
         assert_eq!(
             dataset.identifier(),
-            "DATASET-001-8db342681da30e16e4f6c67149411f4dae3998d1adb42667b9ae8c0d32f3079e"
+            "DATASET-001-033388dee8de83de6d2c774d7ab9144ce041af077d2f59a3f9dbcc7167e5abf2"
         );
     }
 

@@ -18,7 +18,7 @@
 //!
 //! The key covers the store `VERSION`, the retrain interval, and each level's training settings, or
 //! none for a strategy without a meta: its label with its rule and settings (the primary's margins
-//! decide the meta's rows), learner, window, calibration and fewest rows.
+//! decide the meta's rows), learner, window and fewest rows.
 //!
 //! Backtest and live read the same list.
 //!
@@ -99,7 +99,7 @@ static PUBLISHES: AtomicU64 = AtomicU64::new(0);
 ///
 /// It is keyed with the model set key (`model_set_directory`). Bump it by hand when they change,
 /// which keys every store anew and trains every model again.
-const VERSION: u32 = 14;
+const VERSION: u32 = 15;
 
 /// A strategy's published model sets, keyed by its dataset's fingerprint and its model set key.
 #[derive(Debug, Clone)]
@@ -202,10 +202,10 @@ pub struct ModelManifest {
     /// The time that the out-of-fold pair was fitted as of. A meta learned from its picks. None for
     /// a side model.
     pub out_of_fold: Option<Timestamp>,
-    /// The constant model that its scores are read beside. It is the training mean of R on the rows
-    /// the model was fitted and calibrated on.
+    /// The constant model that its scores are read beside. It is the uniqueness-weighted training
+    /// mean of R on the rows of the model's window, which it was fitted on.
     pub baseline: f64,
-    /// Rows of the model's calibration slice, with the predictions made on them before any
+    /// Rows spread across the model's window, with the predictions it made on them before any
     /// calibration.
     pub probes: Vec<Probe>,
 }
@@ -981,13 +981,12 @@ fn level_settings(level: Level, config: Option<&LevelConfig>) -> anyhow::Result<
         return Ok(format!("no {}", level.name()));
     };
     Ok(format!(
-        "{} label {} learner {} window {} calibration {} min_rows {}",
+        "{} label {} learner {} window {} min_horizons {}",
         level.name(),
         label_text(config.label),
         serde_json::to_string(&config.learner)?,
         config.window.as_nanos(),
-        config.calibration.as_nanos(),
-        config.min_rows
+        config.min_horizons
     ))
 }
 
@@ -1143,6 +1142,7 @@ mod tests {
     use crate::{
         backtest::Commission,
         model::{
+            calibration::CenteredSlope,
             dataset::DatasetVenue,
             decide::DecisionRule,
             features::{FeatureSet, testing::last_mid},
@@ -1186,8 +1186,7 @@ mod tests {
                         }),
                     }))
                     .window(SignedDuration::from_hours(48))
-                    .calibration(SignedDuration::from_hours(12))
-                    .min_rows(30)
+                    .min_horizons(30)
                     .learner(LearnerConfig::Fake {})
                     .build(),
                 meta: None,
@@ -1201,8 +1200,7 @@ mod tests {
                 margin: Margin::Single(R::new(0.55)),
             }))
             .window(SignedDuration::from_hours(48))
-            .calibration(SignedDuration::from_hours(12))
-            .min_rows(20)
+            .min_horizons(20)
             .learner(LearnerConfig::Fake {})
             .build()
     }
@@ -1257,7 +1255,10 @@ mod tests {
             alpha: 0.1,
             beta: 0.5,
         },
-        side_call: Some(1.5),
+        side_call: Some(CenteredSlope {
+            center: 0.1,
+            beta: 1.5,
+        }),
     };
 
     /// A fake model of `side`, or a meta model if `side` is none, probed on `rows`.
@@ -1586,13 +1587,10 @@ mod tests {
     }))]
     #[case::never_retrained(changed(with_meta(), |config| config.retrain = Retrain::Never))]
     #[case::another_window(primary_changed(|primary| primary.window = SignedDuration::from_hours(72)))]
-    #[case::another_calibration(primary_changed(|primary| {
-        primary.calibration = SignedDuration::from_hours(6);
-    }))]
     #[case::another_target(changed(with_meta(), |config| {
         config.target.spec.limit = SignedDuration::from_mins(30);
     }))]
-    #[case::more_rows(primary_changed(|primary| primary.min_rows = 50))]
+    #[case::more_horizons(primary_changed(|primary| primary.min_horizons = 50))]
     #[case::another_long_margin(margins_changed(|margins| margins.long = Some(R::new(0.75))))]
     #[case::another_short_margin(margins_changed(|margins| margins.short = Some(R::new(0.75))))]
     #[case::no_short(margins_changed(|margins| margins.short = None))]
@@ -1603,11 +1601,8 @@ mod tests {
     #[case::no_meta(config())]
     #[case::another_meta_learner(meta_changed(|meta| meta.learner = LearnerConfig::Baseline {}))]
     #[case::another_meta_window(meta_changed(|meta| meta.window = SignedDuration::from_hours(72)))]
-    #[case::another_meta_calibration(meta_changed(|meta| {
-        meta.calibration = SignedDuration::from_hours(6);
-    }))]
     #[case::another_meta_margin(meta_changed(|meta| meta.label = Label::NetR(NetR { margin: Margin::Single(R::new(0.6)) })))]
-    #[case::more_meta_rows(meta_changed(|meta| meta.min_rows = 30))]
+    #[case::more_meta_horizons(meta_changed(|meta| meta.min_horizons = 30))]
     fn any_other_setting_of_a_level_lists_none_of_the_model_sets(#[case] other: ModelConfig) {
         let dir = tempfile::tempdir().unwrap();
         models(dir.path(), &with_meta())
@@ -1646,11 +1641,11 @@ mod tests {
     #[rstest]
     #[case::without_a_meta(
         config(),
-        "6e1bd1795e583f40e8cd037f33c6e869c6c8aeba53533f298fe93386183d6e9d"
+        "719aa244b1121d8c6895466187b126b35aba0f54bce36a8877b84393caae7fb7"
     )]
     #[case::with_a_meta(
         with_meta(),
-        "b505fa16e8409338ba773eb56bffc07adaa740d0d09398776a1eb0c355dd9b87"
+        "26c7a5b912d61d34f7ab813c3651776a4e18f3e26546870b8a03bd8170f7af81"
     )]
     fn a_fixed_strategys_model_sets_keep_their_directory(
         #[case] config: ModelConfig,
@@ -1660,7 +1655,7 @@ mod tests {
             models(Path::new("models"), &config).directory(),
             Path::new(
                 "models/STORE-001/\
-                 806e129d8588d2b4f37dfeb3d11d833efdaa28f206feaef5881d07a7ceb47465"
+                 2ad911630951b06e2d09fceec24280f2907e0f247661e0ce12582e39d7b2f460"
             )
             .join(key)
         );
@@ -1726,7 +1721,7 @@ mod tests {
         for stored in sides_of(&mut published) {
             stored.manifest.fingerprint.clone_from(&fingerprint);
             stored.manifest.feature_names.clone_from(&names);
-            let set = TrainingSet::new(2, vec![0.2, 0.0], vec![0.0]).unwrap();
+            let set = TrainingSet::new(3, vec![0.2, 0.0, 0.0], vec![0.0]).unwrap();
             stored.model = LearnerConfig::Fake {}.fit(&set).unwrap().save().unwrap();
         }
         models.publish(&published).unwrap();
@@ -1740,19 +1735,19 @@ mod tests {
         let expected = pair
             .expect(&PerSide {
                 long: SideRow {
-                    features: vec![0.4, 0.02],
+                    features: vec![0.4, 0.01, 0.02],
                 },
                 short: SideRow {
-                    features: vec![0.1, 0.02],
+                    features: vec![0.1, 0.01, 0.02],
                 },
             })
             .unwrap();
 
         for (actual, by_hand) in [
             (expected.level, 0.225),
-            (expected.side_call, 0.45),
-            (expected.of(Side::Long), 0.45),
-            (expected.of(Side::Short), 0.0),
+            (expected.side_call, 0.3),
+            (expected.of(Side::Long), 0.375),
+            (expected.of(Side::Short), 0.075),
         ] {
             assert!((actual - by_hand).abs() < 1e-12, "{expected:?}");
         }

@@ -100,17 +100,17 @@ dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
 # and the other keys of this table, would take or leave each side picked.
 [model.primary]
 label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
-# Fitted on the last 30 days, the last 10 the calibration slice, which the
-# models are calibrated on and not fitted on.
+# Fitted on the last 30 days, and calibrated out of fold over them: each of
+# 5 folds of the window's decisions is predicted by models fitted on the
+# others.
 window = "720h"
-calibration = "240h"
-# A train fails, publishing nothing, if its fit slice or its calibration
-# slice holds fewer than 100 rows: the calibration's 10 days hold 6 weekdays
-# at the fewest, 138 hourly decisions of gold's 23 hours a day.
-min_rows = 100
-# LightGBM, its trees of up to 31 leaves of 20 rows at least, over 100
-# rounds at a rate of 0.1: each side's model is fitted on the window less
-# the calibration slice, 20 days of which 14 or 15 are weekdays, 320 to 345
-# hourly decisions, too few for the learner's default leaves of 200 rows to
-# split.
-learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.1, num_leaves = 31, min_data_in_leaf = 20 }
+# A train fails, publishing nothing, if a fold's models are fitted on fewer
+# than 100 independent horizons: a fold's are fitted on four fifths of the
+# window, 24 days of which 16 are weekdays at the fewest, 368 hourly
+# decisions of gold's 23 hours a day (disjoint at the 45-minute limit).
+min_horizons = 100
+# LightGBM, its trees of up to 31 leaves weighing at least 20.0 horizons
+# (and the default 20 raw rows) over 100 rounds at a rate of 0.1: a fold's
+# 368 hourly horizons at the fewest are too few for the learner's default
+# min_sum_hessian_in_leaf of 200.0 to split.
+learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.1, num_leaves = 31, min_sum_hessian_in_leaf = 20.0 }

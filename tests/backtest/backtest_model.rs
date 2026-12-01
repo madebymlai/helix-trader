@@ -42,6 +42,10 @@ use crate::{
     },
 };
 
+/// The last hours before a train time that a hand-fitted model is not fitted on, but probed and
+/// traded on from their start.
+const HELD_OUT: SignedDuration = SignedDuration::from_hours(12);
+
 fn publish(models: &Path, config: &ModelConfig, valid_from: Timestamp, model: StoredModel) {
     blueprint(features(), config.clone())
         .model_store(models)
@@ -127,7 +131,7 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
     let learner = LearnerConfig::LightGbm(
         LightGbmConfig::builder()
             .num_iterations(20)
-            .min_data_in_leaf(20)
+            .min_sum_hessian_in_leaf(20.0)
             .build(),
     );
     let mut config = with_margins(
@@ -140,7 +144,7 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
     config.levels.primary.learner = learner.clone();
     config.levels.primary.window = SignedDuration::from_hours(72);
     let primary = &config.levels.primary;
-    let holdout = t - primary.calibration;
+    let holdout = t - HELD_OUT;
     let rows = std::thread::scope(|scope| {
         scope
             .spawn(|| replay_of(&catalog, features(), &config, t - primary.window, t).unwrap())
@@ -155,7 +159,7 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
     let primary = features().level(Level::Primary);
     let long = |row: &DatasetRow| row.side(Side::Long, &primary).features;
     let set = TrainingSet::new(
-        4,
+        5,
         fitted.iter().flat_map(long).collect(),
         fitted
             .iter()
@@ -218,7 +222,7 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     let learner = LearnerConfig::LightGbm(
         LightGbmConfig::builder()
             .num_iterations(20)
-            .min_data_in_leaf(20)
+            .min_sum_hessian_in_leaf(20.0)
             .build(),
     );
     // Every decision a long, to record its prediction
@@ -232,7 +236,7 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     config.levels.primary.learner = learner.clone();
     config.levels.primary.window = SignedDuration::from_hours(72);
     let primary = &config.levels.primary;
-    let holdout = t - primary.calibration;
+    let holdout = t - HELD_OUT;
     let rows: Vec<DatasetRow> = std::thread::scope(|scope| {
         scope
             .spawn(|| replay_of(&catalog, features(), &config, t - primary.window, t).unwrap())
@@ -243,7 +247,8 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     .map(DatasetRow::of)
     .collect();
 
-    // A long's row: the mid, then its take profit's R, its stop's nominal loss and its entry cost
+    // A long's row: the mid, then its take profit's R, its stop's nominal loss, its spread and its
+    // commission
     let long_rows: Vec<Vec<f64>> = rows
         .iter()
         .map(|row| {
@@ -255,10 +260,10 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     take_profits.sort_by(f64::total_cmp);
     let median = take_profits[take_profits.len() / 2];
     let set = TrainingSet::new(
-        4,
+        5,
         long_rows
             .iter()
-            .flat_map(|row| [0.0, row[1], row[2], row[3]])
+            .flat_map(|row| [0.0, row[1], row[2], row[3], row[4]])
             .collect(),
         long_rows
             .iter()

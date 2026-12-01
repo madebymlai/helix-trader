@@ -178,9 +178,8 @@ fn model_config() -> String {
 
         [model.primary]
         window = "46h"
-        calibration = "12h"
         label = {{ net_r = {{ margin = {{ long = "0R", short = "0R" }} }} }}
-        min_rows = 1
+        min_horizons = 1
         learner = {{ kind = "fake" }}
         "#,
         gold = glbx::INSTRUMENT_ID,

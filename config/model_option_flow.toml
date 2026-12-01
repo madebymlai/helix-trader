@@ -58,13 +58,12 @@ risk = "0.5%"
 decision = { every = "1h" }
 target = { bracket = { take_profit = { atr = 2.0 }, stop = { atr = 1.0 }, atr = { period = 14, ma_type = "WILDER" } }, limit = "45m" }
 # LSE stores CME options' trades from mid-2025 only, so the models are
-# retrained weekly on the last 120 days, the last 30 the calibration slice.
+# retrained weekly on the last 120 days, calibrated out of fold over them.
 retrain = "168h"
 dataset = { commission = { rate = "0.00003" }, balance = "100000 USD" }
 
 [model.primary]
 label = { net_r = { margin = { long = "0.03R", short = "0.03R" } } }
 window = "2880h"
-calibration = "720h"
-min_rows = 20
-learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.05, num_leaves = 4, min_data_in_leaf = 20 }
+min_horizons = 20
+learner = { kind = "lightgbm", num_iterations = 100, learning_rate = 0.05, num_leaves = 4, min_sum_hessian_in_leaf = 20.0 }

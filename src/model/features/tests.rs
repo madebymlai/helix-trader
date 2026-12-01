@@ -23,12 +23,13 @@ use rust_decimal::Decimal;
 use super::{testing::BOOK, *};
 use crate::{
     model::{
+        calibration::Expected,
         config,
         decide::DecisionRule,
         targets::{BracketSpec, Distance, Target, TargetConfig},
     },
     option_series::OptionSeries,
-    strategy::{AtrArgs, EmaArgs, Series, requirements::DataRequirements},
+    strategy::{AtrArgs, EmaArgs, Series, requirements::DataRequirements, risk::R},
 };
 
 const AUD: &str = "AUD/USD.SIM";
@@ -1860,41 +1861,65 @@ fn a_side_models_row_is_its_levels_features_then_its_sides_payoff() {
     );
 }
 
-/// A bracket's payoff is its take-profit and stop in R and its entry cost, a time-only target's its
-/// entry cost alone.
+/// A bracket's payoff is its take-profit and stop in R, its spread and its commission, a time-only
+/// target's its spread and its commission.
 #[rstest]
-#[case::a_bracket(
-    &["take_profit_r", "stop_loss_r", "entry_cost"],
-    &[1.5, 2.0, 0.125],
-)]
-#[case::a_time_only_target(&["entry_cost"], &[0.125])]
-fn a_filtering_metas_row_is_its_levels_features_then_the_picked_sides_payoff_then_the_picked_features(
+#[case::a_bracket(&["take_profit_r", "stop_loss_r", "spread_r", "commission_r"])]
+#[case::a_time_only_target(&["spread_r", "commission_r"])]
+fn a_filtering_metas_names_are_its_levels_features_then_the_payoffs_then_the_picked_features(
     #[case] payoff_names: &[&str],
-    #[case] payoff: &[f64],
 ) {
     let meta = by_level().level(config::Level::Meta);
-    let expected = Expected {
-        level: 0.25,
-        side_call: -0.5,
-    };
     let payoff_names: Vec<String> = payoff_names.iter().map(ToString::to_string).collect();
 
+    let names = meta.meta_names(&payoff_names);
+
     assert_eq!(
-        meta.meta_names(&payoff_names),
+        names,
         [
             &[
                 "QuoteTick of AUD/USD.SIM:last",
                 "QuoteTick of GBP/USD.SIM:last"
             ][..],
             &payoff_names.iter().map(String::as_str).collect::<Vec<_>>(),
-            &["picked_side", "level", "side_call"],
+            &["picked_side", "expected_r", "signed_side_call", "level"],
         ]
         .concat()
     );
-    assert_eq!(
-        meta.meta_row(&[0.7, 0.9, 1.1], payoff, OrderSide::Sell, expected),
-        [&[0.7, 0.9][..], payoff, &[-1.0, 0.25, -0.5]].concat()
-    );
+}
+
+/// A pick of level `C' = 0.25`. Two-sided, the side call is `D' = 0.5` towards the long, or
+/// `-0.5` towards the short, and the side picked expects `0.25 + 0.5 / 2 = 0.5`; one-sided, `D' =
+/// 0` and it expects `C'`.
+#[rstest]
+#[case::a_long(Side::Long, 0.5, 0.5, &[1.5, 2.0, 0.125, 0.25], &[1.0, 0.5, 0.5, 0.25])]
+#[case::a_short(Side::Short, -0.5, 0.5, &[1.25, 2.5, 0.125, 0.5], &[-1.0, 0.5, 0.5, 0.25])]
+#[case::a_one_sided_long(Side::Long, 0.0, 0.25, &[1.5, 2.0, 0.125, 0.25], &[1.0, 0.25, 0.0, 0.25])]
+#[case::a_one_sided_short(Side::Short, 0.0, 0.25, &[1.25, 2.5, 0.125, 0.5], &[-1.0, 0.25, 0.0, 0.25])]
+fn a_filtering_metas_row_is_its_features_the_picked_sides_payoff_and_its_signed_expectations(
+    #[case] side: Side,
+    #[case] side_call: f64,
+    #[case] expected_r: f64,
+    #[case] payoff: &[f64],
+    #[case] picked_values: &[f64],
+) {
+    let meta = by_level().level(config::Level::Meta);
+    let picked = Picked {
+        side,
+        expected_r: R::new(expected_r),
+        expected: Expected {
+            level: 0.25,
+            side_call,
+        },
+    };
+    let payoffs = PerSide {
+        long: &[1.5, 2.0, 0.125, 0.25][..],
+        short: &[1.25, 2.5, 0.125, 0.5][..],
+    };
+
+    let row = meta.meta_row(&[0.7, 0.9, 1.1], payoffs, picked);
+
+    assert_eq!(row, [&[0.7, 0.9][..], payoff, picked_values].concat());
 }
 
 #[rstest]

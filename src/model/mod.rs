@@ -9,14 +9,16 @@
 //! - `dataset`: the settled rows of a strategy, stored by day in the catalog. Its coverage is the
 //!   cache of the days built.
 //! - `learner`: the model port.
+//! - `spans`: how much the trade horizons of rows overlap, giving each row's uniqueness for
+//!   weighted fits and the Gram overlap kernel for calibration.
 //! - `calibration`: maps a pair's predictions of R to each side's expected R, and a meta's
 //!   predictions to its expected R.
 //! - `payoff`: the side a decision trades, picked by its expected R.
 //! - `config`: the model section of a strategy's config.
 //! - `blueprint`: what the config alone determines about the model, validated.
-//! - `train`: fits a model for each side on a window of the dataset less the calibration slice.
-//!   Calibrates the models together on that slice, and publishes them with the meta's model as one
-//!   model set in the `store`. It judges none of their figures.
+//! - `train`: fits a model for each side on a window of the dataset. Calibrates the models
+//!   together on their out-of-fold predictions of the window, and publishes them with the meta's
+//!   model as one model set in the `store`. It judges none of their figures.
 //! - `earnings` and `score`: what a decision took and earned on rows, and how its expected R met
 //!   the R realized.
 //! - `deciding`: the side picked among the models valid at a time, and the meta's margin.
@@ -51,6 +53,7 @@ pub mod payoff;
 pub mod report;
 pub mod schedule;
 pub mod score;
+pub mod spans;
 pub mod store;
 pub mod targets;
 pub mod train;
@@ -423,9 +426,8 @@ mod tests {
 
             [model.primary]
             window = "48h"
-            calibration = "12h"
             label = {{ net_r = {{ margin = {{ long = "0.5R", short = "0.5R" }} }} }}
-            min_rows = 30
+            min_horizons = 30
             learner = {{ kind = "baseline" }}
             "#,
             features.join(", "),

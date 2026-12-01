@@ -82,8 +82,8 @@
 //! - A side model reads them, then its side's payoff features (`LevelFeatures::side_names`,
 //!   `LevelFeatures::side_row`).
 //! - A filtering meta model reads them, then the picked side's payoff features, then the side
-//!   picked and the decision's level and side call (`LevelFeatures::meta_names`,
-//!   `LevelFeatures::meta_row`).
+//!   picked, its expected R, the side call signed by it and the decision's level
+//!   (`LevelFeatures::meta_names`, `LevelFeatures::meta_row`).
 //!
 //! The set does not know the model's levels. The blueprint refuses a feature of the meta alone in
 //! a model with no meta (`only`, `blueprint::ModelBlueprint::new`). The event filter has no level:
@@ -152,16 +152,14 @@ use nautilus_model::{
         Bar, BarType, CustomData, DataType, NautilusDataType, OrderBookDeltas, OrderBookDepth,
         QuoteTick, TradeTick,
     },
-    enums::OrderSide,
     identifiers::InstrumentId,
 };
 use sha2::{Digest, Sha256};
 
 use super::{
-    calibration::Expected,
     config::Level,
-    deciding::SideRow,
-    targets::{BracketWidth, PerSide},
+    deciding::{Picked, SideRow},
+    targets::{BracketWidth, PerSide, Side},
 };
 use crate::{
     option_series::{OptionSeries, Rotation, SetChange},
@@ -181,12 +179,32 @@ pub use event_times::EventTimes;
 pub use last_value::{LastValue, LastValueArgs, ReadCustom};
 pub use tick_rule::TickRule;
 
-/// The names of the last values of a filtering meta model's rows.
-pub const PICKED_FEATURES: [&str; 3] = ["picked_side", "level", "side_call"];
+/// The names of the last values of a filtering meta model's rows (`picked_values`).
+pub const PICKED_FEATURES: [&str; 4] = ["picked_side", "expected_r", "signed_side_call", "level"];
 
-fn picked_values(side: OrderSide, expected: Expected) -> [f64; 3] {
-    let side = if side == OrderSide::Buy { 1.0 } else { -1.0 };
-    [side, expected.level, expected.side_call]
+/// The values of `PICKED_FEATURES` for `picked`, of side `s`, 1 a buy and -1 a sell, level `C'`
+/// and side call `D'`: `s`, its expected R `C' + s D'/2`, `s D'` and `C'`.
+///
+/// `D'` is positive where the long is favored, so `s D'` is positive where the side picked is: a
+/// tree reads the conviction and the trade's expected R at a threshold each, where `D'` alone
+/// would need a split on the side first. A one-sided primary has `D' = 0`, so `s D' = 0` and the
+/// expected R is `C'`.
+fn picked_values(picked: Picked) -> [f64; 4] {
+    let side = match picked.side {
+        Side::Long => 1.0,
+        Side::Short => -1.0,
+    };
+    let Picked {
+        expected_r,
+        expected,
+        ..
+    } = picked;
+    [
+        side,
+        expected_r.as_f64(),
+        side * expected.side_call,
+        expected.level,
+    ]
 }
 
 /// The features one model level reads (`FeatureSet::level`): those of both levels and its own, in
@@ -249,21 +267,17 @@ impl LevelFeatures {
             .collect()
     }
 
-    /// A filtering meta model's row: its features of the decision's `features`, then the picked
-    /// side's `payoff` features, then the `side` picked (1 a buy, -1 a sell), then the level and
-    /// side call from `expected`.
+    /// A filtering meta model's row: its features of the decision's `features`, then the `picked`
+    /// side's features of each side's `payoffs`, then `PICKED_FEATURES` of `picked`.
+    ///
+    /// It is the one row of a meta, whether it decides, learns from the out-of-fold pair's picks
+    /// or is scored.
     #[must_use]
-    pub fn meta_row(
-        &self,
-        features: &[f64],
-        payoff: &[f64],
-        side: OrderSide,
-        expected: Expected,
-    ) -> Vec<f64> {
-        self.side_row(features, payoff)
+    pub fn meta_row(&self, features: &[f64], payoffs: PerSide<&[f64]>, picked: Picked) -> Vec<f64> {
+        self.side_row(features, payoffs.of(picked.side))
             .features
             .into_iter()
-            .chain(picked_values(side, expected))
+            .chain(picked_values(picked))
             .collect()
     }
 }
