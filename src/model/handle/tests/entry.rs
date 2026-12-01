@@ -52,7 +52,12 @@ fn only_an_open_position_of_the_strategy_on_its_traded_instrument_blocks_entry(
 ) {
     let models = tempfile::tempdir().unwrap();
     let (mut probe, _) = registered(at("2026-10-22T12:00:00Z"));
-    let handle = sides_handle(&probe, models.path(), &config(), (Some(6), None));
+    let handle = sides_handle(
+        &probe,
+        models.path(),
+        &config(),
+        Predicting::One(Side::Long, 6),
+    );
     started(&handle, &mut probe);
     holding_eurusd(&probe, None);
     let instrument = probe
@@ -91,7 +96,12 @@ fn only_a_working_order_of_the_strategy_on_its_traded_instrument_blocks_entry(
 ) {
     let models = tempfile::tempdir().unwrap();
     let (mut probe, _) = registered(at("2026-10-22T12:00:00Z"));
-    let handle = sides_handle(&probe, models.path(), &config(), (Some(6), None));
+    let handle = sides_handle(
+        &probe,
+        models.path(),
+        &config(),
+        Predicting::One(Side::Long, 6),
+    );
     started(&handle, &mut probe);
     let order = market(owner, instrument, closing);
     let cache = probe.cache_rc();

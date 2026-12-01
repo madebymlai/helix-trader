@@ -2153,7 +2153,7 @@ mod model_handle {
             features::FeatureSet,
             handle::{Decision, Mode, ModelHandle},
             learner::{LearnerConfig, TrainingSet},
-            targets::Side,
+            store::ModelRole,
         },
         strategy::{Declared, EmaArgs, IndicatorsConfig, Series, risk::R},
         venues::StreamLimits,
@@ -2304,13 +2304,13 @@ mod model_handle {
             blueprint.fingerprint().unwrap().to_string(),
             names,
             &config,
-            Some(Side::Long),
+            ModelRole::Long,
             &set,
         );
         blueprint
             .model_store(models)
             .unwrap()
-            .publish(&model_set(&config, Timestamp::UNIX_EPOCH, vec![long], None))
+            .publish(&model_set(Timestamp::UNIX_EPOCH, long, None))
             .unwrap();
     }
 

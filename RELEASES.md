@@ -27,19 +27,20 @@ Released on TBD (UTC).
 - Added shrinkage of each calibration slope by its t-statistic under a Horseshoe prior, its variance over the overlap of the rows' trades (`Spans`)
 - Added LightGBM `min_sum_hessian_in_leaf` (default `200.0`, counting leaf horizons) and restored `min_data_in_leaf` default to `20` (raw rows)
 - Added load-time and fit-time warnings when a LightGBM level cannot form two leaves and will fit a constant model
+- Added `LevelFeatures::pair_names` and `pair_row`: a two-sided primary's row of its features, then `mean_<p>` and `diff_<p>` of the sides' payoffs
 
 ### Breaking Changes
 
 - Changed `[model]` to share `decision`, `target`, `retrain` and `dataset`; move `window`, `min_horizons` (was `min_rows`) and `learner` to `[model.primary]`
 - Changed `[model.meta]` to take a `label`; write `margin = "0.2R"` as `label = { net_r = { margin = "0.2R" } }`
 - Changed `[model] margins` to the primary's label's `margin`; write `label = { net_r = { margin = { long = "0.5R" } } }` in `[model.primary]`
-- Changed the store version to 15 and a model set to a directory per level, `primary/` and `meta/`; train again
+- Changed the store version to 16 and a model set to a directory per level, `primary/` and `meta/`; train again
 - Changed `ModelConfig`, `StoredModelSet` and `ModelSet` to hold their levels in `Levels`, and replaced `MetaConfig` with `LevelConfig`; read each level there
 - Removed `MetaMargin`; a meta's margin is the `R` of its `label`'s `Margin::Single`, taken at `R::reached_by`
 - Renamed `Fits::sides`, `Reached::sides` and train's `Rows of the sides` to `primary`; match `Rows of the primary`
 - Changed the dataset version to 13, so every dataset and model store is keyed anew; build the datasets and train again
 - Replaced `side_names`, `side_row`, `meta_names` and `meta_row` with `LevelFeatures`'s; take a level's from `FeatureSet::level`
-- Changed `DecidingModels::decide` to take each side's payoff features and `DatasetRow::side` a level's features; read `DatasetRow::payoffs`
+- Changed `DecidingModels::decide` to take each side's payoff features; read `DatasetRow::payoffs`
 - Changed `ModelHandle::decide` to take the decision timer's `TimeEvent` and decide at its scheduled time; pass it the event `on_time_event` gets
 - Changed a model target ATR without `bar_interval` to be refused on a decision interval under one minute; set its `bar_interval`
 - Changed `Backtest` and `DataRequirements` to take `options` and `Series` to have `Options`; set `options: vec![]` where no option series is read
@@ -57,8 +58,13 @@ Released on TBD (UTC).
 - Changed LightGBM's `min_data_in_leaf` default to `20` (raw rows) and moved the `200.0` floor to `min_sum_hessian_in_leaf` (horizons); set it for short windows
 - Changed `PICKED_FEATURES` to `picked_side`, `expected_r`, `signed_side_call` and `level`; train again
 - Replaced the payoff feature `entry_cost` with `spread_r` and `commission_r`, the round trip's spread and commission; build the datasets and train again
-- Changed a pair's side call to a `CenteredSlope` and `Ksplit::fit` to take the rows' `Spans`; read `beta` and `center`, pass `Spans::new`
+- Changed `Ksplit`'s side call to a `CenteredSlope` and `apply` to take both predictions, dropping `fit`; read `beta` and `center`, fit each part by its `fit`
 - Changed `Reached` to hold `Rows` with `Slice` (rows and `Horizons`) and `min_horizons`, and `train` to report them; match the new lines
+- Changed a two-sided primary to a level model on `(Y_L + Y_S) / 2` and a side-call model on `Y_L - Y_S`, in `level.json` and `side_call.json`; train again
+- Changed `Pair` to an enum of `OneSide` and `Orthogonal`, as `StoredLevel` is, and `ModelManifest::side` to `role`; read `Pair::expect` and match `ModelRole`
+- Removed `SideRow` and `DatasetRow::side`; build a level's row by `LevelFeatures::side_row` or `pair_row` from `DatasetRow::payoffs`
+- Renamed `SideModel` to `ComponentModel`, removed `Pair::new` and `Pair::side`, and changed `StoredModel::load` to take its `ModelRole`; build a `Pair` variant
+- Changed `DecidingModels::pick_among` to take the primary's features and each side's payoffs; pass `DatasetRow::payoffs`
 
 ### Fixes
 
@@ -82,6 +88,7 @@ Released on TBD (UTC).
 - Changed the files vendored from `nautilus_engineering` to `6d56c40`: markdownlint-cli2 0.24.2 and two rustfmt options
 - Changed the Rust formatting check to `nautilus_engineering`'s `check-rust-formatting`, over whole files and module declaration order
 - Changed the gated option series fill test to count each contract once, beside the definition recording its window's day as asked
+- Added synthetic calibration scenarios at a cost drawn per decision and on 1R and 2R brackets, and the calibrated level's error against the true level
 
 ### Documentation Updates
 
@@ -90,6 +97,7 @@ Released on TBD (UTC).
 - Changed the README's quick-start commands to wrap over several lines, so they read without scrolling
 - Added to the LSE READMEs how Nautilus' `GreeksCalculator` takes a dividend yield for an option's cost of carry
 - Changed the model guide's warmup to state the closure rule alone, each example config working out its own warmup in a comment
+- Changed the model guide to describe a two-sided primary's level and side-call models, their payoff row, calibration, roles and files
 
 ---
 

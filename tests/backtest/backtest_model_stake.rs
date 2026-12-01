@@ -69,9 +69,8 @@ fn traded(config: &ModelConfig, models: &Path, account: Account) -> Record {
             .model_store(&models)
             .unwrap()
             .publish(&model_set(
-                &config,
                 from,
-                vec![baseline_of(&features(), &config, Side::Long, 8)],
+                baseline_of(&features(), &config, Side::Long, 8),
                 None,
             ))
             .unwrap();

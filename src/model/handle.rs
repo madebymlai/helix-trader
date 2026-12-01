@@ -18,9 +18,9 @@
 //! Then the mode decides what happens:
 //!
 //! - `Mode::Backtest`, `Mode::Live`: takes the latest model set valid at the decision
-//!   (`store::ModelSet`). Each side's model predicts its R on the side's row of its level
-//!   (`deciding::SideRow`). The pair calibrates the prediction (`calibration::Ksplit`) on the
-//!   target the decision sets (`targets::TargetSetter`). The handle returns the `Decision` of the
+//!   (`store::ModelSet`). The primary's pair predicts each side's calibrated R on its level's row
+//!   of the decision and the target the decision sets (`store::Pair::expect`,
+//!   `targets::TargetSetter`). The handle returns the `Decision` of the
 //!   side whose expected R clears its margin, the larger if both do (`payoff::pick`). It returns
 //!   one only while the strategy has no working order or open position on the traded instrument.
 //!   The handle sends no order and reads no equity. The strategy sends `Decision::trade` through
@@ -938,9 +938,9 @@ mod tests {
             config::{Label, Margin, Margins, ModelConfig, NetR},
             decide::FeatureRow,
             deciding::testing::{
-                AUD, GOLD, STRATEGY, at, baseline, blueprint_of, both_sides, config, features,
-                gold, meta, meta_baseline, model_set_of, model_store, r, requirements, store,
-                with_meta,
+                AUD, GOLD, Predicting, STRATEGY, at, baseline, blueprint_of, both_sides, config,
+                features, gold, meta, meta_baseline, model_set_of, model_store, r, requirements,
+                store, with_meta,
             },
             features::{
                 LastValueArgs, NoEvent, ReadCustom,
@@ -1160,7 +1160,7 @@ mod tests {
                 &features,
                 &config(),
                 "2026-10-22T00:00:00Z",
-                [(Side::Long, 8)],
+                Predicting::One(Side::Long, 8),
                 None,
             ))
             .unwrap();
@@ -1237,12 +1237,12 @@ mod tests {
         probe: &Decider,
         models: &Path,
         config: &ModelConfig,
-        sides: (Option<usize>, Option<usize>),
+        primary: Predicting,
     ) -> Rc<ModelHandle> {
         let mode = Mode::Backtest {
             models: models.to_path_buf(),
         };
-        sides_handle_in(&mode, probe, models, config, sides)
+        sides_handle_in(&mode, probe, models, config, primary)
     }
 
     fn sides_handle_in(
@@ -1250,18 +1250,15 @@ mod tests {
         probe: &Decider,
         models: &Path,
         config: &ModelConfig,
-        (long, short): (Option<usize>, Option<usize>),
+        primary: Predicting,
     ) -> Rc<ModelHandle> {
         let features = features();
-        let sides = [(Side::Long, long), (Side::Short, short)]
-            .into_iter()
-            .filter_map(|(side, tenths)| tenths.map(|tenths| (side, tenths)));
         model_store(models, &features, config)
             .publish(&model_set_of(
                 &features,
                 config,
                 "2026-10-22T00:00:00Z",
-                sides,
+                primary,
                 None,
             ))
             .unwrap();
@@ -1273,7 +1270,12 @@ mod tests {
     fn a_side_expected_to_clear_its_margin_is_a_decision_of_its_expected_r() {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
-        let handle = sides_handle(&probe, models.path(), &config(), (Some(6), None));
+        let handle = sides_handle(
+            &probe,
+            models.path(),
+            &config(),
+            Predicting::One(Side::Long, 6),
+        );
         started(&handle, &mut probe);
 
         let decision = decide_now(&handle, &mut probe).unwrap().unwrap();
@@ -1341,7 +1343,12 @@ mod tests {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
         holding_eurusd(&probe, Some(["1.24990", "1.25010"]));
-        let handle = sides_handle(&probe, models.path(), &in_euros(), (Some(6), None));
+        let handle = sides_handle(
+            &probe,
+            models.path(),
+            &in_euros(),
+            Predicting::One(Side::Long, 6),
+        );
         started(&handle, &mut probe);
 
         let decision = decide_now(&handle, &mut probe).unwrap();
@@ -1354,7 +1361,12 @@ mod tests {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
         holding_eurusd(&probe, None);
-        let handle = sides_handle(&probe, models.path(), &in_euros(), (Some(6), None));
+        let handle = sides_handle(
+            &probe,
+            models.path(),
+            &in_euros(),
+            Predicting::One(Side::Long, 6),
+        );
         started(&handle, &mut probe);
 
         let decision = decide_now(&handle, &mut probe).unwrap();
@@ -1375,7 +1387,12 @@ mod tests {
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
         let mut config = bracket_config(10);
         config.dataset.balance = Money::from("0.10 USD");
-        let handle = sides_handle(&probe, models.path(), &config, (Some(10), None));
+        let handle = sides_handle(
+            &probe,
+            models.path(),
+            &config,
+            Predicting::One(Side::Long, 10),
+        );
         handle.start(&mut probe).unwrap();
 
         let decision = decide_now(&handle, &mut probe).unwrap();
@@ -1423,7 +1440,12 @@ mod tests {
     fn a_bracket_trade_is_on_the_exits_and_the_limit_its_decision_sets() {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
-        let handle = sides_handle(&probe, models.path(), &bracket_config(10), (Some(10), None));
+        let handle = sides_handle(
+            &probe,
+            models.path(),
+            &bracket_config(10),
+            Predicting::One(Side::Long, 10),
+        );
         handle.start(&mut probe).unwrap();
 
         let decision = decide_now(&handle, &mut probe).unwrap().unwrap();
@@ -1463,7 +1485,12 @@ mod tests {
                 short: Some(R::new(0.3)),
             }),
         });
-        let handle = sides_handle(&probe, models.path(), &config, (Some(6), Some(10)));
+        // The long expects 0.1R and the short 0.5R
+        let primary = Predicting::Both {
+            level: 0.3,
+            side_call: -0.4,
+        };
+        let handle = sides_handle(&probe, models.path(), &config, primary);
         handle.start(&mut probe).unwrap();
 
         let decision = decide_now(&handle, &mut probe).unwrap().unwrap();
@@ -1531,7 +1558,12 @@ mod tests {
     fn a_side_expected_to_lose_on_a_half_tick_stop_does_not_clear_a_margin_of_nought() {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = on_a_half_tick(at("2026-10-22T12:00:00Z"));
-        let handle = sides_handle(&probe, models.path(), &half_tick_config(), (Some(2), None));
+        let handle = sides_handle(
+            &probe,
+            models.path(),
+            &half_tick_config(),
+            Predicting::One(Side::Long, 2),
+        );
 
         assert_eq!(decide_now(&handle, &mut probe).unwrap(), None);
     }
@@ -1542,7 +1574,12 @@ mod tests {
         let (mut probe, _clock) = on_a_half_tick(at("2026-10-22T12:00:00Z"));
         let mut config = half_tick_config();
         config.levels.primary.label = both_sides().levels.primary.label;
-        let handle = sides_handle(&probe, models.path(), &config, (Some(2), Some(8)));
+        // The long expects -0.3R and the short 0.3R
+        let primary = Predicting::Both {
+            level: 0.0,
+            side_call: -0.6,
+        };
+        let handle = sides_handle(&probe, models.path(), &config, primary);
 
         let decision = decide_now(&handle, &mut probe).unwrap().unwrap();
 
@@ -1575,7 +1612,12 @@ mod tests {
     fn a_time_only_trade_has_no_exits_its_one_r_its_atr_and_closes_at_its_limit() {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
-        let handle = sides_handle(&probe, models.path(), &config(), (Some(6), None));
+        let handle = sides_handle(
+            &probe,
+            models.path(),
+            &config(),
+            Predicting::One(Side::Long, 6),
+        );
         probe.warmup = Some(handle.warmup());
         handle.start(&mut probe).unwrap();
         hand_bar(
@@ -1727,7 +1769,7 @@ mod tests {
             &probe,
             models.path(),
             &atr_config(),
-            (Some(8), None),
+            Predicting::One(Side::Long, 8),
         );
         handle.start(&mut probe).unwrap();
         let rows = published();
@@ -1751,7 +1793,7 @@ mod tests {
                 &features,
                 &config(),
                 "2026-10-22T00:00:00Z",
-                [(Side::Long, 8)],
+                Predicting::One(Side::Long, 8),
                 None,
             ))
             .unwrap();
@@ -2225,7 +2267,7 @@ mod tests {
                 &features,
                 &config,
                 "2026-10-22T00:00:00Z",
-                [(Side::Long, 8)],
+                Predicting::One(Side::Long, 8),
                 None,
             ))
             .unwrap();
@@ -2411,7 +2453,7 @@ mod tests {
                 &features,
                 config,
                 "2026-10-22T00:00:00Z",
-                [(Side::Long, 6)],
+                Predicting::One(Side::Long, 6),
                 Some(meta_baseline(&features, config, meta_tenths)),
             ))
             .unwrap();
@@ -2568,7 +2610,7 @@ mod tests {
                 &features,
                 &config,
                 "2026-10-22T00:00:00Z",
-                [(Side::Long, 8)],
+                Predicting::One(Side::Long, 8),
                 None,
             ))
             .unwrap();

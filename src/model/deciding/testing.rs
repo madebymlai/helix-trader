@@ -23,7 +23,9 @@ use crate::{
         decide::DecisionRule,
         features::{FeatureSet, testing::last_mid},
         learner::{LearnerConfig, TrainingSet},
-        store::{ModelManifest, ModelStore, Probe, StoredLevel, StoredModel, StoredModelSet},
+        store::{
+            ModelManifest, ModelRole, ModelStore, Probe, StoredLevel, StoredModel, StoredModelSet,
+        },
         targets::{DEFAULT_ATR, Side, Target, TargetConfig},
     },
     strategy::{
@@ -74,29 +76,31 @@ pub(crate) fn r(tenths: usize) -> f64 {
     (tenths as f64 - 5.0) / 10.0
 }
 
-/// The pair calibration, up to rounding: `C' = C`, and `D' = D` for two sides.
-pub(crate) fn unchanged(config: &ModelConfig) -> Ksplit {
-    Ksplit {
-        level: Line {
-            alpha: 0.0,
-            beta: 1.0,
-        },
-        side_call: (margins_of(config).sides().count() == 2).then_some(CenteredSlope {
-            center: 0.0,
-            beta: 1.0,
-        }),
-    }
-}
+/// The level line that leaves a one-sided primary's prediction as it is, `E' = E`.
+pub(crate) const AS_PREDICTED: Line = Line {
+    alpha: 0.0,
+    beta: 1.0,
+};
 
-/// The margins of `config`'s primary.
-pub(crate) fn margins_of(config: &ModelConfig) -> Margins {
-    let Label::NetR(NetR {
-        margin: Margin::PerSide(margins),
-    }) = config.levels.primary.label
-    else {
-        panic!("{:?}", config.levels.primary.label);
-    };
-    margins
+/// The calibration that leaves a two-sided primary's predictions as they are, `C' = C` and
+/// `D' = D`.
+pub(crate) const UNCHANGED: Ksplit = Ksplit {
+    level: AS_PREDICTED,
+    side_call: CenteredSlope {
+        center: 0.0,
+        beta: 1.0,
+    },
+};
+
+/// What a fixture's primary predicts whatever the row, its calibration leaving it as it is.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Predicting {
+    /// One side's R, `r(tenths)`.
+    One(Side, usize),
+    /// Both sides': the level model's mean R `level` and the side-call model's long's R less the
+    /// short's `side_call`. The long expects `level + side_call / 2` and the short
+    /// `level - side_call / 2`.
+    Both { level: f64, side_call: f64 },
 }
 
 /// A level labeled with the net R `rule`, its window 48 hours.
@@ -228,7 +232,7 @@ pub(crate) fn baseline(valid_from: &str, tenths: usize) -> StoredModelSet {
         &features(),
         &config(),
         valid_from,
-        [(Side::Long, tenths)],
+        Predicting::One(Side::Long, tenths),
         None,
     )
 }
@@ -237,36 +241,45 @@ pub(crate) fn model_set_of(
     features: &Rc<FeatureSet>,
     config: &ModelConfig,
     valid_from: &str,
-    sides: impl IntoIterator<Item = (Side, usize)>,
+    primary: Predicting,
     meta: Option<StoredModel>,
 ) -> StoredModelSet {
+    let model = |role, prediction| Box::new(baseline_for(features, config, role, prediction));
     StoredModelSet {
         valid_from: at(valid_from),
         levels: Levels {
-            primary: StoredLevel::Pair {
-                sides: sides
-                    .into_iter()
-                    .map(|(side, tenths)| baseline_for(features, config, side, tenths))
-                    .collect(),
-                calibration: unchanged(config),
+            primary: match primary {
+                Predicting::One(side, tenths) => {
+                    StoredLevel::One(model(ModelRole::of(side), r(tenths)))
+                }
+                Predicting::Both { level, side_call } => StoredLevel::Orthogonal {
+                    level: model(ModelRole::Level, level),
+                    side_call: model(ModelRole::SideCall, side_call),
+                    calibration: UNCHANGED,
+                },
             },
             meta: meta.map(|meta| StoredLevel::One(Box::new(meta))),
         },
     }
 }
 
-/// A baseline for `config`'s `side` that predicts `r(tenths)` whatever the row, probed on one row.
+/// A baseline of `config`'s primary model of `role` that predicts `prediction` whatever the row,
+/// probed on one row. A one-sided primary's model is calibrated by `AS_PREDICTED`.
 pub(crate) fn baseline_for(
     features: &Rc<FeatureSet>,
     config: &ModelConfig,
-    side: Side,
-    tenths: usize,
+    role: ModelRole,
+    prediction: f64,
 ) -> StoredModel {
-    let names = features
-        .level(Level::Primary)
-        .side_names(&config.target.payoff_names());
+    let (payoff, primary) = (config.target.payoff_names(), features.level(Level::Primary));
+    let (names, calibration) = match role {
+        ModelRole::Level | ModelRole::SideCall => (primary.pair_names(&payoff), None),
+        ModelRole::Long | ModelRole::Short | ModelRole::Meta => {
+            (primary.side_names(&payoff), Some(AS_PREDICTED))
+        }
+    };
     let width = names.len();
-    let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
+    let set = TrainingSet::new(width, vec![0.5; width], vec![prediction]).unwrap();
     let model = LearnerConfig::Baseline {}.fit(&set).unwrap();
     let probe = vec![0.7; width];
     let config = config.clone();
@@ -288,11 +301,11 @@ pub(crate) fn baseline_for(
             .unwrap()
             .to_string(),
             feature_names: names,
-            calibration: None,
+            calibration,
             target: config.target,
-            side: Some(side),
+            role,
             learner: config.levels.primary.learner,
-            baseline: r(tenths),
+            baseline: prediction,
             out_of_fold: None,
             probes: vec![Probe {
                 prediction: model.predict(&probe).unwrap(),
@@ -313,8 +326,8 @@ pub(crate) fn meta_baseline(
         .level(Level::Meta)
         .meta_names(&config.target.payoff_names());
     let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![r(tenths)]).unwrap();
-    let mut meta = baseline_for(features, config, Side::Long, tenths);
-    meta.manifest.side = None;
+    let mut meta = baseline_for(features, config, ModelRole::Long, r(tenths));
+    meta.manifest.role = ModelRole::Meta;
     meta.manifest.feature_names = names;
     meta.manifest.calibration = Some(CALIBRATION);
     meta.manifest.probes.clear();

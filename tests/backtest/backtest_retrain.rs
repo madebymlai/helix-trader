@@ -102,7 +102,7 @@ fn trained(catalog: &TempDir, models: &Path) {
             3 + usize::try_from(day).unwrap(),
         );
         model_store(models)
-            .publish(&model_set(&config_daily(), at, vec![long], None))
+            .publish(&model_set(at, long, None))
             .unwrap();
     }
 }

@@ -1,9 +1,9 @@
 //! Measures what a model's decisions took and earned on rows, as a backtest's out-of-sample scores
-//! read it (`walk`). It also defines the examples a model is fitted on (`Example`).
+//! read it (`walk`). It also defines the examples a meta model is fitted on (`Example`).
 //!
 //! `Earnings` holds what the trades taken earned. That is Nautilus' `Expectancy` and `WinRate` of
 //! their net P&Ls in R (`calculate_from_realized_pnls`). Each net P&L is divided by its unit as
-//! the model learns it (`Example::realized`), so the figures hold whatever the trades' size or
+//! a model learns it (`Trade::realized`), so the figures hold whatever the trades' size or
 //! instrument. `Earnings` holds the same figures for every trade of the rows, and both again at
 //! 1.5 times the commission (`STRESS`).
 //!
@@ -21,7 +21,7 @@ use nautilus_analysis::{
 use nautilus_core::UnixNanos;
 use serde::{Deserialize, Serialize};
 
-use super::{dataset::DatasetRow, features::LevelFeatures, targets::Side};
+use super::{dataset::DatasetRow, targets::Side};
 
 /// The multiple of the commission that the stressed earnings use.
 pub const STRESS: f64 = 1.5;
@@ -37,11 +37,11 @@ pub struct Trade {
     pub unit: f64,
 }
 
-/// A row as a model is fitted and judged on it.
+/// A meta's row as the meta is fitted on it (`meta::examples`).
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Example {
     pub features: Vec<f64>,
-    /// The trade on a side model's side, or on the side picked for a meta.
+    /// The trade on the side picked.
     pub trade: Trade,
     pub ts_event: UnixNanos,
     pub settled_at: UnixNanos,
@@ -71,6 +71,11 @@ pub struct Earnings {
 }
 
 impl Trade {
+    /// The trade's net R, its net P&L over its unit, which every model's label is made of.
+    pub(super) fn realized(self) -> f64 {
+        self.r_at(1.0)
+    }
+
     fn r_at(self, factor: f64) -> f64 {
         (1.0 - factor).mul_add(self.commission, self.pnl) / self.unit
     }
@@ -111,11 +116,6 @@ impl Earnings {
 }
 
 impl Example {
-    /// The example of a side model of the level reading `features`, on `side`'s trade at `row`.
-    pub(super) fn of_side(row: &DatasetRow, side: Side, features: &LevelFeatures) -> Self {
-        Self::on(row, side, row.side(side, features).features)
-    }
-
     /// The example of the model row `features`, on `side`'s trade at `row`.
     pub(super) fn on(row: &DatasetRow, side: Side, features: Vec<f64>) -> Self {
         Self {
@@ -127,7 +127,7 @@ impl Example {
     }
 
     pub(super) fn realized(&self) -> f64 {
-        self.trade.r_at(1.0)
+        self.trade.realized()
     }
 }
 
