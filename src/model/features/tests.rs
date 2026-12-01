@@ -1861,6 +1861,77 @@ fn a_side_models_row_is_its_levels_features_then_its_sides_payoff() {
     );
 }
 
+#[rstest]
+#[case::a_bracket(
+    &["take_profit_r", "stop_loss_r", "spread_r", "commission_r"],
+    &[
+        "mean_take_profit_r",
+        "mean_stop_loss_r",
+        "mean_spread_r",
+        "mean_commission_r",
+        "diff_take_profit_r",
+        "diff_stop_loss_r",
+        "diff_spread_r",
+        "diff_commission_r",
+    ]
+)]
+#[case::a_time_only_target(
+    &["spread_r", "commission_r"],
+    &["mean_spread_r", "mean_commission_r", "diff_spread_r", "diff_commission_r"]
+)]
+fn a_pair_models_names_are_its_levels_features_then_each_payoffs_mean_then_its_difference(
+    #[case] payoff_names: &[&str],
+    #[case] pair_payoff_names: &[&str],
+) {
+    let primary = by_level().level(config::Level::Primary);
+    let payoff_names: Vec<String> = payoff_names.iter().map(ToString::to_string).collect();
+
+    let names = primary.pair_names(&payoff_names);
+
+    assert_eq!(
+        names,
+        [
+            &[
+                "QuoteTick of GBP/USD.SIM:last",
+                "QuoteTick of EUR/USD.SIM:last"
+            ][..],
+            pair_payoff_names,
+        ]
+        .concat()
+    );
+}
+
+/// The long's bracket is 1.5R and 2R, the short's 1.25R and 2.5R, both spread 0.125R, and the
+/// commission 0.25R and 0.5R: their means 1.375, 2.25, 0.125 and 0.375, and the long's less the
+/// short's 0.25, -0.5, 0 and -0.25.
+#[rstest]
+fn a_pair_models_row_is_its_levels_features_then_the_sides_mean_payoffs_then_their_differences() {
+    let primary = by_level().level(config::Level::Primary);
+    let payoffs = PerSide {
+        long: &[1.5, 2.0, 0.125, 0.25][..],
+        short: &[1.25, 2.5, 0.125, 0.5][..],
+    };
+
+    let row = primary.pair_row(&[0.7, 0.9, 1.1], payoffs);
+
+    assert_eq!(
+        row,
+        [0.9, 1.1, 1.375, 2.25, 0.125, 0.375, 0.25, -0.5, 0.0, -0.25]
+    );
+}
+
+#[rstest]
+#[should_panic(expected = "a payoff of each side's width")]
+fn a_pair_models_row_of_sides_of_other_payoff_widths_is_refused() {
+    let primary = by_level().level(config::Level::Primary);
+    let payoffs = PerSide {
+        long: &[1.5, 2.0][..],
+        short: &[1.25][..],
+    };
+
+    let _ = primary.pair_row(&[0.7, 0.9, 1.1], payoffs);
+}
+
 /// A bracket's payoff is its take-profit and stop in R, its spread and its commission, a time-only
 /// target's its spread and its commission.
 #[rstest]

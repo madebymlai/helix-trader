@@ -257,6 +257,41 @@ impl LevelFeatures {
         payoffs.map(|payoff| self.side_row(features, payoff))
     }
 
+    /// The names of a pair model's features: its own, then `mean_<p>` for each of the target's
+    /// `payoff` names `p`, then `diff_<p>` for each.
+    #[must_use]
+    pub fn pair_names(&self, payoff: &[String]) -> Vec<String> {
+        let prefixed = |prefix: &'static str| payoff.iter().map(move |p| format!("{prefix}_{p}"));
+        self.names
+            .iter()
+            .cloned()
+            .chain(prefixed("mean"))
+            .chain(prefixed("diff"))
+            .collect()
+    }
+
+    /// A pair model's row: its features of the decision's `features`, then the mean of the sides'
+    /// `payoffs`, `(long + short) / 2`, column by column, then the long's less the short's.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the sides' payoffs differ in width.
+    #[must_use]
+    pub fn pair_row(&self, features: &[f64], payoffs: PerSide<&[f64]>) -> Vec<f64> {
+        let PerSide { long, short } = payoffs;
+        assert_eq!(
+            long.len(),
+            short.len(),
+            "a payoff of each side's width, the long's {long:?} and the short's {short:?}"
+        );
+        let columns = || long.iter().zip(short);
+        self.row(features)
+            .into_iter()
+            .chain(columns().map(|(long, short)| 0.5 * (long + short)))
+            .chain(columns().map(|(long, short)| long - short))
+            .collect()
+    }
+
     /// The names of a filtering meta model's features: its own, then the target's `payoff` names,
     /// then `PICKED_FEATURES`.
     #[must_use]
