@@ -24,9 +24,17 @@
 //! that its train fits as of its own time, in the one model set the train publishes. A row with no
 //! side picked is not a row of the meta.
 //!
+//! Behind a volatility primary the meta is a pair that picks the side, as a `net_r` primary's pair
+//! does, and learns each side's R itself. Its rows are the decisions the out-of-fold volatility
+//! primary passes (`passes`), each its pair's row then the primary's forecast over one R
+//! (`features::LevelFeatures::forecast_row`).
+//!
 //! There are two levels at most: a meta section has no meta of its own (`config`).
 
-use super::{dataset::DatasetRow, deciding::Picked, earnings::Example, features::LevelFeatures};
+use super::{
+    dataset::DatasetRow, deciding::Picked, earnings::Example, features::LevelFeatures,
+    volatility::VolatilityForecast,
+};
 
 /// Returns the meta's examples from the dataset `rows`, in time order.
 ///
@@ -51,6 +59,26 @@ pub(super) fn examples(
         examples.push(Example::on(row, picked, meta_row));
     }
     Ok(examples)
+}
+
+/// Returns the rows of a meta pair behind a volatility primary, from the dataset `rows`, in time
+/// order: each row that `pass` passes, with the primary's forecast of it.
+///
+/// # Errors
+///
+/// Returns an error if `pass` fails.
+pub(super) fn passes<'a>(
+    rows: &[&'a DatasetRow],
+    mut pass: impl FnMut(&DatasetRow) -> anyhow::Result<Option<VolatilityForecast>>,
+) -> anyhow::Result<Vec<(&'a DatasetRow, VolatilityForecast)>> {
+    let mut passed = vec![];
+
+    for &row in rows {
+        if let Some(forecast) = pass(row)? {
+            passed.push((row, forecast));
+        }
+    }
+    Ok(passed)
 }
 
 #[cfg(test)]
@@ -86,6 +114,8 @@ mod tests {
             short_commission: 0.2,
             short_exit: Exit::Stop.value(),
             short_unit: 4.0,
+            realized_vol: None,
+            base_vol: None,
             settled_at: UnixNanos::from(at(time) + SignedDuration::from_hours(1)),
             ts_event: ts,
             ts_init: ts,

@@ -14,6 +14,9 @@
 //! - `calibration`: maps a pair's predictions of R to each side's expected R, and a meta's
 //!   predictions to its expected R.
 //! - `payoff`: the side a decision trades, picked by its expected R.
+//! - `realized_vol`: the realized volatility of the traded instrument's series, trailing a decision
+//!   and over its horizon.
+//! - `volatility`: a volatility forecast and the statistics a decision reads of it.
 //! - `config`: the model section of a strategy's config.
 //! - `blueprint`: what the config alone determines about the model, validated.
 //! - `train`: fits a model for each side on a window of the dataset. Calibrates the models
@@ -50,6 +53,7 @@ pub mod launcher;
 pub mod learner;
 pub mod meta;
 pub mod payoff;
+pub mod realized_vol;
 pub mod report;
 pub mod schedule;
 pub mod score;
@@ -57,6 +61,7 @@ pub mod spans;
 pub mod store;
 pub mod targets;
 pub mod train;
+pub mod volatility;
 pub mod walk;
 
 use std::{fmt::Debug, path::Path, rc::Rc};

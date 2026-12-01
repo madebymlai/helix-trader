@@ -5,8 +5,9 @@
 //! stored as Nautilus custom data, `DatasetRow`. A row holds everything needed to read its trades,
 //! so training, scoring and the meta's examples read nothing else. That is each side's payoff
 //! features (`targets::SideTarget::payoff`), P&L, commission, exit and unit, beside the features
-//! of the decision, a value for each feature whatever level reads it. A model reads its level's
-//! features of the decision, then the payoff features of its sides (`DatasetRow::payoffs`,
+//! of the decision, a value for each feature whatever level reads it, and under a `realized_vol`
+//! label its columns `realized_vol` and `base_vol`, which are empty without one. A model reads its
+//! level's features of the decision, then the payoff features of its sides (`DatasetRow::payoffs`,
 //! `features::LevelFeatures`).
 //!
 //! Rows are stored under an identifier made of the strategy's id and a fingerprint. The
@@ -14,7 +15,8 @@
 //! the dataset runs and the dataset `VERSION`. A change to any of them finds no row and rebuilds
 //! the dataset. That covers the feature names, their `[indicators]` arguments, warmup or version,
 //! the event filter's table, arguments and series, the decision rule, the target, what its ATR is
-//! built from, and the commission, balance or latency. The config is read by value and the code by
+//! built from, a `realized_vol` label's steps, series and trailing window, and the commission,
+//! balance or latency. The config is read by value and the code by
 //! version. Each version is bumped by hand: the dataset's for the code that makes every strategy's
 //! rows, and the strategy's for its features and event filter (`FeatureSetBuilder::version`).
 //!
@@ -83,14 +85,15 @@ use serde_json::json;
 
 use super::{
     blueprint::ModelBlueprint,
+    config::RealizedVolLabel,
     decide::{self, DecisionRule},
     earnings::Trade,
     features::{FeatureSet, Fingerprint},
-    targets::{self, PerSide, Side, TargetConfig, TargetRow},
+    targets::{self, PerSide, RealizedVolColumns, Side, TargetConfig, TargetRow},
 };
 use crate::{
     backtest::{Commission, Latency},
-    strategy::{requirements::DataRequirements, warmup},
+    strategy::{requirements::DataRequirements, risk::R, warmup},
 };
 
 /// The version of the code that makes every strategy's rows, and of the `Manifest`.
@@ -100,7 +103,7 @@ use crate::{
 /// that code makes something else of the same data and config, a Nautilus pin bump included. The
 /// golden rows (`tests/backtest/backtest_golden_rows.rs`) fail on a change of their rows made
 /// without a bump. A change that reaches none of them is bumped all the same.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
 const FEATURE_NAMES: &str = "feature_names";
 
@@ -136,7 +139,14 @@ pub struct DatasetRow {
     pub short_exit: f64,
     /// The unit of the short's payoff, as the long's.
     pub short_unit: f64,
-    /// When the last of the decision's positions closed.
+    /// Under a `realized_vol` label, `σ_fwd` over the decision's horizon in units of its one R
+    /// (`targets::RealizedVolColumns`). Empty without one.
+    pub realized_vol: Option<f64>,
+    /// Under a `realized_vol` label, `σ_base` at the decision in units of its one R. Empty without
+    /// one.
+    pub base_vol: Option<f64>,
+    /// When the last of the decision's positions closed or, under a `realized_vol` label, its
+    /// horizon ended, the later of the two.
     pub settled_at: UnixNanos,
     /// The time of the decision.
     pub ts_event: UnixNanos,
@@ -608,6 +618,8 @@ impl DatasetRow {
             short_commission: short.commission.as_f64(),
             short_exit: short.exit.value(),
             short_unit: short.unit.as_f64(),
+            realized_vol: row.volatility.map(|columns| columns.realized_vol.as_f64()),
+            base_vol: row.volatility.map(|columns| columns.base_vol.as_f64()),
             settled_at: row.settled_at,
             ts_event: row.decision.ts_event,
             ts_init: row.decision.ts_init,
@@ -639,13 +651,34 @@ impl DatasetRow {
             short: &self.short_payoff,
         }
     }
+
+    /// Returns its columns of a `realized_vol` label.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the row lacks them, which every row of a `realized_vol` label holds.
+    /// The error names the row.
+    pub fn volatility(&self) -> anyhow::Result<RealizedVolColumns> {
+        let (Some(realized_vol), Some(base_vol)) = (self.realized_vol, self.base_vol) else {
+            anyhow::bail!(
+                "the row of {} holds no realized_vol and base_vol, which every row of a \
+                 `realized_vol` label holds",
+                self.ts_event.to_rfc3339()
+            );
+        };
+        Ok(RealizedVolColumns {
+            realized_vol: R::new(realized_vol),
+            base_vol: R::new(base_vol),
+        })
+    }
 }
 
 /// Returns the fingerprint of a dataset.
 ///
 /// It is the fingerprint of the decisions (`decide::fingerprint`, with the bar build delay of
-/// `warmup::bar_build_delay`), extended by the fingerprint of the target (`targets::fingerprint`),
-/// the settings of the venue and the dataset `VERSION`. Only the blueprint of a model computes it
+/// `warmup::bar_build_delay`), extended by the fingerprint of the target and of the `label`'s
+/// columns, if a level is labeled `realized_vol` (`targets::fingerprint`), the settings of the
+/// venue and the dataset `VERSION`. Only the blueprint of a model computes it
 /// (`ModelBlueprint::fingerprint`).
 ///
 /// # Errors
@@ -655,10 +688,11 @@ pub(super) fn fingerprint(
     features: &FeatureSet,
     rule: DecisionRule,
     target: &TargetConfig,
+    label: Option<&RealizedVolLabel>,
     requirements: &DataRequirements,
     venue: &DatasetVenue,
 ) -> anyhow::Result<Fingerprint> {
-    versioned_fingerprint(VERSION, features, rule, target, requirements, venue)
+    versioned_fingerprint(VERSION, features, rule, target, label, requirements, venue)
 }
 
 fn versioned_fingerprint(
@@ -666,6 +700,7 @@ fn versioned_fingerprint(
     features: &FeatureSet,
     rule: DecisionRule,
     target: &TargetConfig,
+    label: Option<&RealizedVolLabel>,
     requirements: &DataRequirements,
     venue: &DatasetVenue,
 ) -> anyhow::Result<Fingerprint> {
@@ -673,6 +708,7 @@ fn versioned_fingerprint(
     Ok(targets::fingerprint(
         decide::fingerprint(features, rule, delay),
         target,
+        label,
         rule,
         requirements,
     )?
@@ -724,7 +760,9 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            config::{Levels, Margin, Margins, ModelConfig, NetR, SideMargin},
+            config::{
+                Band, Levels, Margin, Margins, ModelConfig, NetR, RealizedVolLabel, SideMargin,
+            },
             decide::FeatureRow,
             deciding::testing::net_r,
             targets::{BracketSpec, Distance, Exit, Outcome, Outcomes, Target},
@@ -883,6 +921,7 @@ mod tests {
                 long: outcome(pnl, Exit::TakeProfit),
                 short: outcome(&loss, Exit::Stop),
             },
+            volatility: None,
             settled_at: UnixNanos::from(at(time) + SignedDuration::from_hours(1)),
         }
     }
@@ -901,6 +940,8 @@ mod tests {
             short_commission: 0.1,
             short_exit: -1.0,
             short_unit: 2.0,
+            realized_vol: None,
+            base_vol: None,
             settled_at: UnixNanos::from(at(time) + SignedDuration::from_hours(1)),
             ts_event: ns,
             ts_init: ns,
@@ -1385,6 +1426,7 @@ mod tests {
                 &features(1),
                 rule,
                 &target(),
+                None,
                 &requirements(),
                 &venue(),
             )
@@ -1397,6 +1439,81 @@ mod tests {
         assert_ne!(current, at(VERSION + 1));
     }
 
+    /// Gold's quotes, or its trades alone.
+    fn reading(data: NautilusDataType) -> DataRequirements {
+        DataRequirements {
+            ticks: vec![crate::strategy::requirements::TickSeries {
+                data,
+                instrument_id: InstrumentId::from(GOLD),
+            }],
+            ..requirements()
+        }
+    }
+
+    #[rstest]
+    fn a_realized_vol_labels_steps_trailing_window_and_series_key_the_dataset() {
+        let label = RealizedVolLabel {
+            band: Band {
+                floor: R::new(0.5),
+                ceiling: None,
+            },
+            sub_intervals: None,
+            trailing: SignedDuration::from_hours(24),
+        };
+        let keyed = |label: Option<RealizedVolLabel>, data| {
+            fingerprint(
+                &features(1),
+                DecisionRule::Every(SignedDuration::from_hours(1)),
+                &target(),
+                label.as_ref(),
+                &reading(data),
+                &venue(),
+            )
+            .unwrap()
+        };
+        let quotes = NautilusDataType::QuoteTick;
+        let base = keyed(Some(label), quotes.clone());
+
+        for other in [
+            keyed(None, quotes.clone()),
+            keyed(
+                Some(RealizedVolLabel {
+                    sub_intervals: Some(20),
+                    ..label
+                }),
+                quotes.clone(),
+            ),
+            keyed(
+                Some(RealizedVolLabel {
+                    trailing: SignedDuration::from_hours(48),
+                    ..label
+                }),
+                quotes.clone(),
+            ),
+            keyed(Some(label), NautilusDataType::TradeTick),
+        ] {
+            assert_ne!(base, other);
+        }
+        // The default steps written out, and a band, which no column reads
+        let same = [
+            RealizedVolLabel {
+                sub_intervals: Some(30),
+                ..label
+            },
+            RealizedVolLabel {
+                band: Band {
+                    floor: R::new(1.0),
+                    ceiling: Some(R::new(2.0)),
+                },
+                ..label
+            },
+        ];
+
+        for label in same {
+            assert_eq!(base, keyed(Some(label), quotes.clone()));
+        }
+    }
+
     /// The identifier of a fixed strategy's rows, as a literal. A change that rekeyed every
     /// dataset, leaving rows and trained models behind, fails here. A deliberate rekey, a bump of
     /// `VERSION` or a new fingerprint input, updates the literal and the pinned directory of the
@@ -1407,7 +1524,7 @@ mod tests {
 
         assert_eq!(
             dataset.identifier(),
-            "DATASET-001-033388dee8de83de6d2c774d7ab9144ce041af077d2f59a3f9dbcc7167e5abf2"
+            "DATASET-001-e9e5ddf359cfcdf8be68bd342ae68c5e3e2ea3774d38ef7126aa0065f77bdca5"
         );
     }
 

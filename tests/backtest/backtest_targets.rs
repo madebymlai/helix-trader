@@ -10,6 +10,9 @@
 //! - Deciding on LAST bars built from the trades alone is deciding on the trades.
 //! - A denied order, or a side whose reference size rounds to none, fails the run with its reason.
 //! - A dataset run settles the rows a backtest does, net of the run's commission.
+//! - Under a `realized_vol` label, the rows on quotes, trades and bars alone hold the realized
+//!   volatility over one R worked out by hand, none is stored on a cold or flat trailing window,
+//!   and each is published once its horizon has passed.
 //!
 //! The gold scenarios share `hand_worked_quotes` on IC's gold (`common::ic`) at 4000.00/4000.20,
 //! with a dip at 09:20, a spike at 10:45:00.010 (the time limit of the 10:00 decision) and a rise
@@ -23,6 +26,7 @@ use std::{cell::RefCell, collections::BTreeSet, path::PathBuf, rc::Rc, thread};
 use helix_trader::{
     backtest::{Backtest, Commission},
     model::{
+        config::{Band, RealizedVolLabel},
         dataset::DatasetVenue,
         decide::{self, DecisionRule, FeatureRow},
         features::FeatureSet,
@@ -35,7 +39,7 @@ use helix_trader::{
     strategy::{
         AtrArgs, Declared, Series, orders,
         requirements::{DataRequirements, TickSeries},
-        risk::Risk,
+        risk::{R, Risk},
         subscriptions::Subscriptions,
         warmup::Warmup,
     },
@@ -50,7 +54,7 @@ use nautilus_common::{
     msgbus::{self, ShareableMessageHandler, switchboard::get_custom_topic},
     timer::TimeEvent,
 };
-use nautilus_core::UnixNanos;
+use nautilus_core::{DurationNanos, UnixNanos};
 use nautilus_model::{
     data::{Bar, BarType, CustomData, NautilusDataType, QuoteTick, TradeTick},
     enums::AggressorSide,
@@ -160,6 +164,17 @@ impl TargetProbe {
         every: SignedDuration,
         backtest: &Backtest,
     ) -> (Self, Rc<RefCell<Record>>) {
+        Self::measuring(source, targets, every, None, backtest)
+    }
+
+    /// Like `every`, with targets measuring the columns of `label`, if given.
+    fn measuring(
+        source: Source,
+        targets: TargetConfig,
+        every: SignedDuration,
+        label: Option<RealizedVolLabel>,
+        backtest: &Backtest,
+    ) -> (Self, Rc<RefCell<Record>>) {
         let tables = tables(
             r#"
             mid = { period = 1, price_type = "MID" }
@@ -181,7 +196,7 @@ impl TargetProbe {
         .build()
         .unwrap();
         let record = Rc::new(RefCell::new(Record::default()));
-        let targets = Targets::new(
+        let targets = Targets::sharing(
             targets,
             DecisionRule::Every(every),
             &source.requirements(),
@@ -190,6 +205,8 @@ impl TargetProbe {
                 balance: backtest.balance,
                 latency: backtest.latency,
             },
+            None,
+            label.as_ref(),
         )
         .unwrap();
         let warmup = targets.warmed(Warmup::replayed(&source.requirements()).feeding(
@@ -271,12 +288,16 @@ impl DataActor for TargetProbe {
         decide::start(self, DecisionRule::Every(self.every), SignedDuration::ZERO)
     }
 
+    /// The features read the ticks themselves, and the targets' realized volatility through the
+    /// warmup, as a model handle's do.
     fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        self.features.handle_quote(quote)
+        self.features.handle_quote(quote)?;
+        self.warmup.on_quote(quote)
     }
 
     fn on_trade(&mut self, trade: &TradeTick) -> anyhow::Result<()> {
-        self.features.handle_trade(trade)
+        self.features.handle_trade(trade)?;
+        self.warmup.on_trade(trade)
     }
 
     fn on_bar(&mut self, bar: &Bar) -> anyhow::Result<()> {
@@ -294,7 +315,10 @@ impl DataActor for TargetProbe {
             }
             return Ok(());
         }
-        orders::on_time_event(self, event)?;
+
+        if !Rc::clone(&self.targets).on_time_event(self, event) {
+            orders::on_time_event(self, event)?;
+        }
         Ok(())
     }
 
@@ -1499,4 +1523,297 @@ fn targets_are_the_same_with_the_cache_purged_and_without() {
 
     assert!(closed_kept >= 3 * 2 * due, "{closed_kept} kept");
     assert!(closed_purged < 50, "{closed_purged} left after purging");
+}
+
+/// A `realized_vol` label on a limit of 30 minutes, in 3 steps of 10 minutes on ticks, with a
+/// trailing window of an hour, 6 steps, or 60 minute bars.
+fn realized_vol(sub_intervals: Option<u32>) -> RealizedVolLabel {
+    RealizedVolLabel {
+        band: Band {
+            floor: R::new(0.5),
+            ceiling: None,
+        },
+        sub_intervals,
+        trailing: SignedDuration::from_hours(1),
+    }
+}
+
+/// How far the series moves in the hour of `time`: nought at 08:00, then 1, 2, a half and 1 at
+/// 09:00 to 12:00, times `scale`.
+fn amplitude(time: Timestamp, scale: f64) -> f64 {
+    let hour = time.to_zoned(jiff::tz::TimeZone::UTC).hour();
+    scale
+        * match hour {
+            8 => 0.0,
+            9 | 12 => 1.0,
+            10 => 2.0,
+            _ => 0.5,
+        }
+}
+
+/// The ten-minute steps from 08:00 to 13:00, each with its price: `base`, up by the hour's
+/// `amplitude` on each odd step, so each step's return is the hour's.
+fn stepped(base: f64, scale: f64) -> Vec<(Timestamp, f64)> {
+    let mut steps = vec![];
+    let mut time = ic::at("08:00:00");
+    let mut odd = false;
+    while time < ic::at("13:00:00") {
+        let up = if odd { amplitude(time, scale) } else { 0.0 };
+        steps.push((time, base + up));
+        time += SignedDuration::from_mins(10);
+        odd = !odd;
+    }
+    steps
+}
+
+/// The squared log return from `from` to `to`.
+fn squared(from: f64, to: f64) -> f64 {
+    (to / from).ln().powi(2)
+}
+
+/// Asserts the label's columns of `row`: `realized_vol` and `base_vol`, each within 1e-12 of its
+/// share.
+fn assert_columns(row: &TargetRow, realized_vol: f64, base_vol: f64) {
+    let columns = row
+        .volatility
+        .expect("a row of the label holds its columns");
+
+    for (got, want) in [
+        (columns.realized_vol.as_f64(), realized_vol),
+        (columns.base_vol.as_f64(), base_vol),
+    ] {
+        assert!(
+            (got - want).abs() <= 1e-12 * want.abs(),
+            "{got} != {want} at {}",
+            row.decision.ts_event
+        );
+    }
+}
+
+fn decided(rows: &[TargetRow]) -> Vec<UnixNanos> {
+    rows.iter().map(|row| row.decision.ts_event).collect()
+}
+
+fn decisions_at(times: &[&str]) -> Vec<UnixNanos> {
+    times
+        .iter()
+        .map(|time| UnixNanos::from(ic::at(time) + SignedDuration::from_millis(10)))
+        .collect()
+}
+
+/// Gold's mids on the ten-minute steps (`stepped`) about 4000.10, a spread of 0.20, and at 12:05
+/// a dip that stops the 12:00 decision's long and takes its short's profit.
+fn stepped_quotes() -> Vec<QuoteTick> {
+    let mut quotes: Vec<QuoteTick> = stepped(4000.10, 1.0)
+        .into_iter()
+        .map(|(time, mid)| {
+            ic::quote(
+                time,
+                &format!("{:.2}", mid - 0.1),
+                &format!("{:.2}", mid + 0.1),
+            )
+        })
+        .collect();
+    quotes.push(ic::quote(ic::at("12:05:00"), "3996.80", "3997.00"));
+    quotes.sort_by_key(|quote| quote.ts_event);
+    quotes
+}
+
+fn stepped_quotes_run(label: Option<RealizedVolLabel>, end: Timestamp) -> Vec<TargetRow> {
+    let (from, to) = (ic::at("08:00:00"), ic::at("13:00:00"));
+    let catalog = ic::catalog_of(stepped_quotes(), from, to);
+    let backtest = Backtest {
+        start: from,
+        end,
+        ..gold_backtest(catalog.path().to_path_buf())
+    };
+    let config = Target::builder()
+        .bracket(BracketSpec {
+            take_profit: Distance::BasisPoints(Decimal::new(75, 1)),
+            stop: Distance::BasisPoints(Decimal::new(75, 1)),
+            atr: None,
+        })
+        .limit(SignedDuration::from_mins(30))
+        .build();
+    let (probe, record) = TargetProbe::measuring(
+        Source::Quotes(InstrumentId::from(ic::INSTRUMENT_ID)),
+        trading(config, ic::INSTRUMENT_ID, risking("4")),
+        SignedDuration::from_hours(1),
+        label,
+        &backtest,
+    );
+
+    backtest.run_dataset(probe).unwrap();
+    record.take().rows
+}
+
+/// One R is the stop's 7.5 bps of the mid, so `r = 0.00075`. `σ_base` reads the 6 steps closed
+/// by the decision, `√(3 / 6 · Σ)`, and `σ_fwd` the 3 steps of its horizon from the mid at it,
+/// `√Σ`. The 08:00 decision has no step behind it, and the 09:00 decision's hour is flat.
+#[rstest]
+fn rows_on_quotes_hold_the_realized_volatility_over_one_r_of_their_mids() {
+    let rows = stepped_quotes_run(Some(realized_vol(Some(3))), ic::at("13:00:00"));
+
+    assert_eq!(
+        decided(&rows),
+        decisions_at(&["10:00:00", "11:00:00", "12:00:00"])
+    );
+    let r = 0.00075;
+    let step = |up: f64| squared(4000.10, 4000.10 + up);
+    for (row, (hour_before, hour)) in rows.iter().zip([(1.0, 2.0), (2.0, 0.5), (0.5, 1.0)]) {
+        let base = (3.0 / 6.0 * 6.0 * step(hour_before)).sqrt();
+        let forward = (3.0 * step(hour)).sqrt();
+        assert_columns(row, forward / r, base / r);
+    }
+}
+
+/// The 08:00 and 09:00 decisions, the one cold and the other flat, settle without the label.
+#[rstest]
+fn a_cold_or_flat_trailing_volatility_stores_no_row() {
+    let unlabeled = stepped_quotes_run(None, ic::at("13:00:00"));
+    let labeled = stepped_quotes_run(Some(realized_vol(Some(3))), ic::at("13:00:00"));
+
+    let at = decisions_at(&["08:00:00", "09:00:00"]);
+    assert_eq!(decided(&unlabeled)[..2], at);
+    assert!(decided(&labeled).iter().all(|time| !at.contains(time)));
+    assert!(unlabeled.iter().all(|row| row.volatility.is_none()));
+}
+
+/// The dip at 12:05 closes both sides of the 12:00 decision. Its row settles at its horizon's end,
+/// 12:30:00.010, and a run ending before then publishes none.
+#[rstest]
+fn a_row_of_the_label_is_published_once_its_horizon_has_passed() {
+    let label = Some(realized_vol(Some(3)));
+    let noon = decisions_at(&["12:00:00"])[0];
+
+    let unlabeled = stepped_quotes_run(None, ic::at("13:00:00"));
+    let labeled = stepped_quotes_run(label, ic::at("13:00:00"));
+    let cut = stepped_quotes_run(label, ic::at("12:20:00"));
+
+    let at_noon = |rows: &[TargetRow]| {
+        rows.iter()
+            .find(|row| row.decision.ts_event == noon)
+            .cloned()
+    };
+    assert_eq!(
+        at_noon(&unlabeled).map(|row| row.settled_at),
+        Some(UnixNanos::from(ic::at("12:05:00")))
+    );
+    assert_eq!(
+        at_noon(&labeled).map(|row| row.settled_at),
+        Some(noon + DurationNanos::try_from(SignedDuration::from_mins(30)).unwrap())
+    );
+    assert_eq!(at_noon(&cut), None);
+}
+
+/// BTC's trades on the ten-minute steps about 100,000, moving up to 40. One R is the stop's 10 bps,
+/// `r = 0.001`.
+#[rstest]
+fn rows_on_trades_hold_the_realized_volatility_over_one_r_of_their_prices() {
+    let (from, to) = (ic::at("08:00:00"), ic::at("13:00:00"));
+    let trades: Vec<TradeTick> = stepped(100_000.0, 20.0)
+        .into_iter()
+        .map(|(time, price)| btc_trade(time, price))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = ParquetDataCatalog::new(dir.path(), None, None, None, None);
+    catalog.write_instruments(vec![btc()]).unwrap();
+    catalog
+        .write_to_parquet(&trades, Some(from.into()), Some(to.into()), None)
+        .unwrap();
+    let backtest = Backtest {
+        bar_types: vec![],
+        ticks: vec![TickSeries {
+            data: NautilusDataType::TradeTick,
+            instrument_id: InstrumentId::from(BTC),
+        }],
+        start: from,
+        end: to,
+        ..btc_backtest(&dir)
+    };
+    let mut config = bracket(BTC, risking("1"), Decimal::from(10));
+    config.spec.limit = SignedDuration::from_mins(30);
+    let (probe, record) = TargetProbe::measuring(
+        Source::Trades(InstrumentId::from(BTC)),
+        config,
+        SignedDuration::from_hours(1),
+        Some(realized_vol(Some(3))),
+        &backtest,
+    );
+
+    backtest.run_dataset(probe).unwrap();
+
+    let rows = record.take().rows;
+    assert_eq!(
+        decided(&rows),
+        decisions_at(&["10:00:00", "11:00:00", "12:00:00"])
+    );
+    let r = 0.001;
+    let step = |up: f64| squared(100_000.0, 100_000.0 + 20.0 * up);
+    for (row, (hour_before, hour)) in rows.iter().zip([(1.0, 2.0), (2.0, 0.5), (0.5, 1.0)]) {
+        let base = (3.0 / 6.0 * 6.0 * step(hour_before)).sqrt();
+        let forward = (3.0 * step(hour)).sqrt();
+        assert_columns(row, forward / r, base / r);
+    }
+}
+
+/// A minute bar of BTC stamped at its close, ranging the `amplitude` of its open's hour, times 20,
+/// either side of 100,000.
+fn ranging_close_stamped_bar(open: Timestamp) -> Bar {
+    let range = amplitude(open, 20.0);
+    let close = UnixNanos::from(open + SignedDuration::from_mins(1));
+    let price = |value: f64| Price::new(value, 1);
+    Bar::new(
+        BarType::from(BTC_MINUTE),
+        price(100_000.0),
+        price(100_000.0 + range),
+        price(100_000.0 - range),
+        price(100_000.0),
+        Quantity::from("500.00"),
+        close,
+        close,
+    )
+}
+
+/// On minute bars alone, a step is a bar: `K = 30` a horizon and `N = 60` a window, so `σ_base` is
+/// `√(30 / 60 · Σ)` over the hour's bars and `σ_fwd` `√Σ` over the horizon's 30, each bar's
+/// variance Parkinson's `ln(H / L)² / (4 ln 2)`. The 09:00 decision's hour is flat.
+#[rstest]
+fn rows_on_bars_alone_hold_the_parkinson_volatility_over_one_r_of_their_ranges() {
+    let catalog = btc_catalog(ranging_close_stamped_bar);
+    let backtest = Backtest {
+        start: ic::at("08:00:00"),
+        end: ic::at("13:00:00"),
+        ..btc_backtest(&catalog)
+    };
+    let mut config = bracket(BTC, risking("1"), Decimal::from(10));
+    config.spec.limit = SignedDuration::from_mins(30);
+    let (probe, record) = TargetProbe::measuring(
+        Source::Bars(BarType::from(BTC_MINUTE)),
+        config,
+        SignedDuration::from_hours(1),
+        Some(realized_vol(None)),
+        &backtest,
+    );
+
+    backtest.run_dataset(probe).unwrap();
+
+    let rows = record.take().rows;
+    assert_eq!(
+        decided(&rows),
+        decisions_at(&["10:00:00", "11:00:00", "12:00:00"])
+    );
+    let r = 0.001;
+    let parkinson = |range: f64| {
+        ((100_000.0 + 20.0 * range) / (100_000.0 - 20.0 * range))
+            .ln()
+            .powi(2)
+            / (4.0 * std::f64::consts::LN_2)
+    };
+
+    for (row, (hour_before, hour)) in rows.iter().zip([(1.0, 2.0), (2.0, 0.5), (0.5, 1.0)]) {
+        let base = (30.0 / 60.0 * 60.0 * parkinson(hour_before)).sqrt();
+        let forward = (30.0 * parkinson(hour)).sqrt();
+        assert_columns(row, forward / r, base / r);
+    }
 }

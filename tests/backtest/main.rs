@@ -59,6 +59,7 @@ mod backtest_traded_quotes;
 mod backtest_trades;
 mod backtest_train;
 mod backtest_two_venues;
+mod backtest_volatility;
 mod backtest_warmup;
 mod backtest_without_session;
 mod cli;

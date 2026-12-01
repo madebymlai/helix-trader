@@ -37,6 +37,24 @@ use crate::{
     strategy::requirements::TickSeries,
 };
 
+/// Reads a setter's sides alone, at no time, for the targets of no `realized_vol` label.
+trait SidesAt {
+    fn sides_at<S>(&self, strategy: &S) -> anyhow::Result<Result<PerSide<SideTarget>, NoTarget>>
+    where
+        S: DataActor + DataActorNative;
+}
+
+impl SidesAt for TargetSetter {
+    fn sides_at<S>(&self, strategy: &S) -> anyhow::Result<Result<PerSide<SideTarget>, NoTarget>>
+    where
+        S: DataActor + DataActorNative,
+    {
+        Ok(self
+            .at(strategy, UnixNanos::default())?
+            .map(|targets| targets.sides))
+    }
+}
+
 fn every(minutes: i64) -> DecisionRule {
     DecisionRule::Every(SignedDuration::from_mins(minutes))
 }
@@ -598,23 +616,23 @@ fn the_fingerprint_changes_with_every_target_spec(#[case] changed: TargetConfig)
         .fingerprint();
 
     assert_eq!(
-        fingerprint(base, &config(), rule(), &quotes()).unwrap(),
-        fingerprint(base, &config(), rule(), &quotes()).unwrap()
+        fingerprint(base, &config(), None, rule(), &quotes()).unwrap(),
+        fingerprint(base, &config(), None, rule(), &quotes()).unwrap()
     );
     assert_ne!(
-        fingerprint(base, &config(), rule(), &quotes()).unwrap(),
+        fingerprint(base, &config(), None, rule(), &quotes()).unwrap(),
         base
     );
     assert_ne!(
-        fingerprint(base, &changed, rule(), &quotes()).unwrap(),
-        fingerprint(base, &config(), rule(), &quotes()).unwrap()
+        fingerprint(base, &changed, None, rule(), &quotes()).unwrap(),
+        fingerprint(base, &config(), None, rule(), &quotes()).unwrap()
     );
 }
 
 #[rstest]
 fn a_time_only_and_a_bracket_target_of_one_limit_and_two_limits_are_keyed_apart() {
     let base = Fingerprint::default();
-    let keyed = |config: &TargetConfig| fingerprint(base, config, rule(), &quotes()).unwrap();
+    let keyed = |config: &TargetConfig| fingerprint(base, config, None, rule(), &quotes()).unwrap();
     let limit = SignedDuration::from_hours(1);
     let time = time_only(limit);
     let with_exits = of(Target {
@@ -646,6 +664,7 @@ fn dataset_fingerprint_keys_the_effective_target_atr_interval(#[case] table: &st
             &features,
             every(1),
             &of(spec),
+            None,
             &quotes(),
             &venue_of(commission()),
         )
@@ -681,12 +700,12 @@ fn the_fingerprint_reads_the_atrs_default_period_as_written_out() {
     }));
 
     assert_eq!(
-        fingerprint(base, &default, rule(), &quotes()).unwrap(),
-        fingerprint(base, &config(), rule(), &quotes()).unwrap()
+        fingerprint(base, &default, None, rule(), &quotes()).unwrap(),
+        fingerprint(base, &config(), None, rule(), &quotes()).unwrap()
     );
     assert_eq!(
-        fingerprint(base, &written_out, rule(), &quotes()).unwrap(),
-        fingerprint(base, &config(), rule(), &quotes()).unwrap()
+        fingerprint(base, &written_out, None, rule(), &quotes()).unwrap(),
+        fingerprint(base, &config(), None, rule(), &quotes()).unwrap()
     );
 }
 
@@ -697,7 +716,7 @@ fn a_time_only_targets_atr_changes_the_fingerprint() {
             .limit(SignedDuration::from_hours(1))
             .atr(atr_of(period))
             .build());
-        fingerprint(Fingerprint::default(), &time, rule(), &quotes()).unwrap()
+        fingerprint(Fingerprint::default(), &time, None, rule(), &quotes()).unwrap()
     };
 
     assert_ne!(keyed(14), keyed(15));
@@ -707,7 +726,7 @@ fn a_time_only_targets_atr_changes_the_fingerprint() {
 fn the_source_of_the_atrs_bars_changes_the_fingerprint() {
     let base = Fingerprint::default();
     let keyed = |config: &TargetConfig, requirements: &DataRequirements| {
-        fingerprint(base, config, rule(), requirements).unwrap()
+        fingerprint(base, config, None, rule(), requirements).unwrap()
     };
     let trades = reading(&["trades"], &[]);
     let bars = reading(
@@ -759,7 +778,7 @@ fn a_target_whose_size_at_the_reference_stake_rounds_to_none_is_none() {
     };
 
     let set = setter_on(&of(wide_take_profit()), &venue)
-        .at(&probe)
+        .sides_at(&probe)
         .unwrap();
 
     assert_eq!(
@@ -911,7 +930,7 @@ fn the_reference_stake_is_of_the_dataset_balance_converted_at_the_decisions_rate
     probe.quoted_at(InstrumentId::from(EURUSD), "1.24990", "1.25010");
 
     let set = setter_on(&converting_through_eurusd(), &holding("100000 EUR"))
-        .at(&probe)
+        .sides_at(&probe)
         .unwrap()
         .unwrap();
 
@@ -928,7 +947,7 @@ fn a_decision_with_no_rate_of_the_dataset_balance_sets_no_target() {
     let config = converting_through_eurusd();
 
     let set = setter_on(&config, &holding("100000 EUR"))
-        .at(&probe)
+        .sides_at(&probe)
         .unwrap();
 
     assert_eq!(
@@ -1140,7 +1159,10 @@ fn a_bracket_is_set_on_each_side_with_the_worth_of_its_stop_at_the_reference_sta
     let probe = Probe::holding(Some(aud()));
     probe.quoted(InstrumentId::from(AUD), "0.70000");
 
-    let set = setter(&on_aud(in_bps(20, 10))).at(&probe).unwrap().unwrap();
+    let set = setter(&on_aud(in_bps(20, 10)))
+        .sides_at(&probe)
+        .unwrap()
+        .unwrap();
 
     assert_eq!(
         set.long.bracket,
@@ -1177,7 +1199,7 @@ fn a_trade_on_a_stop_worth_under_half_a_cent_realizes_over_its_exact_worth() {
     };
 
     let set = setter_on(&trading(in_bps(20, 3), aud), &venue)
-        .at(&probe)
+        .sides_at(&probe)
         .unwrap()
         .unwrap();
 
@@ -1201,6 +1223,7 @@ fn a_trade_on_a_stop_worth_under_half_a_cent_realizes_over_its_exact_worth() {
             long: outcome(set.long.unit),
             short: outcome(set.short.unit),
         },
+        volatility: None,
         settled_at: UnixNanos::from(2),
     });
 
@@ -1247,7 +1270,7 @@ fn a_time_only_target_is_set_with_the_worth_of_its_atr_through_the_multiplier() 
     };
     let setter = warmed(setter_on(&config, &venue), &bar);
 
-    let set = setter.at(&probe).unwrap().unwrap();
+    let set = setter.sides_at(&probe).unwrap().unwrap();
 
     for side in [&set.long, &set.short] {
         assert_eq!(side.one_r, Decimal::from(150));
@@ -1270,7 +1293,7 @@ fn a_target_on_an_atr_of_nought_says_so_and_names_its_bars(#[case] spec: Target)
     probe.quoted_at(InstrumentId::from(GOLD), "3999.90", "4000.10");
     let flat = quarter(GOLD, ["4000.00"; 4]);
 
-    let set = warmed(setter(&of(spec)), &flat).at(&probe).unwrap();
+    let set = warmed(setter(&of(spec)), &flat).sides_at(&probe).unwrap();
 
     assert_eq!(
         set,
@@ -1286,7 +1309,9 @@ fn a_target_on_an_atr_of_nought_says_so_and_names_its_bars(#[case] spec: Target)
 fn a_target_with_no_price_to_set_it_from_says_so(#[case] spec: Target) {
     let probe = Probe::holding(Some(gold()));
 
-    let set = warmed(setter(&of(spec)), &gold_bar()).at(&probe).unwrap();
+    let set = warmed(setter(&of(spec)), &gold_bar())
+        .sides_at(&probe)
+        .unwrap();
 
     assert_eq!(set, Err(NoTarget::NoPrice(InstrumentId::from(GOLD))));
 }
@@ -1342,13 +1367,14 @@ fn a_setter_sharing_a_width_sets_its_exits_at_the_width_read_then() {
         &quotes(),
         &venue_of(commission()),
         Some(&width),
+        None,
     )
     .unwrap();
     let probe = Probe::holding(Some(gold()));
     probe.quoted_at(InstrumentId::from(GOLD), "3999.99", "4000.01");
     let warmup = feeding(&setter);
     let read = |probe: &Probe| {
-        let set = setter.at(probe).unwrap().ok();
+        let set = setter.sides_at(probe).unwrap().ok();
         let stop = set.map(|set| set.long.bracket.unwrap().stop_loss);
         (width.length(4000.0), stop)
     };
@@ -1388,6 +1414,7 @@ fn a_setter_refuses_to_share_the_atr_of_another_width(#[case] other: Target, #[c
         &quotes(),
         &venue_of(commission()),
         Some(&width),
+        None,
     )
     .unwrap_err()
     .to_string();
@@ -1439,7 +1466,7 @@ fn a_width_is_read_at_the_decisions_of_its_cadence() {
 fn a_target_on_a_cold_atr_says_so_and_names_its_bars() {
     let probe = Probe::holding(None);
 
-    let set = setter(&config()).at(&probe).unwrap();
+    let set = setter(&config()).sides_at(&probe).unwrap();
 
     assert_eq!(
         set,
@@ -1454,7 +1481,7 @@ fn a_target_with_an_exit_on_the_price_says_so_and_names_the_price() {
     let probe = Probe::holding(Some(aud()));
     probe.quoted(InstrumentId::from(AUD), "0.07000");
 
-    let set = setter(&on_aud(tight_stop())).at(&probe).unwrap();
+    let set = setter(&on_aud(tight_stop())).sides_at(&probe).unwrap();
 
     assert_eq!(
         set,
@@ -1536,7 +1563,7 @@ fn per_ounce() -> Commission {
 fn payoff_on(probe: &Probe, spec: Target, commission: Commission) -> PerSide<Vec<f64>> {
     let setter = TargetSetter::new(&lot(spec), rule(), &quotes(), &venue_of(commission)).unwrap();
     warmed(setter, &gold_bar())
-        .at(probe)
+        .sides_at(probe)
         .unwrap()
         .unwrap()
         .map(|target| target.payoff)
@@ -1691,7 +1718,7 @@ fn a_commission_in_another_currency_than_the_targets_pnl_is_an_error_at_a_decisi
     probe.quoted_at(InstrumentId::from(GOLD), "4001.50", "4001.70");
     let setter = TargetSetter::new(&lot(spec), rule(), &quotes(), &venue_of(in_euros())).unwrap();
 
-    let err = warmed(setter, &gold_bar()).at(&probe).unwrap_err();
+    let err = warmed(setter, &gold_bar()).sides_at(&probe).unwrap_err();
 
     assert!(format!("{err:#}").contains("EUR"), "{err:#}");
 }
@@ -1722,4 +1749,114 @@ fn a_decision_with_no_price_takes_a_number_and_one_with_an_exit_on_the_price_non
             "D1-L-E", "D1-L-SL", "D1-L-TP", "D1-S-E", "D1-S-SL", "D1-S-TP"
         ]
     );
+}
+
+/// Gold's 7.5 bps stop on a limit of 2 hours, in 6 steps of 20 minutes, with a window of 6 steps.
+fn measuring_volatility() -> TargetSetter {
+    let label = RealizedVolLabel {
+        band: crate::model::config::Band {
+            floor: R::new(0.5),
+            ceiling: None,
+        },
+        sub_intervals: Some(6),
+        trailing: SignedDuration::from_hours(2),
+    };
+    let config = lot(wide_take_profit());
+    TargetSetter::sharing(
+        &config,
+        rule(),
+        &reading_its_quotes(&config),
+        &venue_of(commission()),
+        None,
+        Some(&label),
+    )
+    .unwrap()
+}
+
+/// Hands `setter`'s realized volatility a quote of `instrument_id` at the mid of each of `mids`,
+/// one on each step's end, the first at the epoch's step 1.
+fn quoting(setter: &TargetSetter, instrument_id: &str, mids: &[f64]) {
+    let warmup = feeding(setter);
+
+    for (step, &mid) in (1..).zip(mids) {
+        let ts = UnixNanos::from(step * 20 * 60 * 1_000_000_000);
+        let quote = QuoteTick::new(
+            InstrumentId::from(instrument_id),
+            Price::new(mid - 0.1, 2),
+            Price::new(mid + 0.1, 2),
+            Quantity::from(1),
+            Quantity::from(1),
+            ts,
+            ts,
+        );
+        warmup.on_quote(&quote).unwrap();
+    }
+}
+
+/// The read at the seventh step's end, when six returns have closed.
+fn seventh_step() -> UnixNanos {
+    UnixNanos::from(7 * 20 * 60 * 1_000_000_000)
+}
+
+fn measured(setter: &TargetSetter) -> Result<DecisionTargets, NoTarget> {
+    let probe = Probe::holding(Some(gold()));
+    probe.quoted(InstrumentId::from(GOLD), "4000.10");
+    setter.at(&probe, seventh_step()).unwrap()
+}
+
+#[rstest]
+fn a_trailing_volatility_short_of_its_window_sets_no_target() {
+    let setter = measuring_volatility();
+    let mids = [4000.0, 4004.0, 4000.0, 4004.0, 4000.0, 4004.0];
+    quoting(&setter, GOLD, &mids);
+
+    assert_eq!(
+        measured(&setter).map(drop),
+        Err(NoTarget::ColdVol(VolSeries::Ticks(TickSource::Quotes)))
+    );
+}
+
+#[rstest]
+fn a_trailing_volatility_of_nought_sets_no_target() {
+    let setter = measuring_volatility();
+    quoting(&setter, GOLD, &[4000.0; 7]);
+
+    assert_eq!(
+        measured(&setter).map(drop),
+        Err(NoTarget::FlatVol(VolSeries::Ticks(TickSource::Quotes)))
+    );
+}
+
+/// Six returns of `ln(4004 / 4000)`, `σ_base = √(6 / 6 · Σ)`, over `r` = 7.5 bps. Another
+/// instrument's quotes are not read.
+#[rstest]
+fn a_warm_trailing_volatility_is_set_over_one_r_of_the_unrounded_stop() {
+    let setter = measuring_volatility();
+    quoting(&setter, AUD, &[1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0]);
+    quoting(
+        &setter,
+        GOLD,
+        &[4000.0, 4004.0, 4000.0, 4004.0, 4000.0, 4004.0, 4000.0],
+    );
+
+    let base_vol = measured(&setter).unwrap().base_vol.unwrap().in_r().as_f64();
+
+    let expected = (6.0 * (4004f64 / 4000.0).ln().powi(2)).sqrt() / 0.00075;
+    assert!(
+        (base_vol - expected).abs() <= 1e-12 * expected,
+        "{base_vol}"
+    );
+}
+
+#[rstest]
+fn a_setter_without_a_label_sets_no_base_volatility() {
+    let probe = Probe::holding(Some(gold()));
+    probe.quoted(InstrumentId::from(GOLD), "4000.10");
+
+    let set = setter(&lot(wide_take_profit()))
+        .at(&probe, seventh_step())
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(set.base_vol, None);
 }

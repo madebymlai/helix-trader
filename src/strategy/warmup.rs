@@ -385,6 +385,24 @@ impl Warmup {
         self
     }
 
+    /// Returns the warmup that also requests the ticks of `ticks`, if the strategy does not read
+    /// them, and hands them to the harness's `indicator` (`feeding_ticks`).
+    ///
+    /// Live, the strategy subscribes to them too, so the live ticks go on from the history.
+    #[must_use]
+    pub fn requesting_ticks(
+        mut self,
+        ticks: &[TickSeries],
+        indicator: SharedActorIndicator,
+    ) -> Self {
+        for tick in ticks {
+            if !self.ticks.contains(tick) {
+                self.ticks.push(tick.clone());
+            }
+        }
+        self.feeding_ticks(ticks, indicator)
+    }
+
     /// Starts the warmup of `actor`, from its `on_start`.
     ///
     /// Live, it requests the warmup up to now as a new request group (see `start`). On a replay, it

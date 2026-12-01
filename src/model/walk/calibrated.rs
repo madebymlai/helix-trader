@@ -95,7 +95,7 @@ use nautilus_model::{
 use rstest::rstest;
 use rust_decimal::Decimal;
 
-use super::WalkForward;
+use super::{LevelJudged, WalkForward};
 use crate::{
     backtest::Commission,
     model::{
@@ -742,6 +742,7 @@ fn rows(stream: Stream) -> Vec<(PerSide<f64>, TargetRow)> {
                     short: outcome(drawn.realized.short, drawn.commission),
                 },
                 settled_at: UnixNanos::from(at + quarter() * i32::try_from(stream.spans).unwrap()),
+                volatility: None,
             };
             (drawn.expected, row)
         })
@@ -838,8 +839,14 @@ fn judge(
 ) -> Picks {
     let mut scored = walk.dataset.read(from, to).unwrap();
     scored.retain(|row| row.ts_event < UnixNanos::from(to));
-    let judged = walk.judged(&scored).unwrap();
-    let (long, short) = (judged.long.unwrap(), judged.short.unwrap());
+    let Levels {
+        primary: LevelJudged::Sides(primary),
+        meta,
+    } = walk.judged(&scored).unwrap()
+    else {
+        unreachable!("a stream's primary is a pair")
+    };
+    let (long, short) = (primary.long.unwrap(), primary.short.unwrap());
     let in_span: BTreeMap<UnixNanos, (PerSide<f64>, &TargetRow)> = rows
         .iter()
         .filter(|(_, row)| {
@@ -860,13 +867,16 @@ fn judge(
     let primary: Vec<(f64, f64)> = [long, short]
         .into_iter()
         .flatten()
-        .filter(|judged| judged.taken && judged.expected >= margin)
-        .map(|judged| (judged.trade.realized(), judged.expected))
+        .filter(|judged| matches!(judged.trade, Some((true, _))) && judged.expected >= margin)
+        .map(|judged| (judged.actual, judged.expected))
         .collect();
-    let meta: Option<Vec<(f64, f64)>> = judged.meta.map(|meta| {
+    let meta: Option<Vec<(f64, f64)>> = meta.map(|meta| {
+        let LevelJudged::One(meta) = meta else {
+            unreachable!("a stream's meta filters")
+        };
         meta.into_iter()
-            .filter(|judged| judged.taken)
-            .map(|judged| (judged.trade.realized(), judged.expected))
+            .filter(|judged| matches!(judged.trade, Some((true, _))))
+            .map(|judged| (judged.actual, judged.expected))
             .collect()
     });
     let r = |outcome: &Outcome| outcome.pnl.as_f64() / outcome.unit.as_f64();

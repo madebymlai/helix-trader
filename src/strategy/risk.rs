@@ -81,6 +81,13 @@ impl Display for R {
     }
 }
 
+impl Serialize for R {
+    /// Writes the text a config reads back (`Display`).
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 impl<'de> Deserialize<'de> for R {
     /// Reads the text (`from_str`), refusing a bare number.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

@@ -10,31 +10,38 @@
 //! lacks a retrain time, the earlier model set keeps deciding through that period.
 //!
 //! After the run (`WalkForward::scores`), each model is scored on the row of each decision in the
-//! dataset. The score uses the model set the strategy used at that decision, swapped in as the
-//! handle swaps it (`store::Swap`). A row whose model set fails its checks is decided by none.
-//! - A side's calibrated expected R, `E'`, is scored against the realized R of its trade.
-//! - The meta's `E'` is scored on the rows a side is picked on, against the R of the trade of the
-//!   side picked.
+//! dataset, level by level (`Scores`). The score uses the model set the strategy used at that
+//! decision, swapped in as the handle swaps it (`store::Swap`). A row whose model set fails its
+//! checks is decided by none.
+//! - A primary side's calibrated expected R, `E'`, is scored against the realized R of its trade.
+//! - A filtering meta's `E'` is scored on the rows a side is picked on, against the R of the trade
+//!   of the side picked.
+//! - A volatility primary's calibrated forecast `ŷ` is scored against its label `y`
+//!   (`volatility::label`).
+//! - A meta side's `E'` behind it is scored on the rows the primary passes, against the realized R
+//!   of its trade.
 //!
 //! Every model is out of sample on its rows. It is trained by the valid-from of its model set, on
 //! rows settled by then.
 //!
 //! Each model is scored on the rows it decided, beside its own baseline. The baseline is the
-//! uniqueness-weighted training mean of R on the rows that model was fitted on: a side's is its
-//! pair's (`store::Pair::baseline`), and the meta's its own (`store::ModelManifest::baseline`). A
-//! row decided with no model set has no score. The score gives skill, mean `R - E'`, calibration
-//! slope and top-decile gap (`score::ExpectedScore`), per retrain period and over the span. Beside
-//! it are the earnings in R (`earnings::Earnings`), with every trade of those rows, at the
-//! commission and at 1.5 times it.
+//! uniqueness-weighted training mean of the model's label on the rows that model was fitted on: a
+//! side's is its pair's (`store::Pair::baseline`), and a one-model level's its own
+//! (`store::ModelManifest::baseline`). A row decided with no model set has no score. The score
+//! gives skill, mean error, calibration slope and top-decile gap (`score::ExpectedScore`), per
+//! retrain period and over the span. Beside it are the earnings in R (`earnings::Earnings`), with
+//! every trade of those rows, at the commission and at 1.5 times it.
 //!
-//! The trades a side takes are those the decision itself picks for it (`DecidingModels::evaluate`),
-//! before any meta.
+//! The trades a pair's side takes are those the decision itself picks for it
+//! (`DecidingModels::evaluate`), before any filtering meta.
 //! - A row where both sides clear counts one trade, for the side expected the most.
 //! - A tie counts none.
 //!
-//! A meta takes the trades of the side picked that its margin accepts (`R::reached_by`).
-//! This judges the decision the handle returns, on the target's trade, at the events the strategy's
-//! event filter marks. What the strategy actually traded differs from it only where it filters the
+//! A filtering meta takes the trades of the side picked that its margin accepts
+//! (`R::reached_by`). A volatility primary has no trade of its own: every trade of its rows is the
+//! trade of the side its meta picks, and it takes those of the rows it passes. This judges the
+//! decision the handle returns, on the target's trade, at the events the strategy's event filter
+//! marks. What the strategy actually traded differs from it only where it filters the
 //! model's answer on account or execution state, such as an open position or a loss limit.
 
 use std::{collections::BTreeSet, fmt::Display};
@@ -44,13 +51,17 @@ use nautilus_core::UnixNanos;
 
 use super::{
     blueprint::Stored,
+    config::{Label, Level, Levels, Margin, NetR},
     dataset::{self, Dataset, DatasetRow},
-    deciding::{DecidingModels, MetaVerdict},
+    deciding::{DecidingModels, MetaVerdict, RowEvaluation},
     earnings::{Earnings, STRESS, Trade, in_r},
-    schedule::{Models, Schedule},
+    schedule::Schedule,
     score::ExpectedScore,
     store::{LoadedLevel, ModelStore},
+    targets::{PerSide, Side},
+    volatility,
 };
+use crate::strategy::risk::R;
 
 /// Checks the store before a backtest and scores the backtest after it, for one strategy.
 #[derive(Debug)]
@@ -60,10 +71,21 @@ pub struct WalkForward {
     models: ModelStore,
 }
 
-/// The out-of-sample scores of a backtest, one per model.
-///
-/// The meta's scores are on the rows a side is picked on.
-pub type Scores = Models<ModelScores>;
+/// The out-of-sample scores of a backtest, level by level.
+pub type Scores = Levels<LevelScores>;
+
+/// The out-of-sample scores of a level's models, by its label's rule.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a backtest's scores, one per level, built once"
+)]
+pub enum LevelScores {
+    /// A per-side `margin`'s: the model of each side traded, `None` for a side not traded.
+    Sides(PerSide<Option<ModelScores>>),
+    /// A single `margin`'s or a `realized_vol` label's one model.
+    One(ModelScores),
+}
 
 /// The out-of-sample scores of one model.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +112,25 @@ pub struct Period {
     pub score: ExpectedScore,
     /// What was earned on those rows: the trades taken, beside every trade.
     pub earnings: Earnings,
+}
+
+/// What the model sets in use said of each of a level's models, row by row, by its label's rule.
+enum LevelJudged {
+    Sides(PerSide<Option<Vec<Judged>>>),
+    One(Vec<Judged>),
+}
+
+/// What a model said of a row and what came of it.
+#[derive(Debug)]
+struct Judged {
+    valid_from: Timestamp,
+    ts_event: UnixNanos,
+    expected: f64,
+    /// The label the model expected: R, or the volatility's `y`.
+    actual: f64,
+    baseline: f64,
+    /// The trade of the row its earnings read, if any, and whether the decision took it.
+    trade: Option<(bool, Trade)>,
 }
 
 impl WalkForward {
@@ -128,6 +169,7 @@ impl WalkForward {
     /// - The span is empty.
     /// - The dataset lacks a day of it.
     /// - A model fails to predict.
+    /// - A row of a volatility primary lacks its volatility columns.
     /// - The dataset or the store cannot be read.
     pub fn scores(&self, start: Timestamp, end: Timestamp) -> anyhow::Result<Scores> {
         let times = self.schedule.times(start, end)?;
@@ -141,34 +183,40 @@ impl WalkForward {
         rows.retain(|row| row.ts_event < UnixNanos::from(end));
         let judged = self.judged(&rows)?;
         let scores = |judged: &Vec<Judged>| score(&times, (start, end), judged);
-        Ok(Scores {
-            long: judged.long.as_ref().map(scores),
-            short: judged.short.as_ref().map(scores),
-            meta: judged.meta.as_ref().map(scores),
-        })
+        Ok(judged.map(|_, level| match level {
+            LevelJudged::Sides(sides) => {
+                LevelScores::Sides(sides.as_ref().map(|side| side.as_ref().map(scores)))
+            }
+            LevelJudged::One(judged) => LevelScores::One(scores(judged)),
+        }))
     }
 
-    /// Returns what the model set in use at each of `rows` says of each model's trade.
+    /// Returns what the model set in use at each of `rows` says of each model's example.
     ///
-    /// A side's trade is its own. The meta's is the trade of the side picked
-    /// (`DecidingModels::evaluate`).
+    /// A primary side's example is on the side's trade. A filtering meta's example is on the trade
+    /// of the side picked (`DecidingModels::evaluate`). A volatility primary's is on its label, and
+    /// a meta side's behind it on its trade, on a row the primary passes.
     ///
     /// # Errors
     ///
-    /// Returns an error if the store cannot be listed, or a model fails to predict.
-    fn judged(&self, rows: &[DatasetRow]) -> anyhow::Result<Models<Vec<Judged>>> {
+    /// Returns an error if the store cannot be listed, a model fails to predict, or a row of a
+    /// volatility primary lacks its volatility columns.
+    fn judged(&self, rows: &[DatasetRow]) -> anyhow::Result<Levels<LevelJudged>> {
         let listed = self.models.model_sets()?;
         let mut model_sets = self.models.swap();
         let levels = self.models.levels();
-        let mut judged = Models {
-            long: None,
-            short: None,
-            meta: levels.meta.as_ref().map(|_| vec![]),
-        };
-
-        for side in levels.primary.sides() {
-            judged.set_side(side, vec![]);
-        }
+        let mut judged = levels.map(|_, level| match level.config().label {
+            Label::NetR(NetR {
+                margin: Margin::PerSide(margins),
+            }) => LevelJudged::Sides(PerSide {
+                long: margins.long.map(|_| vec![]),
+                short: margins.short.map(|_| vec![]),
+            }),
+            Label::NetR(NetR {
+                margin: Margin::Single(_),
+            })
+            | Label::RealizedVol(_) => LevelJudged::One(vec![]),
+        });
 
         for row in rows {
             let Ok(Some((valid_from, model_set))) =
@@ -176,59 +224,132 @@ impl WalkForward {
             else {
                 continue;
             };
-            let evaluation = DecidingModels::evaluate(model_set, &row.features, row.payoffs())?;
+            let base_vol = row.base_vol.map(R::new);
+            let evaluation =
+                DecidingModels::evaluate(model_set, &row.features, row.payoffs(), base_vol)?;
             let loaded = model_set.levels();
-            let LoadedLevel::Pair { pair, .. } = &loaded.primary else {
-                unreachable!("a primary with a `margin` is refused at load")
+            let judging = |trade: Trade, expected, baseline, taken| Judged {
+                valid_from,
+                ts_event: row.ts_event,
+                expected,
+                actual: trade.realized(),
+                baseline,
+                trade: Some((taken, trade)),
             };
 
-            for side in levels.primary.sides() {
-                if let Some(judged) = judged.side_mut(side) {
-                    judged.push(Judged {
+            match (evaluation, &loaded.primary, &loaded.meta, &mut judged) {
+                (
+                    RowEvaluation::Picking { expected, pick },
+                    LoadedLevel::Pair { pair, .. },
+                    meta,
+                    Levels {
+                        primary: LevelJudged::Sides(primary),
+                        meta: judged_meta,
+                    },
+                ) => {
+                    for side in Side::BOTH {
+                        if let Some(judged) = side_mut(primary, side) {
+                            let taken = pick.as_ref().is_some_and(|pick| pick.picked.side == side);
+                            judged.push(judging(
+                                row.trade(side),
+                                expected.of(side),
+                                pair.baseline(side),
+                                taken,
+                            ));
+                        }
+                    }
+
+                    if let (
+                        Some(pick),
+                        Some(LoadedLevel::Filter { model: filter, .. }),
+                        Some(LevelJudged::One(judged)),
+                    ) = (pick, meta, judged_meta)
+                        && let Some(verdict) = pick.meta
+                    {
+                        let (expected, taken) = match verdict {
+                            MetaVerdict::Accepted(r) => (r.as_f64(), true),
+                            MetaVerdict::Declined(r) => (r, false),
+                        };
+                        judged.push(judging(
+                            row.trade(pick.picked.side),
+                            expected,
+                            filter.baseline(),
+                            taken,
+                        ));
+                    }
+                }
+                (
+                    RowEvaluation::Passing {
+                        forecast,
+                        passed,
+                        sides,
+                    },
+                    LoadedLevel::Volatility { model, .. },
+                    Some(LoadedLevel::Pair { pair, .. }),
+                    Levels {
+                        primary: LevelJudged::One(primary),
+                        meta: Some(LevelJudged::Sides(meta)),
+                    },
+                ) => {
+                    primary.push(Judged {
                         valid_from,
                         ts_event: row.ts_event,
-                        trade: row.trade(side),
-                        expected: evaluation.expected.of(side),
-                        baseline: pair.baseline(side),
-                        taken: evaluation
-                            .pick
-                            .as_ref()
-                            .is_some_and(|pick| pick.picked.side == side),
+                        expected: forecast.calibrated(),
+                        actual: volatility::label(row.volatility()?),
+                        baseline: model.baseline(),
+                        trade: sides.picked.map(|picked| (passed, row.trade(picked.side))),
                     });
-                }
-            }
 
-            if let (Some(pick), Some(LoadedLevel::Filter { model: meta, .. }), Some(judged)) =
-                (evaluation.pick, &loaded.meta, judged.meta.as_mut())
-                && let Some(verdict) = pick.meta
-            {
-                let (expected, taken) = match verdict {
-                    MetaVerdict::Accepted(r) => (r.as_f64(), true),
-                    MetaVerdict::Declined(r) => (r, false),
-                };
-                judged.push(Judged {
-                    valid_from,
-                    expected,
-                    baseline: meta.baseline(),
-                    taken,
-                    ts_event: row.ts_event,
-                    trade: row.trade(pick.picked.side),
-                });
+                    if !passed {
+                        continue;
+                    }
+
+                    for side in Side::BOTH {
+                        if let Some(judged) = side_mut(meta, side) {
+                            let taken = sides.picked.is_some_and(|picked| picked.side == side);
+                            judged.push(judging(
+                                row.trade(side),
+                                sides.expected.of(side),
+                                pair.baseline(side),
+                                taken,
+                            ));
+                        }
+                    }
+                }
+                (_, primary, meta, _) => unreachable!(
+                    "the pair of a primary {primary:?} and a meta {meta:?} is refused at load"
+                ),
             }
         }
         Ok(judged)
     }
 }
 
-/// A model's expectation of a trade it decided, beside its baseline and whether it took it.
-struct Judged {
-    valid_from: Timestamp,
-    /// The decision's time.
-    ts_event: UnixNanos,
-    trade: Trade,
-    expected: f64,
-    baseline: f64,
-    taken: bool,
+impl LevelScores {
+    /// Returns the scores of the model of `side`, if the level is a pair trading it.
+    #[must_use]
+    pub const fn side(&self, side: Side) -> Option<&ModelScores> {
+        match self {
+            Self::Sides(sides) => sides.of(side).as_ref(),
+            Self::One(_) => None,
+        }
+    }
+
+    /// Returns the scores of the level's one model, if it has one.
+    #[must_use]
+    pub const fn one(&self) -> Option<&ModelScores> {
+        match self {
+            Self::Sides(_) => None,
+            Self::One(scores) => Some(scores),
+        }
+    }
+}
+
+fn side_mut<T>(sides: &mut PerSide<Option<T>>, side: Side) -> Option<&mut T> {
+    match side {
+        Side::Long => sides.long.as_mut(),
+        Side::Short => sides.short.as_mut(),
+    }
 }
 
 fn score(
@@ -248,8 +369,8 @@ fn score(
             .filter(|judged| from_ns <= judged.ts_event && judged.ts_event < to_ns)
         {
             period_models.insert(judged.valid_from);
-            rows.push((judged.expected, judged.trade.realized(), judged.baseline));
-            trades.push((judged.taken, judged.trade));
+            rows.push((judged.expected, judged.actual, judged.baseline));
+            trades.extend(judged.trade);
         }
         periods.push(Period {
             from,
@@ -270,22 +391,41 @@ fn score(
 
 impl Display for Scores {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (model, scores) in [
-            ("Long model", &self.long),
-            ("Short model", &self.short),
-            ("Meta model", &self.meta),
-        ] {
-            if let Some(scores) = scores {
-                sections(f, model, scores)?;
+        for (level, scores) in self.iter() {
+            // The one model of a primary is a volatility model, scored on its label: a primary
+            // labeled `net_r` is a pair (`Levels::paired`)
+            let error = match (level, scores) {
+                (Level::Primary, LevelScores::One(_)) => "y - ŷ",
+                _ => "R - E'",
+            };
+            let level = match level {
+                Level::Primary => "Primary",
+                Level::Meta => "Meta",
+            };
+
+            match scores {
+                LevelScores::Sides(sides) => {
+                    for side in Side::BOTH {
+                        if let Some(scores) = sides.of(side) {
+                            let model = format!("{level} {} model", side.name());
+                            sections(f, &model, error, scores)?;
+                        }
+                    }
+                }
+                LevelScores::One(scores) => {
+                    sections(f, &format!("{level} model"), error, scores)?;
+                }
             }
         }
         Ok(())
     }
 }
 
+/// Writes `model`'s sections, its mean error named `error`.
 fn sections(
     f: &mut std::fmt::Formatter<'_>,
     model: &str,
+    error: &str,
     scores: &ModelScores,
 ) -> std::fmt::Result {
     for period in &scores.periods {
@@ -301,18 +441,18 @@ fn sections(
             models.join(", ")
         };
         writeln!(f, "  Model valid from: {models}")?;
-        lines(f, period.score)?;
+        lines(f, error, period.score)?;
         earned(f, &period.earnings)?;
     }
     writeln!(f, "\n{model} scores, out of sample, over the span")?;
-    lines(f, scores.score)?;
+    lines(f, error, scores.score)?;
     earned(f, &scores.earnings)
 }
 
-fn lines(f: &mut std::fmt::Formatter<'_>, score: ExpectedScore) -> std::fmt::Result {
+fn lines(f: &mut std::fmt::Formatter<'_>, error: &str, score: ExpectedScore) -> std::fmt::Result {
     let value = |value: Option<f64>| value.map_or_else(|| "n/a".to_string(), |v| format!("{v:.6}"));
     writeln!(f, "  Skill: {}", value(score.skill))?;
-    writeln!(f, "  Mean R - E': {}", value(score.mean_error))?;
+    writeln!(f, "  Mean {error}: {}", value(score.mean_error))?;
     writeln!(f, "  Calibration slope: {}", value(score.slope))?;
     writeln!(f, "  Top-decile gap: {}", value(score.top_decile_gap))?;
     writeln!(f, "  Rows: {}", score.rows)
@@ -371,14 +511,14 @@ mod tests {
             blueprint::ModelBlueprint,
             calibration::{CenteredSlope, Ksplit, Line},
             config::{
-                Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
-                Traded,
+                Band, Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR,
+                RealizedVolLabel, SideMargin, Traded,
             },
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
             deciding::testing::AS_PREDICTED,
             earnings::Trades,
-            features::{FeatureSet, testing::last_mid},
+            features::{FeatureSet, LevelFeatures, testing::last_mid},
             learner::{LearnerConfig, TrainingSet},
             schedule::Retrain,
             store::{
@@ -386,9 +526,10 @@ mod tests {
                 StoredModelSet,
             },
             targets::{
-                BracketSpec, Distance, Exit, Outcome, Outcomes, PerSide, Side, Target,
-                TargetConfig, TargetRow,
+                BracketSpec, Distance, Exit, Outcome, Outcomes, PerSide, RealizedVolColumns, Side,
+                Target, TargetConfig, TargetRow,
             },
+            volatility::Smearing,
         },
         strategy::{requirements::DataRequirements, risk::R},
     };
@@ -530,6 +671,7 @@ mod tests {
                 long: outcome(long),
                 short: outcome(short),
             },
+            volatility: None,
             settled_at: UnixNanos::from(at(time) + SignedDuration::from_hours(1)),
         }
     }
@@ -593,6 +735,13 @@ mod tests {
             ModelRole::Meta => (
                 primary.side_names(&payoff),
                 Some(ModelCalibration::Centered(CALIBRATION)),
+            ),
+            ModelRole::Volatility => (
+                primary.names().to_vec(),
+                Some(ModelCalibration::Smeared {
+                    line: AS_PREDICTED,
+                    smearing: Smearing::fit(&[(0.0, 0.0)]).unwrap(),
+                }),
             ),
         };
         let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
@@ -730,6 +879,23 @@ mod tests {
         }
     }
 
+    fn long_of(scores: &Scores) -> ModelScores {
+        scores.primary.side(Side::Long).cloned().unwrap()
+    }
+
+    fn short_of(scores: &Scores) -> ModelScores {
+        scores.primary.side(Side::Short).cloned().unwrap()
+    }
+
+    fn meta_of(scores: &Scores) -> ModelScores {
+        scores
+            .meta
+            .as_ref()
+            .and_then(LevelScores::one)
+            .cloned()
+            .unwrap()
+    }
+
     fn close(actual: Option<f64>, expected: f64) {
         let actual = actual.unwrap();
         assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
@@ -745,7 +911,7 @@ mod tests {
             .scores(at("2026-01-07T00:00:00Z"), at("2026-01-09T00:00:00Z"))
             .unwrap();
 
-        let long = scores.long.as_ref().unwrap();
+        let long = &long_of(&scores);
         let [first, second] = &long.periods[..] else {
             panic!("{scores:?}");
         };
@@ -775,7 +941,7 @@ mod tests {
         close(span.skill, 1.0 - 4.94 * 9.0 / 68.0);
         close(span.mean_error, -1.8 / 5.0);
         close(span.slope, 0.44 / 0.372);
-        let short = scores.short.as_ref().unwrap().periods[0].score;
+        let short = short_of(&scores).periods[0].score;
         close(short.skill, 1.0 - 3.89 / 4.0);
         close(short.slope, -70.0 / 19.0);
     }
@@ -830,11 +996,7 @@ mod tests {
 
         let scores = one_sided_scores(dir.path(), side);
 
-        let traded = match side {
-            Side::Long => scores.long.as_ref(),
-            Side::Short => scores.short.as_ref(),
-        }
-        .unwrap();
+        let traded = scores.primary.side(side).unwrap();
         let [first, second] = &traded.periods[..] else {
             panic!("{scores:?}");
         };
@@ -914,13 +1076,18 @@ mod tests {
         let row = &rows[0];
 
         let taken = deciding
-            .decide(start, &row.features, row.payoffs())
+            .decide(
+                start,
+                &row.features,
+                row.payoffs(),
+                row.base_vol.map(R::new),
+            )
             .unwrap();
         let scores = walk.scores(start, end).unwrap();
 
         if has_meta {
             assert_eq!(taken, None);
-            let meta = scores.meta.unwrap();
+            let meta = meta_of(&scores);
             assert_eq!(meta.score.rows, 1);
             close(meta.score.mean_error, -0.70);
             assert_eq!(meta.earnings.taken.count, 0);
@@ -930,7 +1097,7 @@ mod tests {
             close(Some(taken.expected_r.as_f64()), 0.30);
             assert_eq!(taken.meta_expected_r, None);
         }
-        let (long, short) = (scores.long.unwrap(), scores.short.unwrap());
+        let (long, short) = (long_of(&scores), short_of(&scores));
         assert_eq!((long.score.rows, short.score.rows), (1, 1));
         close(long.score.mean_error, -1.30);
         close(short.score.mean_error, 0.80);
@@ -961,7 +1128,7 @@ mod tests {
 
         let scores = opposed_scores(dir.path());
 
-        let (long, short) = (scores.long.unwrap(), scores.short.unwrap());
+        let (long, short) = (long_of(&scores), short_of(&scores));
         trades_are(long.periods[0].earnings.taken, 2, 0.0);
         close(long.periods[0].earnings.taken.win_rate, 0.5);
         trades_are(short.periods[0].earnings.taken, 1, 1.0);
@@ -978,7 +1145,7 @@ mod tests {
 
         let scores = opposed_scores(dir.path());
 
-        let (long, short) = (scores.long.unwrap(), scores.short.unwrap());
+        let (long, short) = (long_of(&scores), short_of(&scores));
         trades_are(long.periods[0].earnings.taken_stressed, 2, -0.05);
         trades_are(short.periods[0].earnings.taken_stressed, 1, 0.95);
         trades_are(long.earnings.taken_stressed, 3, 1.0 / 3.0 - 0.05);
@@ -991,7 +1158,7 @@ mod tests {
 
         let scores = opposed_scores(dir.path());
 
-        let (long, short) = (scores.long.unwrap(), scores.short.unwrap());
+        let (long, short) = (long_of(&scores), short_of(&scores));
         trades_are(long.periods[0].earnings.every, 3, -1.0 / 3.0);
         trades_are(short.periods[0].earnings.every, 3, 1.0 / 3.0);
         trades_are(long.periods[1].earnings.every, 2, 1.0);
@@ -1008,7 +1175,7 @@ mod tests {
 
         let scores = opposed_scores(dir.path());
 
-        let (long, short) = (scores.long.unwrap(), scores.short.unwrap());
+        let (long, short) = (long_of(&scores), short_of(&scores));
         let (first_long, first_short) = (long.periods[0].score, short.periods[0].score);
         assert_eq!((first_long.rows, first_short.rows), (3, 3));
         close(first_long.skill, 1.0 - 4.29 / 4.0);
@@ -1027,7 +1194,7 @@ mod tests {
             .scores(at("2026-01-07T00:00:00Z"), at("2026-01-09T00:00:00Z"))
             .unwrap();
 
-        for side in [scores.long.unwrap(), scores.short.unwrap()] {
+        for side in [long_of(&scores), short_of(&scores)] {
             assert_eq!(side.earnings.taken.count, 0, "{side:?}");
             assert_eq!(side.earnings.taken_stressed.count, 0, "{side:?}");
             assert_eq!(side.earnings.every.count, 5, "{side:?}");
@@ -1086,8 +1253,8 @@ mod tests {
 
         let scores = walk.scores(seventh, eighth).unwrap();
 
-        assert_eq!(scores.long.unwrap().earnings.taken.count, 0);
-        assert_eq!(scores.short.unwrap().earnings.taken.count, 0);
+        assert_eq!(long_of(&scores).earnings.taken.count, 0);
+        assert_eq!(short_of(&scores).earnings.taken.count, 0);
     }
 
     /// It predicts the first feature of the row, `x`, and expects the primary's `E'` plus
@@ -1143,9 +1310,7 @@ mod tests {
             })
             .collect();
 
-        let meta = opposed_meta_scores_of(dir.path(), &config, &at_two)
-            .meta
-            .unwrap();
+        let meta = meta_of(&opposed_meta_scores_of(dir.path(), &config, &at_two));
 
         trades_are(meta.earnings.taken, 3, 1.0 / 6.0);
         trades_are(meta.earnings.every, 5, 0.1);
@@ -1155,7 +1320,7 @@ mod tests {
     fn a_metas_earnings_read_the_trades_of_the_side_picked_from_its_margin() {
         let dir = tempfile::tempdir().unwrap();
 
-        let meta = opposed_meta_scores(dir.path()).meta.unwrap();
+        let meta = meta_of(&opposed_meta_scores(dir.path()));
 
         trades_are(meta.periods[0].earnings.taken, 2, 0.0);
         trades_are(meta.periods[0].earnings.every, 3, 1.0 / 3.0);
@@ -1171,7 +1336,7 @@ mod tests {
     fn the_metas_expected_r_is_scored_on_the_trades_of_the_side_picked() {
         let dir = tempfile::tempdir().unwrap();
 
-        let meta = opposed_meta_scores(dir.path()).meta.unwrap();
+        let meta = meta_of(&opposed_meta_scores(dir.path()));
 
         let score = meta.score;
         assert_eq!(score.rows, 5);
@@ -1187,8 +1352,8 @@ mod tests {
 
         let scores = opposed_meta_scores(dir.path());
 
-        trades_are(scores.long.unwrap().earnings.taken, 3, 1.0 / 3.0);
-        trades_are(scores.short.unwrap().earnings.taken, 2, 0.0);
+        trades_are(long_of(&scores).earnings.taken, 3, 1.0 / 3.0);
+        trades_are(short_of(&scores).earnings.taken, 2, 0.0);
     }
 
     /// The 8th's level model has another fingerprint, which is refused as it loads.
@@ -1211,7 +1376,7 @@ mod tests {
             .scores(at("2026-01-07T00:00:00Z"), at("2026-01-09T00:00:00Z"))
             .unwrap();
 
-        for side in [scores.long.unwrap(), scores.short.unwrap()] {
+        for side in [long_of(&scores), short_of(&scores)] {
             let [first, second] = &side.periods[..] else {
                 panic!("{side:?}");
             };
@@ -1251,7 +1416,7 @@ mod tests {
             .scores(at("2026-01-07T00:00:00Z"), at("2026-01-09T00:00:00Z"))
             .unwrap();
 
-        let meta = scores.meta.unwrap();
+        let meta = meta_of(&scores);
         assert_eq!(meta.periods[0].score.rows, 3, "{meta:?}");
         assert_eq!(
             meta.periods[0].models,
@@ -1264,7 +1429,7 @@ mod tests {
             [at("2026-01-08T00:00:00Z")],
             "{meta:?}"
         );
-        trades_are(scores.long.unwrap().periods[1].earnings.taken, 1, 1.0);
+        trades_are(long_of(&scores).periods[1].earnings.taken, 1, 1.0);
     }
 
     #[rstest]
@@ -1278,7 +1443,7 @@ mod tests {
             .scores(at("2026-01-07T00:00:00Z"), at("2026-01-09T00:00:00Z"))
             .unwrap();
 
-        let long = scores.long.unwrap();
+        let long = long_of(&scores);
         let first = &long.periods[0];
         assert!(first.models.is_empty(), "{first:?}");
         assert_eq!(first.score, ExpectedScore::default());
@@ -1309,7 +1474,7 @@ mod tests {
             .scores(at("2026-01-07T00:00:00Z"), at("2026-01-09T00:00:00Z"))
             .unwrap();
 
-        let first = &scores.long.unwrap().periods[0];
+        let first = &long_of(&scores).periods[0];
         assert_eq!(
             first.models,
             [at("2026-01-07T00:00:00Z"), at("2026-01-07T12:00:00Z")]
@@ -1355,19 +1520,21 @@ mod tests {
             every_stressed: trades(3, Some(-0.3)),
         };
         let scores = Scores {
-            long: None,
-            short: Some(ModelScores {
-                periods: vec![Period {
-                    from: at("2026-01-07T00:00:00Z"),
-                    to: at("2026-01-08T00:00:00Z"),
-                    models: vec![at("2026-01-07T00:00:00Z")],
-                    score,
-                    earnings,
-                }],
-                score: ExpectedScore::default(),
-                earnings: Earnings::default(),
+            primary: LevelScores::Sides(PerSide {
+                long: None,
+                short: Some(ModelScores {
+                    periods: vec![Period {
+                        from: at("2026-01-07T00:00:00Z"),
+                        to: at("2026-01-08T00:00:00Z"),
+                        models: vec![at("2026-01-07T00:00:00Z")],
+                        score,
+                        earnings,
+                    }],
+                    score: ExpectedScore::default(),
+                    earnings: Earnings::default(),
+                }),
             }),
-            meta: Some(ModelScores {
+            meta: Some(LevelScores::One(ModelScores {
                 periods: vec![],
                 score: ExpectedScore {
                     rows: 2,
@@ -1377,13 +1544,13 @@ mod tests {
                     top_decile_gap: None,
                 },
                 earnings: Earnings::default(),
-            }),
+            })),
         };
 
         assert_eq!(
             scores.to_string(),
             "
-Short model scores, out of sample, from 2026-01-07T00:00:00Z to 2026-01-08T00:00:00Z
+Primary short model scores, out of sample, from 2026-01-07T00:00:00Z to 2026-01-08T00:00:00Z
   Model valid from: 2026-01-07T00:00:00Z
   Skill: 0.750000
   Mean R - E': -0.250000
@@ -1399,7 +1566,7 @@ Short model scores, out of sample, from 2026-01-07T00:00:00Z to 2026-01-08T00:00
   Expectancy of the trades taken at 1.5x the commission: 0.450000R
   Expectancy of every trade at 1.5x the commission: -0.300000R
 
-Short model scores, out of sample, over the span
+Primary short model scores, out of sample, over the span
   Skill: n/a
   Mean R - E': n/a
   Calibration slope: n/a
@@ -1443,8 +1610,15 @@ Meta model scores, out of sample, over the span
         config
     }
 
+    /// A primary pair's long and short, then its filtering meta, or a volatility primary, then its
+    /// meta's long and short.
     #[rstest]
-    fn the_long_the_short_then_the_meta_models_scores_follow_in_the_report() {
+    #[case::a_primary_pair(true, &["Primary long model", "Primary short model", "Meta model"])]
+    #[case::a_volatility_primary(false, &["Primary model", "Meta long model", "Meta short model"])]
+    fn each_levels_models_scores_follow_in_the_report_named_by_their_level(
+        #[case] primary_pair: bool,
+        #[case] headings: &[&str],
+    ) {
         let score = ExpectedScore::default();
         let scores = ModelScores {
             periods: vec![Period {
@@ -1457,10 +1631,21 @@ Meta model scores, out of sample, over the span
             score,
             earnings: Earnings::default(),
         };
-        let scores = Scores {
+        let pair = LevelScores::Sides(PerSide {
             long: Some(scores.clone()),
             short: Some(scores.clone()),
-            meta: Some(scores),
+        });
+        let one = LevelScores::One(scores);
+        let scores = if primary_pair {
+            Scores {
+                primary: pair,
+                meta: Some(one),
+            }
+        } else {
+            Scores {
+                primary: one,
+                meta: Some(pair),
+            }
         };
 
         let text = scores.to_string();
@@ -1469,8 +1654,47 @@ Meta model scores, out of sample, over the span
             text.find(&format!("\n{heading} scores, out of sample, over the span"))
                 .unwrap_or_else(|| panic!("no {heading}: {text}"))
         };
-        assert!(at("Long model") < at("Short model"), "{text}");
-        assert!(at("Short model") < at("Meta model"), "{text}");
+
+        for pair in headings.windows(2) {
+            assert!(at(pair[0]) < at(pair[1]), "{text}");
+        }
+        assert_eq!(text.matches("over the span").count(), 3, "{text}");
+    }
+
+    /// A volatility primary's error is its label's, `y − ŷ`, its meta's sides' that of their R.
+    #[rstest]
+    fn a_volatility_primarys_mean_error_reads_as_its_labels_and_its_metas_as_their_r() {
+        let scores = ModelScores {
+            periods: vec![],
+            score: ExpectedScore {
+                rows: 2,
+                skill: None,
+                mean_error: Some(-0.125),
+                slope: None,
+                top_decile_gap: None,
+            },
+            earnings: Earnings::default(),
+        };
+        let scores = Scores {
+            primary: LevelScores::One(scores.clone()),
+            meta: Some(LevelScores::Sides(PerSide {
+                long: Some(scores.clone()),
+                short: Some(scores),
+            })),
+        };
+
+        let text = scores.to_string();
+
+        let errors: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.strip_suffix(": -0.125000"))
+            .filter(|line| line.contains("Mean"))
+            .collect();
+        assert_eq!(
+            errors,
+            ["  Mean y - ŷ", "  Mean R - E'", "  Mean R - E'"],
+            "{text}"
+        );
     }
 
     fn never() -> ModelConfig {
@@ -1575,7 +1799,7 @@ Meta model scores, out of sample, over the span
 
         let scores = walk.scores(at(span.0), at(span.1)).unwrap();
 
-        let long = scores.long.unwrap();
+        let long = long_of(&scores);
         let [period] = &long.periods[..] else {
             panic!("{long:?}");
         };
@@ -1600,7 +1824,7 @@ Meta model scores, out of sample, over the span
 
         let scores = walk.scores(at(span.0), at(span.1)).unwrap();
 
-        let long = scores.long.unwrap();
+        let long = long_of(&scores);
         let [period] = &long.periods[..] else {
             panic!("{long:?}");
         };
@@ -1620,7 +1844,7 @@ Meta model scores, out of sample, over the span
             .scores(at("2026-01-07T00:00:00Z"), at("2026-01-09T00:00:00Z"))
             .unwrap();
 
-        let long = scores.long.unwrap();
+        let long = long_of(&scores);
         let second = &long.periods[1];
         assert_eq!(second.models, [at("2026-01-07T00:00:00Z")]);
         let second = second.score;
@@ -1806,6 +2030,7 @@ Meta model scores, out of sample, over the span
                         },
                     },
                     settled_at: UnixNanos::from(when + quarter),
+                    volatility: None,
                 }
             })
             .collect();
@@ -1837,7 +2062,12 @@ Meta model scores, out of sample, over the span
 
         for row in &test_rows {
             if let Some(taken) = deciding
-                .decide(Timestamp::from(row.ts_event), &row.features, row.payoffs())
+                .decide(
+                    Timestamp::from(row.ts_event),
+                    &row.features,
+                    row.payoffs(),
+                    None,
+                )
                 .unwrap()
                 && let Some(meta_e) = taken.meta_expected_r
             {
@@ -1845,7 +2075,8 @@ Meta model scores, out of sample, over the span
             }
         }
         let walk = bp.walk_forward(&catalog, &models).unwrap();
-        let meta = walk.scores(train_at, test_end).unwrap().meta.unwrap();
+        let scores = walk.scores(train_at, test_end).unwrap();
+        let meta = scores.meta.as_ref().unwrap().one().unwrap();
         let mean_error = meta.score.mean_error.unwrap();
         let skill = meta.score.skill.unwrap();
         assert!(
@@ -1857,5 +2088,138 @@ Meta model scores, out of sample, over the span
             "meta mean_error exploded to {mean_error:+.3}R"
         );
         assert!(skill > -0.1, "meta skill collapsed to {skill:+.3}");
+    }
+
+    /// A volatility primary passing from 1R, and a meta behind it picking either side from nought.
+    fn behind_volatility() -> ModelConfig {
+        let mut config = config();
+        config.levels.primary.label = Label::RealizedVol(RealizedVolLabel {
+            band: Band {
+                floor: R::new(1.0),
+                ceiling: None,
+            },
+            sub_intervals: None,
+            trailing: SignedDuration::from_hours(24),
+        });
+        config.levels.meta = Some(level(
+            24,
+            NetR {
+                margin: Margin::PerSide(Margins {
+                    long: Some(SideMargin::AtLeast(R::new(0.0))),
+                    short: Some(SideMargin::AtLeast(R::new(0.0))),
+                }),
+            },
+        ));
+        config
+    }
+
+    /// `row` with its `base_vol` `base` and its label `y`.
+    fn volatility_row(time: &str, feature: f64, wins: bool, (base, y): (f64, f64)) -> TargetRow {
+        TargetRow {
+            volatility: Some(RealizedVolColumns {
+                realized_vol: R::new(base * f64::exp(y)),
+                base_vol: R::new(base),
+            }),
+            ..row(time, feature, wins)
+        }
+    }
+
+    /// Valid from the 7th: a primary forecasting `ŷ = mid`, so `base_vol · e^mid`, and behind it a
+    /// pair of fakes under which the long expects the mid and the short 0.5R, each row then the
+    /// forecast.
+    fn publish_volatility(dir: &Path, config: &ModelConfig) {
+        let fingerprint = dataset(dir, config).fingerprint().to_string();
+        let primary = model_of(config, ModelRole::Volatility, fingerprint.clone(), 0.0);
+        let names = LevelFeatures::forecast_names(
+            features()
+                .level(Level::Meta)
+                .pair_names(&config.target.payoff_names()),
+        );
+        let component = |role| {
+            let mut model = model_of(config, role, fingerprint.clone(), 0.0);
+            let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
+            model.model = LearnerConfig::Fake {}.fit(&set).unwrap().save().unwrap();
+            model.manifest.feature_names = names.clone();
+            Box::new(model)
+        };
+        models(dir, config)
+            .publish(&StoredModelSet {
+                valid_from: at("2026-01-07T00:00:00Z"),
+                levels: Levels {
+                    primary: StoredLevel::One(Box::new(primary)),
+                    meta: Some(StoredLevel::Orthogonal {
+                        level: component(ModelRole::Level),
+                        side_call: component(ModelRole::SideCall),
+                        calibration: opposed(0.5),
+                    }),
+                },
+            })
+            .unwrap();
+    }
+
+    /// Over the 7th, the primary forecasts `e^0.8 = 2.2R`, passing, `e^-1 = 0.37R`, holding, and
+    /// `4 e^0.2 = 4.9R`, passing. Behind it the long is picked at 02:00, and the short at 04:00
+    /// and 06:00.
+    fn volatility_scores(dir: &Path) -> Scores {
+        let config = behind_volatility();
+        let walk = walk_of(dir, &config);
+        dataset(dir, &config)
+            .write(
+                &[
+                    volatility_row("2026-01-07T02:00:00Z", 0.8, true, (1.0, 1.0)),
+                    volatility_row("2026-01-07T04:00:00Z", -1.0, false, (1.0, -1.0)),
+                    volatility_row("2026-01-07T06:00:00Z", 0.2, true, (4.0, 0.0)),
+                ],
+                at("2026-01-07T00:00:00Z"),
+                at("2026-01-08T01:00:00Z"),
+            )
+            .unwrap();
+        publish_volatility(dir, &config);
+        walk.scores(at("2026-01-07T00:00:00Z"), at("2026-01-08T00:00:00Z"))
+            .unwrap()
+    }
+
+    /// `ŷ` against `y` on each row: (0.8, 1), (-1, -1) and (0.2, 0), beside a baseline of nought.
+    #[rstest]
+    fn a_volatility_primary_is_scored_on_its_label_on_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let scores = volatility_scores(dir.path());
+
+        let primary = scores.primary.one().unwrap();
+        assert_eq!(primary.score.rows, 3);
+        close(primary.score.mean_error, 0.0);
+        close(primary.score.skill, 1.0 - 0.08 / 2.0);
+    }
+
+    /// Every trade is the meta's pick, +1R at 02:00, +1R at 04:00 and -1R at 06:00, and the primary
+    /// takes those of 02:00 and 06:00.
+    #[rstest]
+    fn a_volatility_primarys_earnings_are_its_metas_picks_taken_where_it_passes() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let scores = volatility_scores(dir.path());
+
+        let earnings = scores.primary.one().unwrap().earnings;
+        trades_are(earnings.every, 3, 1.0 / 3.0);
+        trades_are(earnings.taken, 2, 0.0);
+    }
+
+    #[rstest]
+    fn a_metas_sides_behind_a_volatility_primary_are_scored_on_the_rows_it_passes() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let scores = volatility_scores(dir.path());
+
+        let meta = scores.meta.as_ref().unwrap();
+        let (long, short) = (
+            meta.side(Side::Long).unwrap(),
+            meta.side(Side::Short).unwrap(),
+        );
+        assert_eq!((long.score.rows, short.score.rows), (2, 2));
+        close(long.score.mean_error, (0.2 + 0.8) / 2.0);
+        close(short.score.mean_error, -1.5);
+        trades_are(long.earnings.taken, 1, 1.0);
+        trades_are(short.earnings.taken, 1, -1.0);
     }
 }

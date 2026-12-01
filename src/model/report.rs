@@ -8,11 +8,11 @@
 //! - The wall time, CPU time (user and system) and peak memory of the train process.
 //! - The dataset days read, built or cached.
 //! - The rows and independent horizons (`spans::Horizons`) of the windows of the primary, the
-//!   out-of-fold pair and the meta, and of each level's smallest fold training set (by horizons),
-//!   beside each level's `min_horizons`.
+//!   out-of-fold primary and the meta, and of each level's smallest fold training set (by
+//!   horizons), beside each level's `min_horizons`.
 //! - Each level's picks once it is calibrated: the rows of its window its rule picks on the
-//!   out-of-fold predictions it was calibrated on (`train::Rows::picked`). No count is a warning
-//!   or a failure.
+//!   out-of-fold predictions it was calibrated on (`train::Rows::picked`), a volatility primary's
+//!   the rows its band passes. No count is a warning or a failure.
 //!
 //! The process figures are read once at the end of a train (`Meter::lap`). Wall time comes from
 //! Nautilus' real-time clock. CPU time and peak memory come from `getrusage` (`RUSAGE_SELF`),
@@ -171,7 +171,7 @@ impl Display for Report<'_> {
 
         for (name, rows) in [
             ("primary", primary),
-            ("out-of-fold pair", out_of_fold),
+            ("out-of-fold primary", out_of_fold),
             ("meta", meta),
         ] {
             if let Some(Rows {
@@ -297,9 +297,9 @@ mod tests {
              \x20 Rows of the primary: 46 in the window (11.50 horizons), 34 fitting the smallest \
              fold (8.50 horizons), min_horizons 1\n\
              \x20 Picks of the primary: 0 of 46 rows\n\
-             \x20 Rows of the out-of-fold pair: 44 in the window (44.00 horizons), 33 fitting the \
-             smallest fold (33.00 horizons), min_horizons 1\n\
-             \x20 Picks of the out-of-fold pair: 44 of 44 rows\n\
+             \x20 Rows of the out-of-fold primary: 44 in the window (44.00 horizons), 33 fitting \
+             the smallest fold (33.00 horizons), min_horizons 1\n\
+             \x20 Picks of the out-of-fold primary: 44 of 44 rows\n\
              \x20 Rows of the meta: 24 in the window (12.00 horizons), 18 fitting the smallest \
              fold (9.00 horizons), min_horizons 2\n\
              \x20 Picks of the meta: 7 of 24 rows\n"
@@ -328,8 +328,8 @@ mod tests {
              \x20 CPU time: 1.250 s user, 0.125 s system\n\
              \x20 Peak memory: 150.0 MiB\n\
              \x20 Dataset days: 3 built, 0 cached\n\
-             \x20 Rows of the out-of-fold pair: 12 in the window (12.00 horizons), 0 fitting the \
-             smallest fold (0.00 horizons), min_horizons 1\n"
+             \x20 Rows of the out-of-fold primary: 12 in the window (12.00 horizons), 0 fitting \
+             the smallest fold (0.00 horizons), min_horizons 1\n"
         );
     }
 

@@ -165,6 +165,14 @@ Each entry is tagged with its R in money (`orders::entry_risk`), its stake's mul
 
 A model strategy sends its decision's trade the same way, at a stake and rates of its own: `decision.trade().send(self, stake, rates)`. The entry also carries the decision's expected R. The model itself is priced at the reference stake, sized at a fixed equity through `trade.send_at` (see [model strategies](../model/README.md#reference-stake-and-the-strategys-stake)).
 
+A model decision behind a volatility primary also carries the forecast volatility of its trade's horizon, `decision.volatility`, a `VolatilityForecast` in units of one R (see [model strategies](../model/README.md#cadence-and-decision)). A strategy sizing by it picks its multiple `k` from the statistic its rule needs:
+
+- `geometric_mean()`, `base_vol · e^ŷ`, the quantity the band passes, to read what the band read.
+- `root_mean_square()`, `√E[σ² | x]`, to target a volatility, `k` the target over it.
+- `inverse_mean()`, `E[1 / σ | x]`, to size inversely to volatility, `k` in proportion to it.
+
+Each is corrected by the smearing factors fitted on the residuals of the calibrated out-of-fold predictions, so none assumes Gaussian errors, and none is exposed as a bare volatility. The models stay priced at the reference stake whatever `k`.
+
 ### Account and equity
 
 The account is the one Nautilus' risk engine checks the orders against (Nautilus' execution guide, `concepts/execution`, "Account selection"). It is the account the cache registers for the execution client routed for the instrument's venue, else for the default client (`Cache::client_id_for_venue`, then `Cache::account_id_for_client`), else the account issued under the instrument's venue.

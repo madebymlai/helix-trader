@@ -94,6 +94,7 @@ impl ModelBlueprint {
             &self.features,
             self.config.decision,
             &self.config.target,
+            self.config.realized_vol(),
             &self.requirements,
             &self.config.dataset,
         )

@@ -25,6 +25,8 @@
 //! - An exit is on the price.
 //! - A size rounds down to zero.
 //! - The ATR is not yet initialized or is nought.
+//! - Under a `realized_vol` label, its trailing realized volatility holds fewer steps than its
+//!   window or is nought (`TargetVol`).
 //!
 //! `AverageTrueRange::new` builds the ATR as the config is validated, so an argument Nautilus
 //! refuses panics at load. The ATR reads Nautilus' bars of the instrument at `bar_interval` (the
@@ -53,8 +55,16 @@
 //! The names of the payoff features (`PayoffFeature`) are written here alone
 //! (`TargetConfig::payoff_names`), in the order of the values.
 //!
-//! Once both sides have an outcome, the decision's `TargetRow` is published on the message bus. A
-//! decision is unsettled if:
+//! Under a `realized_vol` label (`config::RealizedVolLabel`), the setter holds the label's trailing
+//! estimator beside the ATR, read from the series `TargetConfig::vol_series` picks by the ATR's
+//! rule, and reads `σ_base` at each decision. In a dataset run the targets also open a forward
+//! estimator at each decision, over `[t, t + limit]`, and set an alert at its end. The row's
+//! columns (`RealizedVolColumns`) are each σ over the decision's `r`, its one R before it goes on a
+//! tick over the reference price (`BaseVol`).
+//!
+//! Once both sides have an outcome, and under a `realized_vol` label once the horizon's alert has
+//! fired too, the decision's `TargetRow` is published on the message bus, settled at the later of
+//! its last close and its horizon's end. A decision is unsettled if:
 //!
 //! - The venue rejects its order.
 //! - Its entry has not filled by its time limit.
@@ -105,8 +115,9 @@ use nautilus_common::{
     },
     cache::CacheApi,
     config::{ConfigError, ConfigErrorCollector, ConfigResult},
+    timer::TimeEvent,
 };
-use nautilus_core::UnixNanos;
+use nautilus_core::{DurationNanos, UnixNanos};
 use nautilus_indicators::{indicator::Indicator, volatility::atr::AverageTrueRange};
 use nautilus_model::{
     data::{
@@ -126,10 +137,12 @@ use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
 use super::{
+    config::RealizedVolLabel,
     dataset::DatasetVenue,
     decide::{self, DecisionRule, FeatureRow},
     features::Fingerprint,
     handle::SettledRows,
+    realized_vol::{ForwardVol, NoVol, RealizedVol, TickSource, TrailingVol},
 };
 use crate::{
     backtest::{self, Commission},
@@ -137,8 +150,8 @@ use crate::{
         AtrArgs, IndicatorArgs, TradedInstrument,
         conversions::{Conversions, Rates},
         orders::{self, Bracket, Exits, OrderIds, Trade, worth},
-        requirements::DataRequirements,
-        risk::{Risk, Stake},
+        requirements::{DataRequirements, TickSeries},
+        risk::{R, Risk, Stake},
         warmup::{self, Warmup},
     },
 };
@@ -252,6 +265,15 @@ const ATR_UNITS: [BarAggregation; 5] = [
     BarAggregation::Millisecond,
 ];
 
+/// The series of the traded instrument a `realized_vol` label reads (`TargetConfig::vol_series`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolSeries {
+    /// Its quotes' mids or its trades' prices.
+    Ticks(TickSource),
+    /// The strategy's own bars of it, by their highs and lows.
+    Bars(BarType),
+}
+
 /// The ATR a target runs, with `args` on bars of `bar_type` (`TargetConfig::atr_bars`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AtrBars {
@@ -296,8 +318,21 @@ pub struct TargetRow {
     pub payoff: PerSide<Vec<f64>>,
     /// The target's outcomes.
     pub outcomes: Outcomes,
-    /// When the last of its positions closed.
+    /// The columns of a `realized_vol` label, if the targets measure one.
+    pub volatility: Option<RealizedVolColumns>,
+    /// When the last of its positions closed or, under a `realized_vol` label, its horizon ended,
+    /// the later of the two.
     pub settled_at: UnixNanos,
+}
+
+/// The columns of a `realized_vol` label at a decision, each a realized volatility in units of its
+/// one R (`BaseVol`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RealizedVolColumns {
+    /// `σ_fwd` over the decision's horizon, `[t, t + limit]`.
+    pub realized_vol: R,
+    /// `σ_base` over the trailing window at the decision.
+    pub base_vol: R,
 }
 
 /// The targets of a strategy's decisions, shared as an `Rc`.
@@ -321,6 +356,20 @@ struct Decision {
     payoff: PerSide<Vec<f64>>,
     units: PerSide<Money>,
     outcomes: BTreeMap<Side, Outcome>,
+    /// When the latest of its positions closed.
+    closed_at: UnixNanos,
+    /// Under a `realized_vol` label, its `σ_base` and horizon (`Horizon`).
+    horizon: Option<Horizon>,
+}
+
+/// A decision's horizon under a `realized_vol` label, measured by its targets' forward estimator.
+#[derive(Debug, Clone, Copy)]
+struct Horizon {
+    base: BaseVol,
+    /// `t + limit`, when the forward estimator's horizon ends.
+    end: UnixNanos,
+    /// Whether the horizon's alert has fired.
+    passed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -388,6 +437,41 @@ pub struct SideTarget {
     pub payoff: Vec<f64>,
 }
 
+/// The target of each side at a decision (`TargetSetter::at`), and its `σ_base` under a
+/// `realized_vol` label.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionTargets {
+    pub sides: PerSide<SideTarget>,
+    pub base_vol: Option<BaseVol>,
+}
+
+/// A decision's trailing realized volatility `σ_base`, with `r`, its one R over its reference
+/// price, by which a realized volatility of the decision is in units of one R.
+///
+/// One R is the target's distance before it goes on a tick, the stop's in ATRs or basis points, or
+/// the ATR for a time-only target, the same for both sides. So a volatility over one R reads how
+/// wide a move is against the trade's exits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaseVol {
+    sigma: RealizedVol,
+    /// `r`, positive.
+    unit: f64,
+}
+
+impl BaseVol {
+    /// `σ_base / r`.
+    #[must_use]
+    pub fn in_r(&self) -> R {
+        self.over_one_r(self.sigma)
+    }
+
+    /// `sigma / r`, a realized volatility of the decision in units of its one R.
+    #[must_use]
+    pub fn over_one_r(&self, sigma: RealizedVol) -> R {
+        R::new(sigma.as_f64() / self.unit)
+    }
+}
+
 /// A payoff feature of a side's target (`SideTarget::payoff`), in money over the side's unit.
 ///
 /// The side enters at the ask (long) or bid (short), and leaves at once at the bid (long) or ask
@@ -420,6 +504,12 @@ pub enum NoTarget {
     ColdAtr(BarType),
     /// The target's ATR on bars of this type is nought.
     FlatAtr(BarType),
+    /// The trailing realized volatility of a `realized_vol` label on this series holds fewer
+    /// steps than its window (`realized_vol::NoVol::Cold`).
+    ColdVol(VolSeries),
+    /// The trailing realized volatility on this series is nought, as on a frozen feed
+    /// (`realized_vol::NoVol::Flat`).
+    FlatVol(VolSeries),
     /// The instrument has no price yet to set it from.
     NoPrice(InstrumentId),
     /// An exit is on the decision's price, `reference`.
@@ -451,6 +541,13 @@ impl Display for NoTarget {
         match self {
             Self::ColdAtr(bar_type) => write!(f, "the ATR of {bar_type} is not initialized"),
             Self::FlatAtr(bar_type) => write!(f, "the ATR of {bar_type} is nought"),
+            Self::ColdVol(series) => write!(
+                f,
+                "the trailing realized volatility on {series} holds fewer steps than its window"
+            ),
+            Self::FlatVol(series) => {
+                write!(f, "the trailing realized volatility on {series} is nought")
+            }
             Self::NoPrice(instrument_id) => {
                 write!(f, "no price of {instrument_id} to set its targets from")
             }
@@ -654,12 +751,12 @@ impl TargetConfig {
                 })
         };
         let traded = self.instrument_id;
-        let series = requirements.catalog_keys();
-        let reads = |data| series.contains(&(data, traded.to_string()));
-        let bar_type = if reads(NautilusDataType::QuoteTick) {
-            BarType::new(traded, spec(PriceType::Mid)?, AggregationSource::Internal)
-        } else if reads(NautilusDataType::TradeTick) {
-            BarType::new(traded, spec(PriceType::Last)?, AggregationSource::Internal)
+        let bar_type = if let Some(source) = self.ticks_read(requirements) {
+            let price_type = match source {
+                TickSource::Quotes => PriceType::Mid,
+                TickSource::Trades => PriceType::Last,
+            };
+            BarType::new(traded, spec(price_type)?, AggregationSource::Internal)
         } else {
             let sources: Vec<BarType> = requirements
                 .source_bars()
@@ -693,6 +790,104 @@ impl TargetConfig {
             bar_type,
             args: config.args,
         }))
+    }
+
+    /// The ticks of the traded instrument its ATR's bars and its realized volatility are read
+    /// from: its quotes if the strategy reads them, else its trades, else none, which is bars
+    /// alone. A strategy reads the ticks it reads as they are and those its internal bars are
+    /// built from (`DataRequirements::catalog_keys`).
+    fn ticks_read(&self, requirements: &DataRequirements) -> Option<TickSource> {
+        let series = requirements.catalog_keys();
+        let reads = |data| series.contains(&(data, self.instrument_id.to_string()));
+        if reads(NautilusDataType::QuoteTick) {
+            Some(TickSource::Quotes)
+        } else if reads(NautilusDataType::TradeTick) {
+            Some(TickSource::Trades)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the series a `realized_vol` label reads of the traded instrument, by the rule
+    /// `atr_bars` picks its series by: its quotes, else its trades, else the strategy's own bars of
+    /// it.
+    ///
+    /// On bars alone, those are the shortest bars of the strategy's bar types
+    /// (`DataRequirements::bar_types`) whose fixed length divides the limit at least twice. The
+    /// warmup feeds them as the strategy's own (`Warmup::feeding`), and no composite is built,
+    /// which would add its build delay to every decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy reads neither quotes nor trades of the instrument and none
+    /// of its bars of it divide the limit at least twice.
+    pub fn vol_series(&self, requirements: &DataRequirements) -> anyhow::Result<VolSeries> {
+        if let Some(source) = self.ticks_read(requirements) {
+            return Ok(VolSeries::Ticks(source));
+        }
+        let (traded, limit) = (self.instrument_id, self.spec.limit.as_nanos());
+        let dividing = |bar_type: &&BarType| {
+            let spec = bar_type.spec();
+            let length = spec.timedelta().as_nanos();
+            bar_type.instrument_id() == traded
+                && ATR_UNITS.contains(&spec.aggregation)
+                && length > 0
+                && limit % length == 0
+                && limit / length >= 2
+        };
+        let shortest = requirements
+            .bar_types
+            .iter()
+            .filter(dividing)
+            .min_by_key(|bar_type| bar_type.spec().timedelta());
+        let Some(bar_type) = shortest else {
+            let read: Vec<String> = requirements
+                .bar_types
+                .iter()
+                .filter(|bar_type| bar_type.instrument_id() == traded)
+                .map(ToString::to_string)
+                .collect();
+            anyhow::bail!(
+                "the strategy reads neither quotes nor trades of {traded}, and none of its bars \
+                 of it divides the target's limit {:#} at least twice, which on bars alone the \
+                 realized volatility is read from: it reads {}",
+                self.spec.limit,
+                if read.is_empty() {
+                    "no bars of it".to_string()
+                } else {
+                    read.join(", ")
+                }
+            );
+        };
+        Ok(VolSeries::Bars(*bar_type))
+    }
+
+    /// Returns the trailing estimator of `label` (`realized_vol::TrailingVol`) on its series
+    /// (`vol_series`), over the target's limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `vol_series` does, or the estimator refuses the steps or the window
+    /// (`TrailingVol::ticks`, `TrailingVol::bars`).
+    pub fn trailing_vol(
+        &self,
+        label: &RealizedVolLabel,
+        requirements: &DataRequirements,
+    ) -> anyhow::Result<(VolSeries, TrailingVol)> {
+        let series = self.vol_series(requirements)?;
+        let limit = self.spec.limit;
+        let estimator = match series {
+            VolSeries::Ticks(source) => TrailingVol::ticks(
+                source,
+                limit,
+                label.sub_intervals_on_ticks(),
+                label.trailing,
+            ),
+            VolSeries::Bars(bar_type) => {
+                TrailingVol::bars(bar_type.spec().timedelta(), limit, label.trailing)
+            }
+        }?;
+        Ok((series, estimator))
     }
 
     /// The config as the fingerprint reads it.
@@ -967,6 +1162,110 @@ impl TargetAtr {
     }
 }
 
+/// The realized volatility of a `realized_vol` label on the traded instrument's series
+/// (`VolSeries`): the trailing estimator a decision reads `σ_base` from, and in a dataset run the
+/// forward estimator over each open decision's horizon (`Targets::open`), which no live decision
+/// opens.
+///
+/// The warmup feeds it as it feeds the target's ATR, the history then the live or replayed data
+/// (`TargetSetter::warmed`). It reads the series of the traded instrument alone: its quotes or
+/// trades, or the bars of its bar type.
+struct TargetVol {
+    instrument_id: InstrumentId,
+    series: VolSeries,
+    trailing: RefCell<TrailingVol>,
+    /// The forward estimators of the open decisions, by their number.
+    forwards: RefCell<BTreeMap<u64, ForwardVol>>,
+}
+
+impl TargetVol {
+    fn new(
+        config: &TargetConfig,
+        label: &RealizedVolLabel,
+        requirements: &DataRequirements,
+    ) -> anyhow::Result<Self> {
+        let (series, trailing) = config.trailing_vol(label, requirements)?;
+        Ok(Self {
+            instrument_id: config.instrument_id,
+            series,
+            trailing: RefCell::new(trailing),
+            forwards: RefCell::new(BTreeMap::new()),
+        })
+    }
+
+    /// The tick series it reads, if it reads ticks.
+    fn ticks(&self) -> Option<TickSeries> {
+        match self.series {
+            VolSeries::Ticks(source) => Some(self.tick_series(source)),
+            VolSeries::Bars(_) => None,
+        }
+    }
+
+    const fn tick_series(&self, source: TickSource) -> TickSeries {
+        TickSeries {
+            data: match source {
+                TickSource::Quotes => NautilusDataType::QuoteTick,
+                TickSource::Trades => NautilusDataType::TradeTick,
+            },
+            instrument_id: self.instrument_id,
+        }
+    }
+
+    /// Returns `σ_base` at `at`.
+    fn base(&self, at: UnixNanos) -> Result<RealizedVol, NoTarget> {
+        self.trailing
+            .borrow()
+            .value(at)
+            .map_err(|no_vol| match no_vol {
+                NoVol::Cold => NoTarget::ColdVol(self.series),
+                NoVol::Flat => NoTarget::FlatVol(self.series),
+            })
+    }
+
+    /// Opens the forward estimator of decision `decision`, made at `at`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no tick has been read, which a `σ_base` read at `at` rules out.
+    fn open(&self, decision: u64, at: UnixNanos) {
+        let forward = self
+            .trailing
+            .borrow()
+            .forward(at)
+            .expect("a warm trailing estimator has read a tick");
+        self.forwards.borrow_mut().insert(decision, forward);
+    }
+
+    /// Closes the forward estimator of `decision`, returning `σ_fwd` over what it read.
+    fn close(&self, decision: u64) -> Option<RealizedVol> {
+        self.forwards
+            .borrow_mut()
+            .remove(&decision)
+            .map(|forward| forward.value())
+    }
+
+    fn warmed(self: &Rc<Self>, warmup: Warmup) -> Warmup {
+        let indicator = Rc::clone(self) as SharedActorIndicator;
+
+        match self.series {
+            VolSeries::Ticks(source) => {
+                warmup.requesting_ticks(&[self.tick_series(source)], indicator)
+            }
+            VolSeries::Bars(bar_type) => warmup.feeding(&[bar_type], indicator),
+        }
+    }
+}
+
+impl Display for VolSeries {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ticks(TickSource::Quotes) => f.write_str("its quotes"),
+            Self::Ticks(TickSource::Trades) => f.write_str("its trades"),
+            Self::Bars(bar_type) => write!(f, "the bars {bar_type}"),
+        }
+    }
+}
+
 /// The width of a target's bracket, before the exits go on ticks (`Distance::length`).
 ///
 /// The bracket's take profit and stop are one distance (`TargetConfig::width`).
@@ -1029,6 +1328,9 @@ impl Debug for BracketWidth {
 }
 
 /// Sets the target of a decision on each side, for a dataset run and a trading strategy alike.
+///
+/// Under a `realized_vol` label it holds the label's trailing estimator beside the ATR, fed and
+/// warmed as the ATR is, and reads `σ_base` at each decision (`at`).
 pub struct TargetSetter {
     instrument_id: InstrumentId,
     stake: Stake,
@@ -1036,6 +1338,7 @@ pub struct TargetSetter {
     rates: Rates,
     spec: Target,
     atr: Option<Rc<TargetAtr>>,
+    vol: Option<Rc<TargetVol>>,
     commission: Commission,
 }
 
@@ -1054,10 +1357,11 @@ impl TargetSetter {
         requirements: &DataRequirements,
         venue: &DatasetVenue,
     ) -> anyhow::Result<Self> {
-        Self::sharing(config, rule, requirements, venue, None)
+        Self::sharing(config, rule, requirements, venue, None, None)
     }
 
-    /// Like `new`, but on the ATR of `width`, if given. `start` and `warmed` feed that ATR.
+    /// Like `new`, but on the ATR of `width`, if given, and reading the realized volatility of
+    /// `label`, if given. `start` and `warmed` feed that ATR.
     ///
     /// # Errors
     ///
@@ -1065,12 +1369,15 @@ impl TargetSetter {
     /// - The target's ATR has no bars (see `TargetConfig::atr_bars`).
     /// - `width`'s ATR is not the one the target runs. The two differ in arguments or bars, or
     ///   only one of them has an ATR.
+    /// - `label`'s trailing estimator has no series or refuses its steps
+    ///   (`TargetConfig::trailing_vol`).
     pub fn sharing(
         config: &TargetConfig,
         rule: DecisionRule,
         requirements: &DataRequirements,
         venue: &DatasetVenue,
         width: Option<&BracketWidth>,
+        label: Option<&RealizedVolLabel>,
     ) -> anyhow::Result<Self> {
         let bars = config.atr_bars(rule, requirements)?;
         let atr = match width {
@@ -1091,6 +1398,10 @@ impl TargetSetter {
             rates: config.conversions.rates(),
             spec: config.spec,
             atr,
+            vol: label
+                .map(|label| TargetVol::new(config, label, requirements))
+                .transpose()?
+                .map(Rc::new),
             commission: venue.commission,
         })
     }
@@ -1108,23 +1419,39 @@ impl TargetSetter {
         self.atr.as_ref().map(|atr| atr.bars.bar_type)
     }
 
-    /// Returns `warmup` extended to build the bars of the target's ATR, if any.
+    /// Returns the tick series of the traded instrument its realized volatility reads, if it reads
+    /// ticks. The strategy subscribes to it.
+    #[must_use]
+    pub fn vol_ticks(&self) -> Option<TickSeries> {
+        self.vol.as_ref().and_then(|vol| vol.ticks())
+    }
+
+    /// Returns `warmup` extended to build the bars of the target's ATR, if any, and to feed its
+    /// realized volatility, if any: requesting its ticks (`Warmup::requesting_ticks`), or feeding
+    /// it the strategy's bars (`Warmup::feeding`).
     ///
     /// The warmup's bars reach only the cache. So live, the first decision after a start sets the
     /// stop that a dataset run sets there.
     #[must_use]
     pub fn warmed(&self, warmup: Warmup) -> Warmup {
-        match &self.atr {
+        let warmup = match &self.atr {
             Some(atr) => atr.warmed(warmup),
+            None => warmup,
+        };
+
+        match &self.vol {
+            Some(vol) => vol.warmed(warmup),
             None => warmup,
         }
     }
 
-    /// Returns the target of each side at a decision of `strategy` now, or why none is set
+    /// Returns the target of each side at a decision of `strategy` at `at`, now, or why none is set
     /// (`NoTarget`).
     ///
     /// Each side is sized at the reference stake of the dataset balance. The balance is converted
-    /// at the rates cached now (`Rates::convert`), whatever any account holds.
+    /// at the rates cached now (`Rates::convert`), whatever any account holds. Under a
+    /// `realized_vol` label it reads `σ_base` at `at` (`BaseVol`), the decision's scheduled time,
+    /// so a live decision reads the steps a dataset run reads.
     ///
     /// # Errors
     ///
@@ -1137,7 +1464,11 @@ impl TargetSetter {
     /// # Panics
     ///
     /// Panics if a time-only target has no ATR, which `TargetConfig::validate` refuses.
-    pub fn at<S>(&self, strategy: &S) -> anyhow::Result<Result<PerSide<SideTarget>, NoTarget>>
+    pub fn at<S>(
+        &self,
+        strategy: &S,
+        at: UnixNanos,
+    ) -> anyhow::Result<Result<DecisionTargets, NoTarget>>
     where
         S: DataActor + DataActorNative,
     {
@@ -1148,6 +1479,10 @@ impl TargetSetter {
                 Some(0.0) => return Ok(Err(NoTarget::FlatAtr(atr.bars.bar_type))),
                 Some(value) => Some(value),
             },
+        };
+        let base = match self.vol.as_ref().map(|vol| vol.base(at)).transpose() {
+            Ok(base) => base,
+            Err(none) => return Ok(Err(none)),
         };
         let instrument_id = self.instrument_id;
         let cache = strategy.cache();
@@ -1216,10 +1551,26 @@ impl TargetSetter {
                 self.payoff(&instrument, side, quote, bracket, quantity, target.unit)?;
             Ok(Ok(target))
         };
-        Ok(match (target(Side::Long)?, target(Side::Short)?) {
-            (Ok(long), Ok(short)) => Ok(PerSide { long, short }),
-            (Err(none), _) | (_, Err(none)) => Err(none),
-        })
+        let sides = match (target(Side::Long)?, target(Side::Short)?) {
+            (Ok(long), Ok(short)) => PerSide { long, short },
+            (Err(none), _) | (_, Err(none)) => return Ok(Err(none)),
+        };
+        let base_vol = base
+            .map(|sigma| -> anyhow::Result<BaseVol> {
+                let reference = reference.as_decimal();
+                let one_r = match self.spec.bracket {
+                    Some(bracket) => bracket
+                        .stop
+                        .length(reference, atr.map(atr_decimal).transpose()?),
+                    None => atr_decimal(atr.expect("a validated time-only target has its ATR"))?,
+                };
+                let unit = (one_r / reference)
+                    .to_f64()
+                    .with_context(|| format!("one R {one_r} over the price {reference} in f64"))?;
+                Ok(BaseVol { sigma, unit })
+            })
+            .transpose()?;
+        Ok(Ok(DecisionTargets { sides, base_vol }))
     }
 
     /// Returns the payoff features of `side`'s target over `unit`, in the order of the target's.
@@ -1306,6 +1657,53 @@ impl Debug for TargetSetter {
     }
 }
 
+impl ActorIndicator for TargetVol {
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn initialized(&self) -> anyhow::Result<bool> {
+        Ok(self.trailing.borrow().initialized())
+    }
+
+    fn handle_quote(&self, quote: &QuoteTick) -> anyhow::Result<()> {
+        if quote.instrument_id == self.instrument_id {
+            self.trailing.borrow_mut().handle_quote(quote)?;
+            for forward in self.forwards.borrow_mut().values_mut() {
+                forward.handle_quote(quote)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_trade(&self, trade: &TradeTick) -> anyhow::Result<()> {
+        if trade.instrument_id == self.instrument_id {
+            self.trailing.borrow_mut().handle_trade(trade);
+            for forward in self.forwards.borrow_mut().values_mut() {
+                forward.handle_trade(trade);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads only bars of its bar type, from the same aggregation source, as the ATR does.
+    fn handle_bar(&self, bar: &Bar) -> anyhow::Result<()> {
+        if let VolSeries::Bars(bar_type) = self.series
+            && bar.bar_type.standard() == bar_type.standard()
+        {
+            self.trailing.borrow_mut().handle_bar(bar);
+            for forward in self.forwards.borrow_mut().values_mut() {
+                forward.handle_bar(bar);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl ActorIndicator for TargetAtr {
     fn key(&self) -> usize {
         std::ptr::from_ref(self).addr()
@@ -1338,19 +1736,38 @@ impl ActorIndicator for TargetAtr {
 }
 
 /// Returns `fingerprint` extended with the target of `config`, for decisions on `rule` of a
-/// strategy with `requirements`.
+/// strategy with `requirements`, and with the columns of `label`, if given: its sub-intervals, or
+/// the bars it reads, and its trailing window. A `realized_vol` label's band is not in the
+/// columns, so not in the fingerprint.
 ///
 /// # Errors
 ///
-/// Returns an error if the target's ATR has no bars (see `TargetConfig::atr_bars`).
+/// Returns an error if the target's ATR has no bars (see `TargetConfig::atr_bars`), or `label`'s
+/// estimator has no series (`TargetConfig::vol_series`).
 pub fn fingerprint(
     fingerprint: Fingerprint,
     config: &TargetConfig,
+    label: Option<&RealizedVolLabel>,
     rule: DecisionRule,
     requirements: &DataRequirements,
 ) -> anyhow::Result<Fingerprint> {
     let atr = config.atr_bars(rule, requirements)?;
-    Ok(fingerprint.with(config.fingerprint_part(atr)?.as_bytes()))
+    let fingerprint = fingerprint.with(config.fingerprint_part(atr)?.as_bytes());
+    let Some(label) = label else {
+        return Ok(fingerprint);
+    };
+    let series = match config.vol_series(requirements)? {
+        VolSeries::Ticks(source) => format!(
+            "{source:?} in {} sub-intervals",
+            label.sub_intervals_on_ticks()
+        ),
+        VolSeries::Bars(bar_type) => format!("bars of {bar_type}"),
+    };
+    let part = format!(
+        "realized_vol on {series} trailing {} ns",
+        label.trailing.as_nanos()
+    );
+    Ok(fingerprint.with(part.as_bytes()))
 }
 
 impl Exit {
@@ -1408,25 +1825,27 @@ impl Targets {
         requirements: &DataRequirements,
         venue: &DatasetVenue,
     ) -> anyhow::Result<Rc<Self>> {
-        Self::sharing(config, rule, requirements, venue, None)
+        Self::sharing(config, rule, requirements, venue, None, None)
     }
 
-    /// Like `new`, but with the setter on the ATR of `width`, if given (`TargetSetter::sharing`).
+    /// Like `new`, but with the setter on the ATR of `width`, if given, and measuring the columns
+    /// of `label`, if given (`TargetSetter::sharing`).
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - `new` would.
-    /// - The setter refuses `width` (`TargetSetter::sharing`).
+    /// - The setter refuses `width` or `label` (`TargetSetter::sharing`).
     pub fn sharing(
         config: TargetConfig,
         rule: DecisionRule,
         requirements: &DataRequirements,
         venue: &DatasetVenue,
         width: Option<&BracketWidth>,
+        label: Option<&RealizedVolLabel>,
     ) -> anyhow::Result<Rc<Self>> {
         Ok(Rc::new(Self {
-            setter: TargetSetter::sharing(&config, rule, requirements, venue, width)?,
+            setter: TargetSetter::sharing(&config, rule, requirements, venue, width, label)?,
             config,
             state: RefCell::new(State::default()),
         }))
@@ -1463,7 +1882,8 @@ impl Targets {
         Ok(())
     }
 
-    /// Returns `warmup` extended to build the targets' ATR bars (`TargetSetter::warmed`).
+    /// Returns `warmup` extended to build the targets' ATR bars and feed their realized volatility
+    /// (`TargetSetter::warmed`).
     #[must_use]
     pub fn warmed(&self, warmup: Warmup) -> Warmup {
         self.setter.warmed(warmup)
@@ -1483,12 +1903,22 @@ impl Targets {
         self.setter.atr_bar_type()
     }
 
+    /// Returns the tick series the targets' realized volatility reads, if any
+    /// (`TargetSetter::vol_ticks`).
+    #[must_use]
+    pub fn vol_ticks(&self) -> Option<TickSeries> {
+        self.setter.vol_ticks()
+    }
+
     /// Opens the target for the decision in `row`, with its orders and time alert.
     ///
     /// With no price yet, the decision is unsettled and takes a number. A side whose reference size
     /// rounds to none fails the run in `rows`, as a denial does (`on_order_denied`): the stake is
     /// the config's fault. With any other `NoTarget`, a state of the market or the data, the
     /// decision takes no number and the run goes on.
+    ///
+    /// Under a `realized_vol` label it also opens the decision's forward estimator over
+    /// `[t, t + limit]` and sets the horizon's alert at its end (`on_time_event`).
     ///
     /// # Errors
     ///
@@ -1511,7 +1941,7 @@ impl Targets {
             state.next += 1;
             state.next - 1
         };
-        let targets = match self.setter.at(&*strategy)? {
+        let targets = match self.setter.at(&*strategy, row.ts_event)? {
             Ok(targets) => targets,
             Err(none @ NoTarget::NoPrice(_)) => {
                 let decision = next_decision();
@@ -1535,22 +1965,79 @@ impl Targets {
                 return Ok(());
             }
             Err(
-                none @ (NoTarget::ColdAtr(_) | NoTarget::FlatAtr(_) | NoTarget::ExitOnPrice { .. }),
+                none @ (NoTarget::ColdAtr(_)
+                | NoTarget::FlatAtr(_)
+                | NoTarget::ColdVol(_)
+                | NoTarget::FlatVol(_)
+                | NoTarget::ExitOnPrice { .. }),
             ) => {
                 log::debug!("decision at {time}: {none}; no targets");
                 return Ok(());
             }
         };
         let decision = next_decision();
+        let at = row.ts_event;
+        let horizon = targets.base_vol.map(|base| Horizon {
+            base,
+            end: at
+                + DurationNanos::try_from(self.config.spec.limit)
+                    .expect("a validated limit is positive"),
+            passed: false,
+        });
         self.state
             .borrow_mut()
             .open
-            .insert(decision, Decision::new(row, &targets));
-        let sent = self.send(strategy, decision, &targets);
+            .insert(decision, Decision::new(row, &targets.sides, horizon));
+        if let (Some(vol), Some(horizon)) = (&self.setter.vol, horizon) {
+            vol.open(decision, at);
+            let alert = strategy.clock().set_time_alert_ns(
+                &horizon_alert(decision),
+                horizon.end,
+                None,
+                None,
+            );
+
+            if let Err(e) = alert {
+                self.unsettle(decision, format_args!("setting its horizon's alert: {e}"));
+                return Err(e);
+            }
+        }
+        let sent = self.send(strategy, decision, &targets.sides);
         if let Err(e) = &sent {
             self.unsettle(decision, format_args!("sending its orders: {e}"));
         }
         sent
+    }
+
+    /// Ends the horizon of a decision whose alert `event` is (`open`), publishing its row if both
+    /// its sides have closed. Returns whether `event` is such an alert.
+    pub fn on_time_event<S>(&self, strategy: &S, event: &TimeEvent) -> bool
+    where
+        S: DataActor + DataActorNative,
+    {
+        let Some(decision) = event
+            .name
+            .strip_prefix(HORIZON_ALERT)
+            .and_then(|decision| decision.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        let row = {
+            let mut state = self.state.borrow_mut();
+            let Some(open) = state.open.get_mut(&decision) else {
+                return true;
+            };
+
+            if let Some(horizon) = &mut open.horizon {
+                horizon.passed = true;
+            }
+            self.settled(&mut state, decision)
+        };
+
+        if let Some(row) = row {
+            publish(strategy, row);
+        }
+        true
     }
 
     fn send<S>(
@@ -1669,21 +2156,45 @@ impl Targets {
                 target.side,
                 decision.outcome(target.side, pnl, commission, exit),
             );
-            let Some(outcomes) = decision.outcomes() else {
-                return;
-            };
-            let row = TargetRow {
-                decision: decision.row.clone(),
-                payoff: decision.payoff.clone(),
-                outcomes,
-                settled_at: event.ts_event,
-            };
-            state.open.remove(&target.decision);
-            row
+            decision.closed_at = decision.closed_at.max(event.ts_event);
+            self.settled(&mut state, target.decision)
         };
-        let data_type = TargetRow::data_type(row.decision.strategy_id);
-        let data = CustomData::new(Arc::new(row), data_type.clone());
-        strategy.publish_data(&data_type, &data);
+
+        if let Some(row) = row {
+            publish(strategy, row);
+        }
+    }
+
+    /// Takes the row of `decision` out of `state` if it has settled: both its sides have closed
+    /// and, under a `realized_vol` label, its horizon has ended.
+    fn settled(&self, state: &mut State, decision: u64) -> Option<TargetRow> {
+        let open = state.open.get(&decision)?;
+        let outcomes = open.outcomes()?;
+        let (volatility, settled_at) = match open.horizon {
+            None => (None, open.closed_at),
+            Some(horizon) if horizon.passed => {
+                let forward = self
+                    .setter
+                    .vol
+                    .as_ref()
+                    .and_then(|vol| vol.close(decision))
+                    .expect("a decision with a horizon has its forward estimator");
+                let columns = RealizedVolColumns {
+                    realized_vol: horizon.base.over_one_r(forward),
+                    base_vol: horizon.base.in_r(),
+                };
+                (Some(columns), open.closed_at.max(horizon.end))
+            }
+            Some(_) => return None,
+        };
+        let open = state.open.remove(&decision)?;
+        Some(TargetRow {
+            decision: open.row,
+            payoff: open.payoff,
+            outcomes,
+            volatility,
+            settled_at,
+        })
     }
 
     /// Reports the decisions still open at the end of the run as unsettled.
@@ -1708,6 +2219,10 @@ impl Targets {
 
     fn unsettle(&self, decision: u64, why: impl Display) {
         let dropped = self.state.borrow_mut().open.remove(&decision);
+        if let Some(vol) = &self.setter.vol {
+            vol.close(decision);
+        }
+
         if let Some(dropped) = dropped {
             log::error!(
                 "decision {decision} at {}: {why}; its targets are unsettled",
@@ -1740,12 +2255,14 @@ impl Debug for Targets {
 }
 
 impl Decision {
-    fn new(row: FeatureRow, targets: &PerSide<SideTarget>) -> Self {
+    fn new(row: FeatureRow, targets: &PerSide<SideTarget>, horizon: Option<Horizon>) -> Self {
         Self {
+            closed_at: row.ts_event,
             row,
             payoff: targets.as_ref().map(|target| target.payoff.clone()),
             units: targets.as_ref().map(|target| target.unit),
             outcomes: BTreeMap::new(),
+            horizon,
         }
     }
 
@@ -1841,6 +2358,20 @@ impl Side {
             Self::Short => -Decimal::ONE,
         }
     }
+}
+
+/// The prefix of a decision's horizon alert, before its number (`Targets::open`).
+const HORIZON_ALERT: &str = "TARGET-HORIZON:";
+
+fn horizon_alert(decision: u64) -> String {
+    format!("{HORIZON_ALERT}{decision}")
+}
+
+/// Publishes `row` on the message bus, under its strategy's data type (`TargetRow::data_type`).
+fn publish<S: DataActor + DataActorNative>(strategy: &S, row: TargetRow) {
+    let data_type = TargetRow::data_type(row.decision.strategy_id);
+    let data = CustomData::new(Arc::new(row), data_type.clone());
+    strategy.publish_data(&data_type, &data);
 }
 
 /// Returns the exit of `target` that `closing` is.
