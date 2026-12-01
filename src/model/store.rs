@@ -412,11 +412,6 @@ pub struct LoadedModel {
     baseline: f64,
 }
 
-/// A loaded model with its baseline (`ModelManifest::baseline`).
-pub(super) trait Baselined {
-    fn baseline(&self) -> f64;
-}
-
 impl LoadedModel {
     /// Returns the model of the fitted `model`, calibrated by `calibration`, with its baseline
     /// `baseline`.
@@ -437,6 +432,12 @@ impl LoadedModel {
     pub fn predict(&self, row: &[f64]) -> anyhow::Result<f64> {
         Ok(self.calibration.apply(self.model.predict(row)?))
     }
+
+    /// Returns its baseline (`ModelManifest::baseline`).
+    #[must_use]
+    pub(super) const fn baseline(&self) -> f64 {
+        self.baseline
+    }
 }
 
 /// A loaded level model or side-call model of a two-sided primary.
@@ -453,12 +454,6 @@ impl ComponentModel {
     #[must_use]
     pub const fn new(model: Model, baseline: f64) -> Self {
         Self { model, baseline }
-    }
-}
-
-impl Baselined for LoadedModel {
-    fn baseline(&self) -> f64 {
-        self.baseline
     }
 }
 

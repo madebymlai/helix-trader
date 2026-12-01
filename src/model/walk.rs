@@ -49,7 +49,7 @@ use super::{
     earnings::{Earnings, STRESS, Trade, in_r},
     schedule::{Models, Schedule},
     score::ExpectedScore,
-    store::{Baselined, LoadedLevel, ModelStore},
+    store::{LoadedLevel, ModelStore},
 };
 
 /// Checks the store before a backtest and scores the backtest after it, for one strategy.
