@@ -79,8 +79,11 @@
 //! (`Declared::primary`, `Declared::meta`). A level reads the
 //! features of both levels and its own, in the order of the names (`level`, a `LevelFeatures`).
 //! Its rows are those features, then its label's rule's extras:
-//! - A side model reads them, then its side's payoff features (`LevelFeatures::side_names`,
-//!   `LevelFeatures::side_row`).
+//! - A one-sided primary's side model reads them, then its side's payoff features
+//!   (`LevelFeatures::side_names`, `LevelFeatures::side_row`).
+//! - A two-sided primary's level and side-call models read them, then the mean of the sides'
+//!   payoff features, then the long's less the short's (`LevelFeatures::pair_names`,
+//!   `LevelFeatures::pair_row`).
 //! - A filtering meta model reads them, then the picked side's payoff features, then the side
 //!   picked, its expected R, the side call signed by it and the decision's level
 //!   (`LevelFeatures::meta_names`, `LevelFeatures::meta_row`).
@@ -158,7 +161,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     config::Level,
-    deciding::{Picked, SideRow},
+    deciding::Picked,
     targets::{BracketWidth, PerSide, Side},
 };
 use crate::{
@@ -241,20 +244,11 @@ impl LevelFeatures {
     /// A side model's row: its features of the decision's `features`, then the side's `payoff`
     /// features.
     #[must_use]
-    pub fn side_row(&self, features: &[f64], payoff: &[f64]) -> SideRow {
-        SideRow {
-            features: self
-                .row(features)
-                .into_iter()
-                .chain(payoff.iter().copied())
-                .collect(),
-        }
-    }
-
-    /// Each side's row (`side_row`), of each side's `payoffs`.
-    #[must_use]
-    pub fn side_rows(&self, features: &[f64], payoffs: PerSide<&[f64]>) -> PerSide<SideRow> {
-        payoffs.map(|payoff| self.side_row(features, payoff))
+    pub fn side_row(&self, features: &[f64], payoff: &[f64]) -> Vec<f64> {
+        self.row(features)
+            .into_iter()
+            .chain(payoff.iter().copied())
+            .collect()
     }
 
     /// The names of a pair model's features: its own, then `mean_<p>` for each of the target's
@@ -310,7 +304,6 @@ impl LevelFeatures {
     #[must_use]
     pub fn meta_row(&self, features: &[f64], payoffs: PerSide<&[f64]>, picked: Picked) -> Vec<f64> {
         self.side_row(features, payoffs.of(picked.side))
-            .features
             .into_iter()
             .chain(picked_values(picked))
             .collect()

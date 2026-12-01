@@ -1855,10 +1855,7 @@ fn a_side_models_row_is_its_levels_features_then_its_sides_payoff() {
             "stop_loss_r"
         ]
     );
-    assert_eq!(
-        primary.side_row(&[0.7, 0.9, 1.1], &[2.0]).features,
-        [0.9, 1.1, 2.0]
-    );
+    assert_eq!(primary.side_row(&[0.7, 0.9, 1.1], &[2.0]), [0.9, 1.1, 2.0]);
 }
 
 #[rstest]

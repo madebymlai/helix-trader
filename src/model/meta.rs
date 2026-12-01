@@ -1,14 +1,14 @@
-//! Meta-labeling. The side models pick the side of a trade, and a meta model decides whether to
-//! take it.
+//! Meta-labeling. The primary's models pick the side of a trade, and a meta model decides whether
+//! to take it.
 //!
-//! `deciding` picks the side among the side models by each side's calibrated expected R
+//! `deciding` picks the side by each side's calibrated expected R from the primary's pair
 //! (`store::Pair::expect`, `payoff::pick`). The meta decides only when a side is picked. Its
 //! input is the features it reads (`features::LevelFeatures`), then the picked side's payoff
 //! features, then the side picked, its calibrated expected R, the calibrated side call signed by
 //! the side and the decision's calibrated level (`PICKED_FEATURES`).
 //!
 //! The meta learns the realized net R of the trade on the side picked, as a regression. That R is
-//! the trade's net P&L over its unit. The meta reads both from its row, as the side models do
+//! the trade's net P&L over its unit. The meta reads both from its row, as the primary's models do
 //! (`dataset::DatasetRow`). A row opens a long and a short at every decision, so the meta needs no
 //! replay of its own. It takes the trade when its calibrated expected R clears its margin
 //! (`R::reached_by`).

@@ -297,7 +297,7 @@ fn judge(
         .into_iter()
         .flatten()
         .filter(|judged| judged.taken)
-        .map(|judged| (judged.example.realized(), judged.expected))
+        .map(|judged| (judged.trade.realized(), judged.expected))
         .collect();
     let oracle: f64 = rows
         .iter()

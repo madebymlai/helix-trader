@@ -7,8 +7,10 @@
 //!
 //! A level's label is what it learns, and carries the level's decision rule (`Label`). A `net_r`
 //! label has one key, `margin`, whose form is the rule and decides the level's models (`Margin`):
-//! - A per-side table, `margin = { long, short }`, picks the side: a long and a short side model,
-//!   calibrated together, each side held to its margin (`store::Pair`, `payoff::pick`).
+//! - A per-side table, `margin = { long, short }`, picks the side, each side held to its margin
+//!   (`store::Pair`, `payoff::pick`). Trading both sides, it has a level model and a side-call
+//!   model, calibrated together; trading one, that side's model, calibrated by its level line
+//!   (`Margins::traded`).
 //! - A single value, `margin = "0.2R"`, takes or leaves the side picked: one model, calibrated by
 //!   its level line, held to the margin (`store::LoadedModel`).
 //!
@@ -374,6 +376,32 @@ impl Margins {
             .into_iter()
             .filter_map(move |side| self.of(side).map(|margin| (side, margin)))
     }
+
+    /// Returns whether it trades one side or both, which decides the models of its level
+    /// (`store::StoredLevel`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if it trades no side, which validation refuses (`LevelConfig::validate`).
+    #[must_use]
+    pub fn traded(self) -> Traded {
+        match (self.long, self.short) {
+            (Some(_), Some(_)) => Traded::Both,
+            (Some(_), None) => Traded::One(Side::Long),
+            (None, Some(_)) => Traded::One(Side::Short),
+            (None, None) => unreachable!("a per-side margin naming no side is refused"),
+        }
+    }
+}
+
+/// The sides a per-side `margin` trades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Traded {
+    /// One side, whose model regresses its own net R.
+    One(Side),
+    /// Both sides, whose level model regresses their mean net R and side-call model the long's
+    /// less the short's.
+    Both,
 }
 
 impl Levels {

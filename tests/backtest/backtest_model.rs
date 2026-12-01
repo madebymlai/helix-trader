@@ -50,7 +50,7 @@ fn publish(models: &Path, config: &ModelConfig, valid_from: Timestamp, model: St
     blueprint(features(), config.clone())
         .model_store(models)
         .unwrap()
-        .publish(&model_set(config, valid_from, vec![model], None))
+        .publish(&model_set(valid_from, model, None))
         .unwrap();
 }
 
@@ -157,7 +157,7 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
         .map(DatasetRow::of)
         .partition(|row| row.ts_event < UnixNanos::from(holdout));
     let primary = features().level(Level::Primary);
-    let long = |row: &DatasetRow| row.side(Side::Long, &primary).features;
+    let long = |row: &DatasetRow| primary.side_row(&row.features, row.payoffs().long);
     let set = TrainingSet::new(
         5,
         fitted.iter().flat_map(long).collect(),
@@ -252,8 +252,9 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     let long_rows: Vec<Vec<f64>> = rows
         .iter()
         .map(|row| {
-            row.side(Side::Long, &features().level(Level::Primary))
-                .features
+            features()
+                .level(Level::Primary)
+                .side_row(&row.features, row.payoffs().long)
         })
         .collect();
     let mut take_profits: Vec<f64> = long_rows.iter().map(|row| row[1]).collect();
@@ -288,8 +289,9 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
         };
         let expected = fitted
             .predict(
-                &row.side(Side::Long, &features().level(Level::Primary))
-                    .features,
+                &features()
+                    .level(Level::Primary)
+                    .side_row(&row.features, row.payoffs().long),
             )
             .unwrap();
         assert_eq!(

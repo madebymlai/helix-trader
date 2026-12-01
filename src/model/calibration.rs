@@ -1,16 +1,19 @@
 //! Calibrates a model's predictions into what a decision weighs.
 //!
-//! The side models of a pair are calibrated together (`Ksplit`) on their out-of-fold predictions
-//! (`train`), which no model predicting them was fitted on. Two parts are fitted:
-//! - The level: a line on the mean of the sides' predictions, `C' = alpha_C + beta_C C`.
-//! - The side call: a slope on the long's prediction less the short's, centered on its mean over
-//!   the rows, `D' = beta_D (D - center)`, with no intercept of its own.
+//! A two-sided primary's level model and side-call model are calibrated together (`Ksplit`) on
+//! their out-of-fold predictions (`train`), which no model predicting them was fitted on. Two
+//! parts are fitted, each in the coordinates its model learns:
+//! - The level: a line on the level model's prediction `C` of the sides' mean R,
+//!   `C' = alpha_C + beta_C C`.
+//! - The side call: a slope on the side-call model's prediction `D` of the long's R less the
+//!   short's, centered on its mean over the rows, `D' = beta_D (D - center)`, with no intercept
+//!   of its own.
 //!
-//! A two-sided pair trades the side call's ranking of the rows, not a drift of the window: a
+//! A two-sided primary trades the side call's ranking of the rows, not a drift of the window: a
 //! window's trend moves the mean of `D` and of the long's R less the short's, which the centering
 //! takes out of both, so it neither inflates `beta_D` nor, reversed, zeroes it. A one-sided
-//! strategy carries a structural drift in its level's intercept. A one-sided strategy and a meta
-//! model use the level line alone (`Line`).
+//! primary carries a structural drift in its level's intercept. A one-sided primary and a meta
+//! model use a level line alone (`Line`).
 //!
 //! Each slope is the least-squares slope shrunk by how sure it is (`fit_shrunk_slope`). A pick
 //! fires where its expected R clears its margin, so it selects the slopes that came out high by
@@ -113,15 +116,14 @@ impl CenteredSlope {
     }
 }
 
-/// The level `C' = alpha_C + beta_C C` and the side call `D' = beta_D (D - center)`.
-///
-/// The side call is none for one side.
+/// The calibration of a two-sided primary: the level `C' = alpha_C + beta_C C` of its level
+/// model and the side call `D' = beta_D (D - center)` of its side-call model.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Ksplit {
     /// The line of the level.
     pub level: Line,
-    /// The side call, none for one side.
-    pub side_call: Option<CenteredSlope>,
+    /// The slope of the side call.
+    pub side_call: CenteredSlope,
 }
 
 /// A decision's calibrated level `C'` and side call `D'`.
@@ -143,55 +145,14 @@ impl Expected {
 }
 
 impl Ksplit {
-    /// Fits the calibration to `rows`, whose spans are `spans`, one for each row.
-    ///
-    /// Each row holds one or two sides, the long first, as (prediction, realized R). The level is
-    /// the shrunk slope of the mean R on the mean prediction `C`, through their means. The side
-    /// call is the shrunk slope of the long's R less the short's on `D`, the long's prediction less
-    /// the short's, centered on the mean `D`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if there is no row, `spans` holds a span for other than each row, or a
-    /// row has neither one side nor two.
-    pub fn fit(rows: &[Vec<(f64, f64)>], spans: &Spans) -> anyhow::Result<Self> {
-        anyhow::ensure!(!rows.is_empty(), "no row to calibrate the models on");
-        let pair = match rows[0].len() {
-            1 => false,
-            2 => true,
-            sides => anyhow::bail!("a row of {sides} sides to calibrate"),
-        };
-        let (c, r): (Vec<f64>, Vec<f64>) = rows
-            .iter()
-            .map(|sides| {
-                (
-                    mean(sides.iter().map(|side| side.0)),
-                    mean(sides.iter().map(|side| side.1)),
-                )
-            })
-            .unzip();
-        let level = Line::fit(&c, &r, spans)?;
-        let side_call = if pair {
-            let (d, t): (Vec<f64>, Vec<f64>) = rows
-                .iter()
-                .map(|sides| (sides[0].0 - sides[1].0, sides[0].1 - sides[1].1))
-                .unzip();
-            Some(CenteredSlope::fit(&d, &t, spans)?)
-        } else {
-            None
-        };
-        Ok(Self { level, side_call })
-    }
-
-    /// Returns the calibrated expectation of `predictions`, the long's first.
+    /// Returns the calibrated expectation of the level model's prediction `level` and the
+    /// side-call model's `side_call`.
     #[must_use]
-    pub fn apply(&self, predictions: &[f64]) -> Expected {
-        let level = self.level.apply(mean(predictions.iter().copied()));
-        let side_call = match (self.side_call, predictions) {
-            (Some(slope), &[long, short]) => slope.apply(long - short),
-            _ => 0.0,
-        };
-        Expected { level, side_call }
+    pub fn apply(&self, level: f64, side_call: f64) -> Expected {
+        Expected {
+            level: self.level.apply(level),
+            side_call: self.side_call.apply(side_call),
+        }
     }
 }
 
@@ -350,72 +311,30 @@ mod tests {
         }))
     }
 
-    /// The pair's rows of levels `cs` and side calls `ds`, the mean R `ys` and the long's R less
-    /// the short's `ts`.
-    fn pair_rows(cs: &[f64], ds: &[f64], ys: &[f64], ts: &[f64]) -> Vec<Vec<(f64, f64)>> {
-        (0..cs.len())
-            .map(|i| {
-                vec![
-                    (cs[i] + ds[i] / 2.0, ys[i] + ts[i] / 2.0),
-                    (cs[i] - ds[i] / 2.0, ys[i] - ts[i] / 2.0),
-                ]
-            })
-            .collect()
-    }
-
-    fn one_side(xs: &[f64], ys: &[f64]) -> Vec<Vec<(f64, f64)>> {
-        xs.iter().zip(ys).map(|(&x, &y)| vec![(x, y)]).collect()
-    }
-
-    /// A fit with no noise keeps its least-squares slopes whole: `R = 0.25 + 0.5 C` and
-    /// `T = 0.5 + 0.75 D`, the mean `D` 0.5.
+    /// A fit with no noise keeps its least-squares slopes whole: `Ybar = 0.25 + 0.5 C` and
+    /// `T = 0.5 + 0.75 D`, the mean `D` 0.5. At `C = 1` and `D = 1` the level is `0.25 + 0.5`, the
+    /// side call `0.75 (1 - 0.5)`, and each side's expected R the level plus or less half of it.
     #[rstest]
     fn a_noiseless_pairs_level_and_side_call_are_their_least_squares_slopes() {
         let (cs, ds) = ([0.0, 1.0, 2.0, 3.0], [1.0, -1.0, 2.0, 0.0]);
         let ys = cs.map(|c| 0.5f64.mul_add(c, 0.25));
         let ts = ds.map(|d| 0.75f64.mul_add(d, 0.5));
+        let spans = disjoint(4);
 
-        let fit = Ksplit::fit(&pair_rows(&cs, &ds, &ys, &ts), &disjoint(4)).unwrap();
+        let fit = Ksplit {
+            level: Line::fit(&cs, &ys, &spans).unwrap(),
+            side_call: CenteredSlope::fit(&ds, &ts, &spans).unwrap(),
+        };
 
         near(fit.level.alpha, 0.25);
         near(fit.level.beta, 0.5);
-        let side_call = fit.side_call.unwrap();
-        near(side_call.center, 0.5);
-        near(side_call.beta, 0.75);
-        let expected = fit.apply(&[1.5, 0.5]);
+        near(fit.side_call.center, 0.5);
+        near(fit.side_call.beta, 0.75);
+        let expected = fit.apply(1.0, 1.0);
         near(expected.level, 0.75);
         near(expected.side_call, 0.375);
         near(expected.of(Side::Long), 0.9375);
         near(expected.of(Side::Short), 0.5625);
-    }
-
-    /// `R = 2 C + 1` is clipped to 1.5, its intercept through the means, 3 and 7: `7 - 1.5 * 3`.
-    #[rstest]
-    fn a_slope_above_one_and_a_half_is_clipped_and_its_intercept_refitted_through_the_means() {
-        let xs = [0.0, 2.0, 4.0, 6.0];
-        let ys = xs.map(|x| 2f64.mul_add(x, 1.0));
-
-        let fit = Ksplit::fit(&one_side(&xs, &ys), &disjoint(4)).unwrap();
-
-        near(fit.level.beta, 1.5);
-        near(fit.level.alpha, 2.5);
-        assert_eq!(fit.side_call, None);
-        let expected = fit.apply(&[1.0]);
-        assert_eq!(expected.side_call, 0.0);
-        near(expected.of(Side::Long), 4.0);
-        near(expected.of(Side::Short), 4.0);
-    }
-
-    #[rstest]
-    fn a_slope_ranking_the_rows_the_wrong_way_is_nought_and_its_level_the_mean_r() {
-        let fit = Ksplit::fit(
-            &one_side(&[0.0, 1.0, 2.0, 3.0], &[0.9, 0.4, 0.5, -0.2]),
-            &disjoint(4),
-        )
-        .unwrap();
-
-        assert_eq!(fit.level.beta, 0.0);
-        near(fit.level.alpha, 0.4);
     }
 
     /// The predictions `0..40` and R `0.5 x` plus residuals `±k` in a pattern orthogonal to `x`, so
@@ -433,12 +352,6 @@ mod tests {
         (xs, ys)
     }
 
-    /// The rows of one side of `noisy_line(k)`.
-    fn noisy(k: f64) -> Vec<Vec<(f64, f64)>> {
-        let (xs, ys) = noisy_line(k);
-        one_side(&xs, &ys)
-    }
-
     /// `count` spans of one, two and three hours in turn, each opening an hour after the one
     /// before: a span of one hour overlaps no later span, of two hours the next, and of three the
     /// next two.
@@ -450,8 +363,8 @@ mod tests {
         }))
     }
 
-    /// The least-squares slope 0.5 of `noisy(k)` shrunk by its t-statistic, the noisier the rows
-    /// the more, towards a third, the intercept `9.75 - 19.5 beta` through the means.
+    /// The least-squares slope 0.5 of `noisy_line(k)` shrunk by its t-statistic, the noisier the
+    /// rows the more, towards a third, the intercept `9.75 - 19.5 beta` through the means.
     ///
     /// Worked outside the code from the estimator's formulas in 50-digit `mpmath`: `S_xx = 5330`,
     /// `S_xy = 2665`, the residuals `±k`, the leverages `1/40 + x_i^2 / S_xx`, the HC2 scores
@@ -486,10 +399,12 @@ mod tests {
         #[case] beta: f64,
         #[case] alpha: f64,
     ) {
-        let fit = Ksplit::fit(&noisy(k), &spans).unwrap();
+        let (xs, ys) = noisy_line(k);
 
-        near(fit.level.beta, beta);
-        near(fit.level.alpha, alpha);
+        let line = Line::fit(&xs, &ys, &spans).unwrap();
+
+        near(line.beta, beta);
+        near(line.alpha, alpha);
     }
 
     /// The weight against Dawson's function `F`: `(sqrt(a) / F(sqrt(a)) - 1) / (2a)` at
@@ -525,26 +440,23 @@ mod tests {
         assert_eq!(horseshoe_weight(f64::INFINITY), 1.0);
     }
 
-    /// Scaling both `x` and `y` leaves `noisy(8.0)`'s shrunk slope unchanged, even where unscaled
-    /// `s_xy^2` and `meat` would overflow at `1e100` or underflow at `1e-100`.
+    /// Scaling both `x` and `y` leaves `noisy_line(8.0)`'s shrunk slope unchanged, even where
+    /// unscaled `s_xy^2` and `meat` would overflow at `1e100` or underflow at `1e-100`.
     #[rstest]
     #[case::unit(1.0)]
     #[case::huge(1e100)]
     #[case::tiny(1e-100)]
     fn a_shrunk_slope_is_scale_invariant_across_extreme_magnitudes(#[case] scale: f64) {
-        let rows: Vec<Vec<(f64, f64)>> = noisy(8.0)
-            .into_iter()
-            .map(|sides| {
-                sides
-                    .into_iter()
-                    .map(|(x, y)| (x * scale, y * scale))
-                    .collect()
-            })
-            .collect();
+        let (xs, ys) = noisy_line(8.0);
+        let (xs, ys): (Vec<f64>, Vec<f64>) = xs
+            .iter()
+            .zip(&ys)
+            .map(|(x, y)| (x * scale, y * scale))
+            .unzip();
 
-        let fit = Ksplit::fit(&rows, &disjoint(40)).unwrap();
+        let line = Line::fit(&xs, &ys, &disjoint(40)).unwrap();
 
-        near(fit.level.beta, 0.441_101_450_010_888_63);
+        near(line.beta, 0.441_101_450_010_888_63);
     }
 
     /// A near-noiseless line of slope 0.1 at `1e80`, whose relative residual variance (~`7.5e-27`)
@@ -563,20 +475,23 @@ mod tests {
             })
             .collect();
 
-        let fit = Ksplit::fit(&one_side(&xs, &ys), &disjoint(40)).unwrap();
+        let line = Line::fit(&xs, &ys, &disjoint(40)).unwrap();
 
-        near(fit.level.beta, 0.1);
+        near(line.beta, 0.1);
     }
 
     /// A row of `x` 1 among noughts has a leverage of 1: `1/n + (1 - 1/n)^2 / ((n - 1)/n)`.
     #[rstest]
     fn a_row_of_full_leverage_fits_no_slope() {
-        let rows = one_side(&[0.0, 0.0, 0.0, 0.0, 1.0], &[0.1, -0.1, 0.2, 0.0, 1.0]);
+        let line = Line::fit(
+            &[0.0, 0.0, 0.0, 0.0, 1.0],
+            &[0.1, -0.1, 0.2, 0.0, 1.0],
+            &disjoint(5),
+        )
+        .unwrap();
 
-        let fit = Ksplit::fit(&rows, &disjoint(5)).unwrap();
-
-        assert_eq!(fit.level.beta, 0.0);
-        near(fit.level.alpha, 0.24);
+        assert_eq!(line.beta, 0.0);
+        near(line.alpha, 0.24);
     }
 
     /// `count` spans of 1000 minutes, each a minute after the one before, which count about one.
@@ -588,28 +503,54 @@ mod tests {
         }))
     }
 
-    /// The mean R of `noisy` is 9.75, its rows' spans counting two or fewer.
+    /// The mean R of `noisy_line` is 9.75, its rows' spans counting two or fewer.
     #[rstest]
     #[case::wholly(identical(40))]
     #[case::nearly_wholly(nearly_identical(40))]
     fn rows_whose_spans_overlap_wholly_or_nearly_fit_no_slope(#[case] spans: Spans) {
-        let fit = Ksplit::fit(&noisy(2.0), &spans).unwrap();
+        let (xs, ys) = noisy_line(2.0);
 
-        assert_eq!(fit.level.beta, 0.0);
-        near(fit.level.alpha, 9.75);
+        let line = Line::fit(&xs, &ys, &spans).unwrap();
+
+        assert_eq!(line.beta, 0.0);
+        near(line.alpha, 9.75);
     }
 
-    /// `count` rows of a pair whose sides both predict 0.1, the long's R `i mod 3 + 0.1` on row `i`
-    /// and the short's 0.3.
-    fn never_varying(count: u8) -> Vec<Vec<(f64, f64)>> {
-        (0..count)
-            .map(|i| vec![(0.1, f64::from(i % 3) + 0.1), (0.1, 0.3)])
-            .collect()
+    /// The rows of a pair, each its level model's prediction `C`, its mean R, its side-call
+    /// model's prediction `D` and its long's R less its short's.
+    struct PairRows {
+        cs: Vec<f64>,
+        ys: Vec<f64>,
+        ds: Vec<f64>,
+        ts: Vec<f64>,
     }
 
-    /// Two rows of a pair whose predictions vary, the mean R 0.3 and 0.8 and `D` 0 and 0.5.
-    fn two_rows() -> Vec<Vec<(f64, f64)>> {
-        vec![vec![(0.0, 0.5), (0.0, 0.1)], vec![(1.0, 1.5), (0.5, 0.1)]]
+    /// `count` rows of a pair whose level model predicts 0.1 and side-call model nought, the
+    /// long's R `i mod 3 + 0.1` on row `i` and the short's 0.3.
+    fn never_varying(count: u8) -> PairRows {
+        let (long, short): (Vec<f64>, Vec<f64>) =
+            (0..count).map(|i| (f64::from(i % 3) + 0.1, 0.3)).unzip();
+        PairRows {
+            cs: vec![0.1; count.into()],
+            ys: long
+                .iter()
+                .zip(&short)
+                .map(|(l, s)| (l + s) / 2.0)
+                .collect(),
+            ds: vec![0.0; count.into()],
+            ts: long.iter().zip(&short).map(|(l, s)| l - s).collect(),
+        }
+    }
+
+    /// Two rows of a pair whose predictions vary, `C` 0 and 0.75, the mean R 0.3 and 0.8, `D` 0
+    /// and 0.5 and `T` 0.4 and 1.4.
+    fn two_rows() -> PairRows {
+        PairRows {
+            cs: vec![0.0, 0.75],
+            ys: vec![0.3, 0.8],
+            ds: vec![0.0, 0.5],
+            ts: vec![0.4, 1.4],
+        }
     }
 
     /// Predictions that never vary fit no slope even where their mean rounds away from them, as
@@ -622,15 +563,18 @@ mod tests {
     #[case::never_varying_over_50_rows(never_varying(50), 0.69, 0.0)]
     #[case::two_rows(two_rows(), 0.55, 0.25)]
     fn predictions_that_never_vary_or_two_rows_fit_no_slope(
-        #[case] rows: Vec<Vec<(f64, f64)>>,
+        #[case] rows: PairRows,
         #[case] mean_r: f64,
         #[case] center: f64,
     ) {
-        let fit = Ksplit::fit(&rows, &disjoint(rows.len())).unwrap();
+        let spans = disjoint(rows.cs.len());
 
-        assert_eq!(fit.level.beta, 0.0);
-        near(fit.level.alpha, mean_r);
-        assert_eq!(fit.side_call, Some(CenteredSlope { center, beta: 0.0 }));
+        let level = Line::fit(&rows.cs, &rows.ys, &spans).unwrap();
+        let side_call = CenteredSlope::fit(&rows.ds, &rows.ts, &spans).unwrap();
+
+        assert_eq!(level.beta, 0.0);
+        near(level.alpha, mean_r);
+        assert_eq!(side_call, CenteredSlope { center, beta: 0.0 });
     }
 
     /// A trend over the window moves every long's R by `drift` and every short's by `-drift`, and
@@ -645,7 +589,6 @@ mod tests {
         #[case] drift: f64,
         #[case] lean: f64,
     ) {
-        let cs = [0.1; 12];
         let ds = [
             0.4, -0.2, 0.9, -0.7, 0.1, 0.3, -0.5, 0.6, -0.1, 0.8, -0.4, 0.0,
         ];
@@ -657,24 +600,17 @@ mod tests {
             .zip(noise)
             .map(|(d, e)| 0.6f64.mul_add(*d, e))
             .collect();
-        let ys = [0.0; 12];
         let spans = disjoint(12);
-        let flat = Ksplit::fit(&pair_rows(&cs, &ds, &ys, &ts), &spans).unwrap();
+        let flat = CenteredSlope::fit(&ds, &ts, &spans).unwrap();
         let ds_leaning = ds.map(|d| d + lean);
         let ts_drifting: Vec<f64> = ts.iter().map(|t| 2.0f64.mul_add(drift, *t)).collect();
 
-        let trending =
-            Ksplit::fit(&pair_rows(&cs, &ds_leaning, &ys, &ts_drifting), &spans).unwrap();
+        let trending = CenteredSlope::fit(&ds_leaning, &ts_drifting, &spans).unwrap();
 
-        let (flat_call, trending_call) = (flat.side_call.unwrap(), trending.side_call.unwrap());
-        assert!(flat_call.beta > 0.0, "{flat:?}");
-        near(trending_call.beta, flat_call.beta);
-        near(trending_call.center, flat_call.center + lean);
-        near(trending.level.alpha, flat.level.alpha);
-        near(
-            trending.apply(&[0.6 + lean, 0.0]).side_call,
-            flat.apply(&[0.6, 0.0]).side_call,
-        );
+        assert!(flat.beta > 0.0, "{flat:?}");
+        near(trending.beta, flat.beta);
+        near(trending.center, flat.center + lean);
+        near(trending.apply(0.6 + lean), flat.apply(0.6));
     }
 
     /// The line through the means, 1.5 and 1: a noiseless `R = 0.25 + 0.5 x` keeps both, `2 x + 1`
@@ -749,12 +685,5 @@ mod tests {
                 assert!(why.contains(fact), "{why} names no {fact}");
             }
         }
-    }
-
-    #[rstest]
-    fn no_row_has_no_ksplit() {
-        let err = Ksplit::fit(&[], &Spans::new([])).unwrap_err().to_string();
-
-        assert!(err.contains("no row"), "{err}");
     }
 }

@@ -16,14 +16,14 @@ use helix_trader::{
     backtest::{Backtest, Commission},
     model::{
         blueprint::ModelBlueprint,
-        calibration::{CenteredSlope, Ksplit, Line},
+        calibration::Line,
         config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
         dataset::DatasetVenue,
         decide::{self, DecisionRule, FeatureRow},
         features::{Feature, FeatureSet, FeatureSetBuilder},
         handle::{Decision, Mode, ModelHandle, SettledRows},
         learner::{LearnerConfig, TrainingSet},
-        store::{ModelManifest, Probe, StoredLevel, StoredModel, StoredModelSet},
+        store::{ModelManifest, ModelRole, Probe, StoredLevel, StoredModel, StoredModelSet},
         targets::{BracketSpec, Distance, Side, Target, TargetConfig, TargetRow},
     },
     strategy::{
@@ -530,41 +530,31 @@ pub(crate) fn r(tenths: usize) -> f64 {
     (tenths as f64 - 5.0) / 10.0
 }
 
-/// Returns the calibration that leaves each side's prediction as it is, exact to the bit on one
-/// side: the level line is `C' = C`, and for two sides the side call is `D' = D`.
-pub(crate) fn unchanged(config: &ModelConfig) -> Ksplit {
-    Ksplit {
-        level: Line {
-            alpha: 0.0,
-            beta: 1.0,
-        },
-        side_call: (margins_of(config).sides().count() == 2).then_some(CenteredSlope {
-            center: 0.0,
-            beta: 1.0,
-        }),
-    }
-}
+/// The level line that leaves a one-sided primary's prediction as it is, exact to the bit:
+/// `E' = E`.
+pub(crate) const AS_PREDICTED: Line = Line {
+    alpha: 0.0,
+    beta: 1.0,
+};
 
+/// The model set of a one-sided primary, its model `primary`, and `meta` if any.
 pub(crate) fn model_set(
-    config: &ModelConfig,
     valid_from: Timestamp,
-    sides: Vec<StoredModel>,
+    primary: StoredModel,
     meta: Option<StoredModel>,
 ) -> StoredModelSet {
     StoredModelSet {
         valid_from,
         levels: Levels {
-            primary: StoredLevel::Pair {
-                sides,
-                calibration: unchanged(config),
-            },
+            primary: StoredLevel::One(Box::new(primary)),
             meta: meta.map(|meta| StoredLevel::One(Box::new(meta))),
         },
     }
 }
 
-/// Builds a baseline side model of the probe, for tests that set the models' predictions, which no
-/// train on the fixture's edgeless walk would. It predicts an R of `r(tenths)` whatever the row.
+/// Builds a baseline model of a one-sided primary trading `side` for the probe, for tests that set
+/// the models' predictions, which no train on the fixture's edgeless walk would. It predicts an R
+/// of `r(tenths)` whatever the row, calibrated by `AS_PREDICTED`.
 pub(crate) fn baseline_of(
     features: &Rc<FeatureSet>,
     config: &ModelConfig,
@@ -576,7 +566,7 @@ pub(crate) fn baseline_of(
         .side_names(&config.target.payoff_names());
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
-    stored_baseline(features, config, names, Some(side), &set)
+    stored_baseline(features, config, names, ModelRole::of(side), &set)
 }
 
 /// Builds a baseline meta model of the sides, predicting an R of `r(tenths)` whatever the row.
@@ -590,41 +580,45 @@ pub(crate) fn meta_baseline_of(
         .meta_names(&config.target.payoff_names());
     let width = names.len();
     let set = TrainingSet::new(width, vec![0.5; width], vec![r(tenths)]).unwrap();
-    stored_baseline(features, config, names, None, &set)
+    stored_baseline(features, config, names, ModelRole::Meta, &set)
 }
 
 fn stored_baseline(
     features: &Rc<FeatureSet>,
     config: &ModelConfig,
     feature_names: Vec<String>,
-    side: Option<Side>,
+    role: ModelRole,
     set: &TrainingSet,
 ) -> StoredModel {
     let fingerprint = blueprint(Rc::clone(features), config.clone())
         .fingerprint()
         .unwrap();
-    baseline_stored(fingerprint.to_string(), feature_names, config, side, set)
+    baseline_stored(fingerprint.to_string(), feature_names, config, role, set)
 }
 
-/// Builds a model that predicts the mean of its labels, its manifest's baseline, whatever the row.
+/// Builds a model of `role` that predicts the mean of its labels, its manifest's baseline, whatever
+/// the row. A meta is calibrated by `CALIBRATION`, a one-sided primary's model by `AS_PREDICTED`.
 pub(crate) fn baseline_stored(
     fingerprint: String,
     feature_names: Vec<String>,
     config: &ModelConfig,
-    side: Option<Side>,
+    role: ModelRole,
     set: &TrainingSet,
 ) -> StoredModel {
     let width = feature_names.len();
     let model = LearnerConfig::Baseline {}.fit(set).unwrap();
     let probe = vec![0.5; width];
     let prediction = model.predict(&probe).unwrap();
-    let calibration = side.is_none().then_some(CALIBRATION);
+    let calibration = Some(match role {
+        ModelRole::Meta => CALIBRATION,
+        _ => AS_PREDICTED,
+    });
     StoredModel {
         manifest: ModelManifest {
             fingerprint,
             feature_names,
             target: config.target.clone(),
-            side,
+            role,
             learner: LearnerConfig::Baseline {},
             calibration,
             baseline: prediction,

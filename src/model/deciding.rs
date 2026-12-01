@@ -12,8 +12,9 @@
 //! The handle takes the payoff features from the target it sets (`targets::TargetSetter`). The
 //! meta's examples, a train and the walk forward take them from each dataset row
 //! (`dataset::DatasetRow::payoffs`). Each level reads its own row of them
-//! (`features::LevelFeatures`), which the model set's level holds: a side model reads its level's
-//! features, then its side's payoff features (`SideRow`).
+//! (`features::LevelFeatures`), which the model set's level holds. The primary's pair builds its
+//! rows (`store::Pair::expect`): a two-sided pair one row of both sides' payoffs for both its
+//! models, a one-sided pair its side's.
 //!
 //! `new` lists the model sets once and fails on a read error. `list` lists them again, and the
 //! caller decides what a failure means. The handle logs it. The meta's examples fail. A failed
@@ -41,6 +42,7 @@ use jiff::Timestamp;
 use super::{
     calibration::Expected,
     config::Margins,
+    features::LevelFeatures,
     payoff,
     store::{LoadedLevel, ModelSet, ModelStore, Pair, Swap},
     targets::{PerSide, Side},
@@ -54,13 +56,6 @@ pub struct DecidingModels {
     /// The time each model set is valid from.
     listed: Vec<Timestamp>,
     model_sets: Swap<ModelSet>,
-}
-
-/// The row a side model reads: its level's features, then its side's payoff features
-/// (`features::LevelFeatures::side_row`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct SideRow {
-    pub features: Vec<f64>,
 }
 
 /// The side a decision picks, before any meta.
@@ -199,8 +194,8 @@ impl DecidingModels {
                 unreachable!("a primary with a single `margin` is refused at load")
             }
         };
-        let sides = reads.side_rows(features, payoffs);
-        let SideEvaluation { expected, picked } = Self::evaluate_sides(pair, margins, &sides)?;
+        let SideEvaluation { expected, picked } =
+            Self::evaluate_sides(pair, margins, reads, features, payoffs)?;
         let Some(picked) = picked else {
             return Ok(RowEvaluation {
                 expected,
@@ -232,7 +227,8 @@ impl DecidingModels {
         })
     }
 
-    /// Picks the side with the greatest finite `E'` that clears its margin in `margins`.
+    /// Picks the side with the greatest finite `E'` that clears its margin in `margins`, of the
+    /// decision of `features` and each side's `payoffs`, read as `reads` (`Pair::expect`).
     ///
     /// Returns `None` if no side clears its margin or two tie (`payoff::pick`).
     ///
@@ -242,17 +238,21 @@ impl DecidingModels {
     pub fn pick_among(
         pair: &Pair,
         margins: Margins,
-        sides: &PerSide<SideRow>,
+        reads: &LevelFeatures,
+        features: &[f64],
+        payoffs: PerSide<&[f64]>,
     ) -> anyhow::Result<Option<Picked>> {
-        Ok(Self::evaluate_sides(pair, margins, sides)?.picked)
+        Ok(Self::evaluate_sides(pair, margins, reads, features, payoffs)?.picked)
     }
 
     fn evaluate_sides(
         pair: &Pair,
         margins: Margins,
-        sides: &PerSide<SideRow>,
+        reads: &LevelFeatures,
+        features: &[f64],
+        payoffs: PerSide<&[f64]>,
     ) -> anyhow::Result<SideEvaluation> {
-        let expected = pair.expect(sides)?;
+        let expected = pair.expect(reads, features, payoffs)?;
         let picked = payoff::pick(margins.sides().filter_map(|(side, margin)| {
             let expected_r = R::finite(expected.of(side))?;
             let picked = Picked {

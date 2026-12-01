@@ -34,7 +34,7 @@ use tempfile::TempDir;
 use crate::common::{
     dataset::{
         baseline_of, blueprint, hourly_trades, level, meta_baseline_of, missing, model_set, r,
-        replay_of, trade_on, unchanged, walk, with_margins,
+        replay_of, trade_on, walk, with_margins,
     },
     ic,
 };
@@ -119,10 +119,12 @@ fn train_model(catalog: &TempDir, models: &Path) -> Vec<(Timestamp, Trained)> {
         model_store(models)
             .publish(&StoredModelSet {
                 levels: Levels {
-                    primary: StoredLevel::Pair {
-                        sides: vec![baseline_of(&features(), &long_only(), Side::Long, tenths)],
-                        calibration: unchanged(&long_only()),
-                    },
+                    primary: StoredLevel::One(Box::new(baseline_of(
+                        &features(),
+                        &long_only(),
+                        Side::Long,
+                        tenths,
+                    ))),
                     ..published.levels
                 },
                 ..published
@@ -243,7 +245,7 @@ fn publish_two(models: &Path, second_meta: helix_trader::model::store::StoredMod
     let first_meta = meta_baseline_of(&features(), &long_only(), 6);
     for (at, tenths, meta) in [(start, 4, first_meta), (start + day(), 5, second_meta)] {
         model_store(models)
-            .publish(&model_set(&long_only(), at, vec![long(tenths)], Some(meta)))
+            .publish(&model_set(at, long(tenths), Some(meta)))
             .unwrap();
     }
 }

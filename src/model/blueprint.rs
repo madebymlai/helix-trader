@@ -265,10 +265,10 @@ mod tests {
             .stored(&dir.path().join("catalog"), &dir.path().join("models"))
             .unwrap();
         let mut published = baseline("2026-10-22T00:00:00Z", 8);
-        let StoredLevel::Pair { sides, .. } = &mut published.levels.primary else {
+        let StoredLevel::One(long) = &mut published.levels.primary else {
             panic!("{published:?}");
         };
-        sides[0].manifest.fingerprint = model.dataset.fingerprint().to_string();
+        long.manifest.fingerprint = model.dataset.fingerprint().to_string();
         model.models.publish(&published).unwrap();
         let mut model_sets = model.models.swap();
 

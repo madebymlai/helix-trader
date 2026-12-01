@@ -27,8 +27,7 @@ use helix_trader::{
         handle::Mode,
         launcher::{Launcher, RetrainActor, Retrained},
         learner::TrainingSet,
-        store::{ModelStore, StoredModel},
-        targets::Side,
+        store::{ModelRole, ModelStore, StoredModel},
     },
     strategy::model_ema::{ModelEma, ModelEmaConfig, ModelEmaParams},
 };
@@ -186,14 +185,14 @@ fn publish_with(models: &Path, at: Timestamp, change: impl FnOnce(&mut StoredMod
         blueprint.fingerprint().unwrap().to_string(),
         names,
         &config.model(),
-        Some(Side::Long),
+        ModelRole::Long,
         &set,
     );
     change(&mut model);
     blueprint
         .model_store(models)
         .unwrap()
-        .publish(&model_set(&config.model(), at, vec![model], None))
+        .publish(&model_set(at, model, None))
         .unwrap();
 }
 

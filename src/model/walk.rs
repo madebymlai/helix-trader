@@ -19,12 +19,13 @@
 //! Every model is out of sample on its rows. It is trained by the valid-from of its model set, on
 //! rows settled by then.
 //!
-//! Each model is scored on the rows it decided, beside its own baseline
-//! (`store::ModelManifest::baseline`). The baseline is the training mean of R on the rows that
-//! model was fitted on. A row decided with no model set has no score. The score gives skill, mean
-//! `R - E'`, calibration slope and top-decile gap (`score::ExpectedScore`), per retrain period and
-//! over the span. Beside it are the earnings in R (`earnings::Earnings`), with every trade of
-//! those rows, at the commission and at 1.5 times it.
+//! Each model is scored on the rows it decided, beside its own baseline. The baseline is the
+//! uniqueness-weighted training mean of R on the rows that model was fitted on: a side's is its
+//! pair's (`store::Pair::baseline`), and the meta's its own (`store::ModelManifest::baseline`). A
+//! row decided with no model set has no score. The score gives skill, mean `R - E'`, calibration
+//! slope and top-decile gap (`score::ExpectedScore`), per retrain period and over the span. Beside
+//! it are the earnings in R (`earnings::Earnings`), with every trade of those rows, at the
+//! commission and at 1.5 times it.
 //!
 //! The trades a side takes are those the decision itself picks for it (`DecidingModels::evaluate`),
 //! before any meta.
@@ -45,7 +46,7 @@ use super::{
     blueprint::Stored,
     dataset::{self, Dataset, DatasetRow},
     deciding::{DecidingModels, MetaVerdict},
-    earnings::{Earnings, Example, STRESS, in_r},
+    earnings::{Earnings, STRESS, Trade, in_r},
     schedule::{Models, Schedule},
     score::ExpectedScore,
     store::{Baselined, LoadedLevel, ModelStore},
@@ -147,10 +148,10 @@ impl WalkForward {
         })
     }
 
-    /// Returns what the model set in use at each of `rows` says of each model's example.
+    /// Returns what the model set in use at each of `rows` says of each model's trade.
     ///
-    /// A side's example is on the side's trade. The meta's example is on the trade of the side
-    /// picked (`DecidingModels::evaluate`).
+    /// A side's trade is its own. The meta's is the trade of the side picked
+    /// (`DecidingModels::evaluate`).
     ///
     /// # Errors
     ///
@@ -185,9 +186,10 @@ impl WalkForward {
                 if let Some(judged) = judged.side_mut(side) {
                     judged.push(Judged {
                         valid_from,
-                        example: Example::of_side(row, side, levels.primary.features()),
+                        ts_event: row.ts_event,
+                        trade: row.trade(side),
                         expected: evaluation.expected.of(side),
-                        baseline: pair.side(side).baseline(),
+                        baseline: pair.baseline(side),
                         taken: evaluation
                             .pick
                             .as_ref()
@@ -196,19 +198,10 @@ impl WalkForward {
                 }
             }
 
-            if let (
-                Some(pick),
-                Some(LoadedLevel::Filter {
-                    model: meta,
-                    features,
-                    ..
-                }),
-                Some(judged),
-            ) = (evaluation.pick, &loaded.meta, judged.meta.as_mut())
+            if let (Some(pick), Some(LoadedLevel::Filter { model: meta, .. }), Some(judged)) =
+                (evaluation.pick, &loaded.meta, judged.meta.as_mut())
                 && let Some(verdict) = pick.meta
             {
-                let side = pick.picked.side;
-                let meta_row = features.meta_row(&row.features, row.payoffs(), pick.picked);
                 let (expected, taken) = match verdict {
                     MetaVerdict::Accepted(r) => (r.as_f64(), true),
                     MetaVerdict::Declined(r) => (r, false),
@@ -218,7 +211,8 @@ impl WalkForward {
                     expected,
                     baseline: meta.baseline(),
                     taken,
-                    example: Example::on(row, side, meta_row),
+                    ts_event: row.ts_event,
+                    trade: row.trade(pick.picked.side),
                 });
             }
         }
@@ -226,9 +220,12 @@ impl WalkForward {
     }
 }
 
+/// A model's expectation of a trade it decided, beside its baseline and whether it took it.
 struct Judged {
     valid_from: Timestamp,
-    example: Example,
+    /// The decision's time.
+    ts_event: UnixNanos,
+    trade: Trade,
     expected: f64,
     baseline: f64,
     taken: bool,
@@ -248,11 +245,11 @@ fn score(
         let (mut period_models, mut rows, mut trades) = (BTreeSet::new(), vec![], vec![]);
         for judged in judged
             .iter()
-            .filter(|judged| from_ns <= judged.example.ts_event && judged.example.ts_event < to_ns)
+            .filter(|judged| from_ns <= judged.ts_event && judged.ts_event < to_ns)
         {
             period_models.insert(judged.valid_from);
-            rows.push((judged.expected, judged.example.realized(), judged.baseline));
-            trades.push((judged.taken, judged.example.trade));
+            rows.push((judged.expected, judged.trade.realized(), judged.baseline));
+            trades.push((judged.taken, judged.trade));
         }
         periods.push(Period {
             from,
@@ -372,16 +369,18 @@ mod tests {
         backtest::Commission,
         model::{
             blueprint::ModelBlueprint,
-            calibration::Line,
-            config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
+            calibration::{CenteredSlope, Ksplit, Line},
+            config::{
+                Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, Traded,
+            },
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
-            deciding::testing::unchanged,
+            deciding::testing::AS_PREDICTED,
             earnings::Trades,
             features::{FeatureSet, testing::last_mid},
             learner::{LearnerConfig, TrainingSet},
             schedule::Retrain,
-            store::{ModelManifest, StoredLevel, StoredModel, StoredModelSet},
+            store::{ModelManifest, ModelRole, StoredLevel, StoredModel, StoredModelSet},
             targets::{
                 BracketSpec, Distance, Exit, Outcome, Outcomes, PerSide, Side, Target,
                 TargetConfig, TargetRow,
@@ -566,17 +565,24 @@ mod tests {
         beta: 0.5,
     };
 
-    /// A fake model of `side`. Its R is the first feature of the row, and its baseline is
-    /// `baseline`.
+    /// A fake model of `role`. It predicts the first feature of its row, and its baseline is
+    /// `baseline`. A one-sided primary's model is calibrated by `AS_PREDICTED`.
     fn model_of(
         config: &ModelConfig,
-        side: Side,
+        role: ModelRole,
         fingerprint: String,
         baseline: f64,
     ) -> StoredModel {
-        let names = features()
-            .level(Level::Primary)
-            .side_names(&config.target.payoff_names());
+        let (payoff, primary) = (
+            config.target.payoff_names(),
+            features().level(Level::Primary),
+        );
+        let (names, calibration) = match role {
+            ModelRole::Level | ModelRole::SideCall => (primary.pair_names(&payoff), None),
+            ModelRole::Long | ModelRole::Short | ModelRole::Meta => {
+                (primary.side_names(&payoff), Some(AS_PREDICTED))
+            }
+        };
         let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
         let model = LearnerConfig::Fake {}.fit(&set).unwrap();
         StoredModel {
@@ -584,14 +590,58 @@ mod tests {
                 fingerprint,
                 feature_names: names,
                 target: config.target.clone(),
-                side: Some(side),
+                role,
                 learner: LearnerConfig::Fake {},
-                calibration: None,
+                calibration,
                 baseline,
                 out_of_fold: None,
                 probes: vec![],
             },
             model: model.save().unwrap(),
+        }
+    }
+
+    /// The calibration of two fakes each predicting the first feature of its row, `x`, under which
+    /// the long expects `x` and the short `short`: `C' = short / 2 + x / 2` and
+    /// `D' = x - short`.
+    const fn opposed(short: f64) -> Ksplit {
+        Ksplit {
+            level: Line {
+                alpha: short / 2.0,
+                beta: 0.5,
+            },
+            side_call: CenteredSlope {
+                center: short,
+                beta: 1.0,
+            },
+        }
+    }
+
+    /// The calibration of two fakes each predicting the first feature of its row, `x`, under which
+    /// both sides expect `x`: `C' = x` and `D' = 0`.
+    const TIED: Ksplit = Ksplit {
+        level: AS_PREDICTED,
+        side_call: CenteredSlope {
+            center: 0.0,
+            beta: 0.0,
+        },
+    };
+
+    /// A two-sided pair of fakes calibrated by `calibration`, whose sides' baselines are `long` and
+    /// `short`: its level model's is their mean and its side-call model's the long's less the
+    /// short's.
+    fn pair_of(
+        config: &ModelConfig,
+        fingerprint: &str,
+        (long, short): (f64, f64),
+        calibration: Ksplit,
+    ) -> StoredLevel {
+        let model =
+            |role, baseline| Box::new(model_of(config, role, fingerprint.to_string(), baseline));
+        StoredLevel::Orthogonal {
+            level: model(ModelRole::Level, (long + short) / 2.0),
+            side_call: model(ModelRole::SideCall, long - short),
+            calibration,
         }
     }
 
@@ -603,37 +653,41 @@ mod tests {
         dir: &Path,
         config: &ModelConfig,
         valid_from: Timestamp,
-        sides: Vec<StoredModel>,
+        primary: StoredLevel,
         meta: Option<StoredModel>,
     ) {
         models(dir, config)
             .publish(&StoredModelSet {
                 valid_from,
                 levels: Levels {
-                    primary: StoredLevel::Pair {
-                        sides,
-                        calibration: unchanged(config),
-                    },
+                    primary,
                     meta: meta.map(|meta| StoredLevel::One(Box::new(meta))),
                 },
             })
             .unwrap();
     }
 
+    /// Fakes of each side the config trades, both expecting the first feature of the row and each
+    /// side's baseline its `trained_baseline`.
     fn publish(dir: &Path, config: &ModelConfig, valid_from: Timestamp) {
         let fingerprint = dataset(dir, config).fingerprint().to_string();
-        let sides = margins_of(config)
-            .sides()
-            .map(|(side, _)| {
-                model_of(
-                    config,
-                    side,
-                    fingerprint.clone(),
-                    trained_baseline(side, valid_from),
-                )
-            })
-            .collect();
-        publish_model_set(dir, config, valid_from, sides, None);
+        let primary = match margins_of(config).traded() {
+            Traded::Both => pair_of(
+                config,
+                &fingerprint,
+                Side::BOTH
+                    .map(|side| trained_baseline(side, valid_from))
+                    .into(),
+                TIED,
+            ),
+            Traded::One(side) => StoredLevel::One(Box::new(model_of(
+                config,
+                ModelRole::of(side),
+                fingerprint,
+                trained_baseline(side, valid_from),
+            ))),
+        };
+        publish_model_set(dir, config, valid_from, primary, None);
     }
 
     /// The training mean of the side's R on `rows` at the 7th and the 8th, nought at any other
@@ -785,8 +839,8 @@ mod tests {
         close(first.earnings.taken.win_rate, 0.5);
     }
 
-    /// Opposed sides. The long is a fake expecting the feature of its row in R. The short is a
-    /// baseline expecting 0.5R whatever the row.
+    /// Opposed sides. The long expects the feature of its row in R, and the short 0.5R whatever
+    /// the row (`opposed`).
     fn publish_opposed(
         dir: &Path,
         config: &ModelConfig,
@@ -794,23 +848,9 @@ mod tests {
         meta: Option<StoredModel>,
     ) {
         let fingerprint = dataset(dir, config).fingerprint().to_string();
-        let sides = Side::BOTH
-            .into_iter()
-            .map(|side| {
-                let mut opposed = model_of(
-                    config,
-                    side,
-                    fingerprint.clone(),
-                    trained_baseline(side, valid_from),
-                );
-
-                if side == Side::Short {
-                    predict_constant(&mut opposed, 0.5);
-                }
-                opposed
-            })
-            .collect();
-        publish_model_set(dir, config, valid_from, sides, meta);
+        let baselines = Side::BOTH.map(|side| trained_baseline(side, valid_from));
+        let primary = pair_of(config, &fingerprint, baselines.into(), opposed(0.5));
+        publish_model_set(dir, config, valid_from, primary, meta);
     }
 
     fn predict_constant(model: &mut StoredModel, expected: f64) {
@@ -841,22 +881,18 @@ mod tests {
         let end = start + SignedDuration::from_hours(1);
         build(dir.path());
         let dataset = dataset(dir.path(), &config);
-        let sides = Side::BOTH
-            .into_iter()
-            .map(|side| {
-                let mut model = model_of(&config, side, dataset.fingerprint().to_string(), 0.0);
-                if side == Side::Short {
-                    predict_constant(&mut model, 0.2);
-                }
-                model
-            })
-            .collect();
+        let primary = pair_of(
+            &config,
+            &dataset.fingerprint().to_string(),
+            (0.0, 0.0),
+            opposed(0.2),
+        );
         let meta = config.levels.meta.as_ref().map(|_| {
             let mut meta = meta_model(dataset.fingerprint().to_string());
             predict_constant(&mut meta, 0.0); // Calibrates to 0.1 + 0.5 * 0.
             meta
         });
-        publish_model_set(dir.path(), &config, start, sides, meta);
+        publish_model_set(dir.path(), &config, start, primary, meta);
         let mut deciding = DecidingModels::new(&models(dir.path(), &config)).unwrap();
         let rows = dataset.read(start, end).unwrap();
         let row = &rows[0];
@@ -1044,8 +1080,7 @@ mod tests {
             .level(Level::Meta)
             .meta_names(&config().target.payoff_names());
         let set = TrainingSet::new(names.len(), vec![0.5; names.len()], vec![1.0]).unwrap();
-        let mut meta = model_of(&config(), Side::Long, fingerprint, 0.5);
-        meta.manifest.side = None;
+        let mut meta = model_of(&config(), ModelRole::Meta, fingerprint, 0.5);
         meta.manifest.calibration = Some(CALIBRATION);
         meta.manifest.feature_names = names;
         meta.model = LearnerConfig::Fake {}.fit(&set).unwrap().save().unwrap();
@@ -1136,7 +1171,7 @@ mod tests {
         trades_are(scores.short.unwrap().earnings.taken, 2, 0.0);
     }
 
-    /// The 8th's long has another fingerprint, which is refused as it loads.
+    /// The 8th's level model has another fingerprint, which is refused as it loads.
     #[rstest]
     fn rows_of_a_model_set_failing_its_checks_are_not_scored() {
         let dir = tempfile::tempdir().unwrap();
@@ -1145,16 +1180,12 @@ mod tests {
         let eighth = at("2026-01-08T00:00:00Z");
         publish(dir.path(), &config(), at("2026-01-07T00:00:00Z"));
         let fingerprint = dataset(dir.path(), &config()).fingerprint().to_string();
-        publish_model_set(
-            dir.path(),
-            &config(),
-            eighth,
-            vec![
-                model_of(&config(), Side::Long, "f".repeat(64), 0.5),
-                model_of(&config(), Side::Short, fingerprint, 0.5),
-            ],
-            None,
-        );
+        let mut primary = pair_of(&config(), &fingerprint, (0.5, 0.5), TIED);
+        let StoredLevel::Orthogonal { level, .. } = &mut primary else {
+            panic!("{primary:?}");
+        };
+        level.manifest.fingerprint = "f".repeat(64);
+        publish_model_set(dir.path(), &config(), eighth, primary, None);
 
         let scores = walk
             .scores(at("2026-01-07T00:00:00Z"), at("2026-01-09T00:00:00Z"))
@@ -1234,8 +1265,9 @@ mod tests {
         assert_eq!(long.score.rows, 2);
     }
 
-    /// A model set valid from 12:00 of the 7th, its long's baseline 1/4. The 7th's period uses the
-    /// 7th's long, baseline 1/3, at 04:00 and 08:00, and this one at 12:00.
+    /// A model set valid from 12:00 of the 7th, its long's baseline 1/4: its level model's 1/2 and
+    /// its side-call model's -1/2. The 7th's period uses the 7th's long, baseline 1/3, at 04:00
+    /// and 08:00, and this one at 12:00.
     #[rstest]
     fn a_period_scores_each_row_beside_the_baseline_of_the_model_that_decided_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1245,13 +1277,11 @@ mod tests {
             publish(dir.path(), &config(), at);
         }
         let fingerprint = dataset(dir.path(), &config()).fingerprint().to_string();
-        let sides = [(Side::Long, 0.25), (Side::Short, 0.75)]
-            .map(|(side, baseline)| model_of(&config(), side, fingerprint.clone(), baseline));
         publish_model_set(
             dir.path(),
             &config(),
             at("2026-01-07T12:00:00Z"),
-            sides.into(),
+            pair_of(&config(), &fingerprint, (0.25, 0.75), TIED),
             None,
         );
 
