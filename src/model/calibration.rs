@@ -40,9 +40,12 @@ const FULL_LEVERAGE: f64 = 1.0 - 1e-12;
 /// Residuals of at most this share of the variance of R are a fit with no noise.
 const NOISELESS: f64 = 1e-30;
 
-/// The quadrature drops the part of `[0, 1]` where the Horseshoe's integrand is below `e^-30` of
-/// its largest, `t^2 (1 - s^2) / 2 > 30`.
+/// The quadrature drops the part of `[0, 1]` where the Horseshoe's exponential factor is below
+/// `e^-30` of its largest, `t^2 (1 - s^2) / 2 > 30`.
 const TAIL: f64 = 60.0;
+
+/// Global scale `tau` of the Horseshoe prior on the standardized slope.
+const HORSESHOE_TAU: f64 = 2.0;
 
 /// The 24-point Gauss-Legendre rule on `[-1, 1]`: its positive nodes and their weights, the
 /// negative nodes mirroring them.
@@ -248,25 +251,36 @@ fn fit_shrunk_slope(x: &[f64], y: &[f64], spans: &Spans) -> (f64, f64, f64) {
     (x_mean, beta, y_mean)
 }
 
-/// The Horseshoe's posterior share of a slope of t-statistic `t^2`, at a global scale of 1 and a
-/// half-Cauchy prior on the local scale, in `[1/3, 1]`, rising with `t^2`:
-/// `int_0^1 s^2 exp(t^2 (s^2 - 1) / 2) ds / int_0^1 exp(t^2 (s^2 - 1) / 2) ds`.
+/// The Horseshoe's posterior share of a slope of t-statistic `t^2`, at global scale `tau = 2`
+/// (`HORSESHOE_TAU`) and a half-Cauchy prior on the local scale, rising with `t^2` from
+/// `4/3 - 2 sqrt(3) / (3 ln(2 + sqrt(3)))` (~0.4565) to 1:
+/// `int_0^1 (s^2 / (tau^2 (1 - s^2) + s^2)) exp(t^2 (s^2 - 1) / 2) ds` over the same without
+/// `s^2`.
 ///
-/// Both integrals are taken on `[s_0, 1]`, beyond which the integrand is below `e^-30` of its
-/// largest, by 24-point Gauss-Legendre quadrature, within `1e-11` for `t` up to `1e4`.
+/// Both integrals are taken on `[s_0, 1]`, beyond which the exponential factor is below `e^-30` of
+/// its largest (and the prior factor is smaller still), split into two halves each integrated by
+/// 24-point Gauss-Legendre quadrature, within `1e-12` for `t` up to `1e4`.
 fn horseshoe_weight(t2: f64) -> f64 {
     if t2.is_infinite() && t2.is_sign_positive() {
         return 1.0;
     }
+    let tau2 = HORSESHOE_TAU * HORSESHOE_TAU;
     let from = (1.0 - TAIL / t2).max(0.0).sqrt();
-    let (half, middle) = ((1.0 - from) / 2.0, f64::midpoint(1.0, from));
+    let quarter = (1.0 - from) / 4.0;
     let (mut moment, mut mass) = (0.0, 0.0);
 
-    for (node, weight) in GAUSS_LEGENDRE {
-        for s in [half.mul_add(-node, middle), half.mul_add(node, middle)] {
-            let density = weight * (0.5 * t2 * s.mul_add(s, -1.0)).exp();
-            moment = (s * s).mul_add(density, moment);
-            mass += density;
+    for middle in [from + quarter, 1.0 - quarter] {
+        for (node, weight) in GAUSS_LEGENDRE {
+            for s in [
+                quarter.mul_add(-node, middle),
+                quarter.mul_add(node, middle),
+            ] {
+                let delta = s.mul_add(s, -1.0);
+                let prior = (1.0 - tau2).mul_add(delta, 1.0);
+                let density = weight * (0.5 * t2 * delta).exp() / prior;
+                moment = (s * s).mul_add(density, moment);
+                mass += density;
+            }
         }
     }
     moment / mass
@@ -366,34 +380,35 @@ mod tests {
     }
 
     /// The least-squares slope 0.5 of `noisy_line(k)` shrunk by its t-statistic, the noisier the
-    /// rows the more, towards a third, the intercept `9.75 - 19.5 beta` through the means.
+    /// rows the more, towards `w(0) / 2` (~0.2283), the intercept `9.75 - 19.5 beta` through the
+    /// means.
     ///
-    /// Worked outside the code from the estimator's formulas in 50-digit `mpmath`: `S_xx = 5330`,
-    /// `S_xy = 2665`, the residuals `±k`, the leverages `1/40 + x_i^2 / S_xx`, the HC2 scores
-    /// `x_i e_i / sqrt(1 - h_i)`, the meat `s' K s` with `K_ij` taken pair by pair from its
-    /// definition, `N_eff = 40^2 / sum_ij K_ij`, `t^2 = S_xy^2 (N_eff - 2) / (meat N_eff)` and the
-    /// Horseshoe's weight by quadrature of its two integrals, checked against SciPy's `dawsn`:
+    /// Worked outside the code from the estimator's formulas by adaptive QUADPACK quadrature at
+    /// `tau = 2`: `S_xx = 5330`, `S_xy = 2665`, the residuals `±k`, the leverages
+    /// `1/40 + x_i^2 / S_xx`, the HC2 scores `x_i e_i / sqrt(1 - h_i)`, the meat `s' K s` with
+    /// `K_ij` taken pair by pair from its definition, `N_eff = 40^2 / sum_ij K_ij`,
+    /// `t^2 = S_xy^2 (N_eff - 2) / (meat N_eff)` and the Horseshoe's weight at `tau = 2`:
     /// - Disjoint spans, `N_eff = 40`: `t^2` 4707.17, 294.198, 18.3874, 1.14921 and 0.0718258.
     /// - Staggered spans, `N_eff = 21.2135`: `t^2` 22.4282 and 1.40176. The overlaps lower the
     ///   meat, to 0.78 of its disjoint value, by more than the smaller `N_eff` raises it, so the
     ///   slope shrinks less than over disjoint spans.
     #[rstest]
-    #[case::barely_noisy(0.5, disjoint(40), 0.499_787_513_129_581_86, 0.004_143_493_973_154_016)]
-    #[case::a_little_noisy(2.0, disjoint(40), 0.496_589_177_824_194_37, 0.066_511_032_428_209_23)]
-    #[case::noisy(8.0, disjoint(40), 0.441_101_450_010_888_63, 1.148_521_724_787_671_6)]
-    #[case::very_noisy(32.0, disjoint(40), 0.193_476_831_819_326_37, 5.977_201_779_523_136)]
-    #[case::all_noise(128.0, disjoint(40), 0.168_268_227_769_431_48, 6.468_769_558_496_087)]
+    #[case::barely_noisy(0.5, disjoint(40), 0.499_787_783_003_191_93, 0.004_138_231_437_757_16)]
+    #[case::a_little_noisy(2.0, disjoint(40), 0.496_655_040_013_005_9, 0.065_226_719_746_384_28)]
+    #[case::noisy(8.0, disjoint(40), 0.452_563_149_548_035, 0.925_018_583_813_317_4)]
+    #[case::very_noisy(32.0, disjoint(40), 0.259_331_697_132_232_5, 4.693_031_905_921_467)]
+    #[case::all_noise(128.0, disjoint(40), 0.230_210_585_268_396_88, 5.260_893_587_266_261)]
     #[case::noisy_over_staggered_spans(
         8.0,
         staggered(40),
-        0.452_687_477_931_565_2,
-        0.922_594_180_334_478_3
+        0.460_676_576_159_248,
+        0.766_806_764_894_663_9
     )]
     #[case::very_noisy_over_staggered_spans(
         32.0,
         staggered(40),
-        0.199_661_497_953_413_2,
-        5.856_600_789_908_443
+        0.266_080_015_734_412_4,
+        4.561_439_693_178_958
     )]
     fn a_slope_shrinks_by_its_t_statistic_over_its_rows_spans(
         #[case] k: f64,
@@ -409,17 +424,18 @@ mod tests {
         near(line.alpha, alpha);
     }
 
-    /// The weight against Dawson's function `F`: `(sqrt(a) / F(sqrt(a)) - 1) / (2a)` at
-    /// `a = t^2 / 2`, from SciPy's `dawsn`.
+    /// The weight at `tau = 2`, worked outside the code by adaptive QUADPACK quadrature (and in
+    /// closed form at `t^2 = 0`: `4/3 - 2 sqrt(3) / (3 ln(2 + sqrt(3)))`).
     #[rstest]
-    #[case(0.25, 0.344_574_431_595_964_9)]
-    #[case(1.0, 0.379_731_954_740_995_64)]
-    #[case(4.0, 0.531_264_557_686_532_8)]
-    #[case(9.0, 0.736_705_302_213_618_5)]
-    #[case(25.0, 0.915_813_884_499_276_9)]
-    #[case(100.0, 0.979_789_179_925_934_5)]
-    #[case(1e4, 0.999_799_979_989_992_4)]
-    #[case(1e8, 0.999_999_979_999_999_9)]
+    #[case(0.0, 0.456_539_518_530_632_8)]
+    #[case(0.25, 0.470_064_584_761_596_3)]
+    #[case(1.0, 0.510_642_713_838_744_6)]
+    #[case(4.0, 0.659_090_020_224_023_1)]
+    #[case(9.0, 0.811_138_307_966_225_7)]
+    #[case(25.0, 0.928_957_147_007_627_7)]
+    #[case(100.0, 0.980_836_597_833_608_4)]
+    #[case(1e4, 0.999_800_099_798_505_7)]
+    #[case(1e8, 0.999_999_980_000_001_2)]
     fn the_horseshoes_weight_is_its_posterior_share(#[case] t2: f64, #[case] expected: f64) {
         let weight = horseshoe_weight(t2);
 
@@ -427,13 +443,14 @@ mod tests {
     }
 
     #[rstest]
-    fn the_horseshoes_weight_rises_with_the_t_statistic_from_a_third_to_one() {
+    fn the_horseshoes_weight_rises_with_the_t_statistic_from_its_null_floor_to_one() {
         let weights: Vec<f64> = (0..=400)
             .map(|i| horseshoe_weight(0.05 * f64::from(i).powi(2)))
             .collect();
+        let floor = 4.0 / 3.0 - 2.0 * 3.0_f64.sqrt() / (3.0 * (2.0 + 3.0_f64.sqrt()).ln());
 
         assert!(weights.windows(2).all(|two| two[0] < two[1]), "{weights:?}");
-        assert!((weights[0] - 1.0 / 3.0).abs() < 1e-12, "{}", weights[0]);
+        assert!((weights[0] - floor).abs() < 1e-12, "{}", weights[0]);
         assert!(weights[400] < 1.0, "{}", weights[400]);
     }
 
@@ -458,7 +475,7 @@ mod tests {
 
         let line = Line::fit(&xs, &ys, &disjoint(40)).unwrap();
 
-        near(line.beta, 0.441_101_450_010_888_63);
+        near(line.beta, 0.452_563_149_548_035);
     }
 
     /// A near-noiseless line of slope 0.1 at `1e80`, whose relative residual variance (~`7.5e-27`)
@@ -484,14 +501,14 @@ mod tests {
 
     /// Predictions scaled by `k` calibrate to what the unscaled ones do: the line and the centered
     /// slope of `noisy_line(8.0)`, worked in `a_slope_shrinks_by_its_t_statistic_over_its_rows_spans`,
-    /// at each of its predictions, the slope over the scaled predictions `0.441 / k`, steeper than
-    /// one and a half where `k` is below 0.29.
+    /// at each of its predictions, the slope over the scaled predictions `0.453 / k`, steeper than
+    /// one and a half where `k` is below 0.30.
     #[rstest]
     #[case::ten_thousandth(1e-4)]
     #[case::tenth(0.1)]
     #[case::ten_thousandfold(1e4)]
     fn scaled_predictions_calibrate_to_what_the_unscaled_ones_do(#[case] k: f64) {
-        let (beta, alpha): (f64, f64) = (0.441_101_450_010_888_63, 1.148_521_724_787_671_6);
+        let (beta, alpha): (f64, f64) = (0.452_563_149_548_035, 0.925_018_583_813_317_4);
         let (xs, ys) = noisy_line(8.0);
         let scaled: Vec<f64> = xs.iter().map(|x| x * k).collect();
 
@@ -663,8 +680,8 @@ mod tests {
     #[case::shrunk(
         &noisy_line(8.0).0,
         &noisy_line(8.0).1,
-        1.148_521_724_787_671_6,
-        0.441_101_450_010_888_63
+        0.925_018_583_813_317_4,
+        0.452_563_149_548_035
     )]
     fn a_line_is_the_shrunk_slope_of_r_on_the_predictions_through_their_means(
         #[case] predictions: &[f64],
@@ -685,7 +702,7 @@ mod tests {
     #[rstest]
     #[case::noiseless(&[1.0, -1.0, 2.0, 0.0], &[1.25, -0.25, 2.0, 0.5], 0.5, 0.75)]
     #[case::the_wrong_way(&[0.0, 1.0, 2.0, 3.0], &[0.9, 0.4, 0.5, -0.2], 1.5, 0.0)]
-    #[case::shrunk(&noisy_line(8.0).0, &noisy_line(8.0).1, 19.5, 0.441_101_450_010_888_63)]
+    #[case::shrunk(&noisy_line(8.0).0, &noisy_line(8.0).1, 19.5, 0.452_563_149_548_035)]
     fn a_centered_slope_is_the_shrunk_slope_of_r_on_the_predictions_through_their_mean(
         #[case] predictions: &[f64],
         #[case] realized: &[f64],
