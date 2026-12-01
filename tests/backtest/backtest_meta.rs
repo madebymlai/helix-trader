@@ -15,7 +15,7 @@ use std::{path::Path, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
+        config::{LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin},
         features::FeatureSet,
         handle::Decision,
         schedule::Retrain,
@@ -59,7 +59,7 @@ fn long_only() -> ModelConfig {
             ..hourly_trades()
         },
         Margins {
-            long: Some(R::new(f64::MIN)),
+            long: Some(SideMargin::Any),
             short: None,
         },
     );

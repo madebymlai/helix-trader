@@ -29,13 +29,13 @@
 //! match. The pairs that load are a primary pair, alone or with a filtering meta (`config`).
 //! - The primary's pair picks among the sides with the evaluation in `pick_among`. A train's meta
 //!   also learns from that evaluation, and its out-of-fold primary is in no store. Each side's `E'`
-//!   (`store::Pair::expect`) is held to its margin in R. `payoff::pick` picks among the sides by
-//!   `E'`.
+//!   (`store::Pair::expect`) is held to its margin (`config::SideMargin`). `payoff::pick` picks
+//!   among the sides by `E'`.
 //! - The side picked is taken if the filtering meta expects a net R of at least its margin
 //!   (`R::reached_by`). The meta model reads its features with that side's payoff, that side, its
 //!   `E'`, the side call signed by it and the decision's `C'` (`features::LevelFeatures::meta_row`).
 //! - A model set of a strategy with a meta holds a meta model (`store::ModelStore::load`).
-//! - An expected R that is not finite clears no margin.
+//! - An expected R that is not finite clears no margin, `any` included.
 
 use jiff::Timestamp;
 

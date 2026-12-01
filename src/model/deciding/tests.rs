@@ -16,7 +16,7 @@ use crate::{
     backtest::Commission,
     model::{
         calibration::{CenteredSlope, Ksplit, Line},
-        config::{Label, Level, LevelConfig, Margin, Margins, ModelConfig, NetR},
+        config::{Label, Level, LevelConfig, Margin, Margins, ModelConfig, NetR, SideMargin},
         dataset::DatasetVenue,
         features::{FeatureSet, testing::MID},
         learner::{LearnerConfig, LightGbmConfig, Model, TrainingSet},
@@ -378,8 +378,8 @@ fn a_side_expected_to_clear_its_margin_is_taken_with_its_expected_r_level_and_si
     {
         let mut config = config();
         config.levels.primary.label = Label::NetR(NetR { margin: Margin::PerSide(Margins {
-            long: Some(R::new(0.5)),
-            short: Some(R::new(0.5)),
+            long: Some(SideMargin::AtLeast(R::new(0.5))),
+            short: Some(SideMargin::AtLeast(R::new(0.5))),
         }) });
         config
     },
@@ -468,8 +468,8 @@ fn a_pair_in_hand_is_picked_among_on_its_calibrated_expectation() {
     let picked = picked_in_hand(
         &pair_in_hand(),
         Margins {
-            long: Some(R::new(0.0)),
-            short: Some(R::new(0.0)),
+            long: Some(SideMargin::AtLeast(R::new(0.0))),
+            short: Some(SideMargin::AtLeast(R::new(0.0))),
         },
     )
     .unwrap();
@@ -490,12 +490,52 @@ fn a_side_of_a_pair_in_hand_is_held_to_its_own_margin() {
     let picked = picked_in_hand(
         &pair_in_hand(),
         Margins {
-            long: Some(R::new(0.0)),
-            short: Some(R::new(0.35)),
+            long: Some(SideMargin::AtLeast(R::new(0.0))),
+            short: Some(SideMargin::AtLeast(R::new(0.35))),
         },
     );
 
     assert_eq!(picked.map(|picked| picked.side), Some(Side::Long));
+}
+
+/// A pair in no store whose calibration takes its level model's 0.25 to `C' = alpha` and its
+/// side-call model's -0.1 to `D' = -0.1 beta`.
+fn pair_calibrated_to(alpha: f64, beta: f64) -> Pair {
+    Pair::Orthogonal {
+        level: in_hand(0.25),
+        side_call: in_hand(-0.1),
+        calibration: Ksplit {
+            level: Line { alpha, beta: 0.0 },
+            side_call: CenteredSlope { center: 0.0, beta },
+        },
+    }
+}
+
+const ANY: Margins = Margins {
+    long: Some(SideMargin::Any),
+    short: Some(SideMargin::Any),
+};
+
+/// The long expects `-1000 - 0.05` R and the short `-1000 + 0.05` R.
+#[rstest]
+fn of_two_sides_of_any_margin_the_one_expected_the_more_trades_however_far_below_nought() {
+    let picked = picked_in_hand(&pair_calibrated_to(-1000.0, 1.0), ANY);
+
+    assert_eq!(picked.map(|picked| picked.side), Some(Side::Short));
+}
+
+/// A side call of slope nought expects the long and the short alike.
+#[rstest]
+fn two_sides_of_any_margin_expected_alike_trade_neither() {
+    assert_eq!(picked_in_hand(&pair_calibrated_to(-0.5, 0.0), ANY), None);
+}
+
+#[rstest]
+#[case::nan(f64::NAN)]
+#[case::minus_infinity(f64::NEG_INFINITY)]
+#[case::infinity(f64::INFINITY)]
+fn an_expected_r_not_finite_clears_no_margin_of_any(#[case] level: f64) {
+    assert_eq!(picked_in_hand(&pair_calibrated_to(level, 1.0), ANY), None);
 }
 
 /// The short's model reads the mid and the short's spread and commission, and predicts 0.5, which
@@ -518,7 +558,7 @@ fn a_one_sided_pair_in_hand_expects_its_level_line_and_no_side_call() {
         &pair,
         Margins {
             long: None,
-            short: Some(R::new(0.0)),
+            short: Some(SideMargin::AtLeast(R::new(0.0))),
         },
     );
 

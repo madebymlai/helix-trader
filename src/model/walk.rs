@@ -371,7 +371,8 @@ mod tests {
             blueprint::ModelBlueprint,
             calibration::{CenteredSlope, Ksplit, Line},
             config::{
-                Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, Traded,
+                Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+                Traded,
             },
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
@@ -420,8 +421,8 @@ mod tests {
                     24,
                     NetR {
                         margin: Margin::PerSide(Margins {
-                            long: Some(R::new(0.0)),
-                            short: Some(R::new(0.0)),
+                            long: Some(SideMargin::AtLeast(R::new(0.0))),
+                            short: Some(SideMargin::AtLeast(R::new(0.0))),
                         }),
                     },
                 ),
@@ -765,7 +766,7 @@ mod tests {
     }
 
     fn one_sided_scores(dir: &Path, side: Side) -> Scores {
-        let margin = |traded| (traded == side).then_some(R::new(0.5));
+        let margin = |traded| (traded == side).then_some(SideMargin::AtLeast(R::new(0.5)));
         let mut config = config();
         config.levels.primary.label = Label::NetR(NetR {
             margin: Margin::PerSide(Margins {

@@ -12,7 +12,7 @@ use std::{any::Any, cell::RefCell, path::Path, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{Level, Margins, ModelConfig},
+        config::{Level, Margins, ModelConfig, SideMargin},
         dataset::DatasetRow,
         decide::DecisionRule,
         learner::{LearnerConfig, LightGbmConfig, TrainingSet},
@@ -66,7 +66,7 @@ fn each_decision_uses_the_latest_model_valid_at_or_before_it() {
     let mut config = with_margins(
         hourly_trades(),
         Margins {
-            long: Some(R::new(0.0)),
+            long: Some(SideMargin::AtLeast(R::new(0.0))),
             short: None,
         },
     );
@@ -137,7 +137,7 @@ fn a_reloaded_model_predicts_in_the_node_as_its_probes() {
     let mut config = with_margins(
         hourly_trades(),
         Margins {
-            long: Some(R::new(f64::MIN)),
+            long: Some(SideMargin::Any),
             short: None,
         },
     );
@@ -229,7 +229,7 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
     let mut config = with_margins(
         hourly_trades(),
         Margins {
-            long: Some(R::new(f64::MIN)),
+            long: Some(SideMargin::Any),
             short: None,
         },
     );
@@ -310,7 +310,7 @@ fn a_decision_reads_each_sides_row_as_its_dataset_row_holds_it() {
 /// The hand-worked bracket of `backtest_targets`: 7.5 bps of the decision's mid on both sides,
 /// closing after 45 minutes, trading `side` alone at every decision.
 pub(crate) fn hand_worked(side: Side) -> ModelConfig {
-    let traded = Some(R::new(f64::MIN));
+    let traded = Some(SideMargin::Any);
     let margins = match side {
         Side::Long => Margins {
             long: traded,

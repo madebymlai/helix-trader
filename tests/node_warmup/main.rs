@@ -2148,7 +2148,9 @@ mod model_handle {
     use helix_trader::{
         model::{
             blueprint::ModelBlueprint,
-            config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
+            config::{
+                Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+            },
             decide,
             features::FeatureSet,
             handle::{Decision, Mode, ModelHandle},
@@ -2248,7 +2250,7 @@ mod model_handle {
                 primary: LevelConfig::builder()
                     .label(Label::NetR(NetR {
                         margin: Margin::PerSide(Margins {
-                            long: Some(R::new(0.0)),
+                            long: Some(SideMargin::AtLeast(R::new(0.0))),
                             short: None,
                         }),
                     }))

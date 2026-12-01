@@ -28,6 +28,7 @@ Released on TBD (UTC).
 - Added LightGBM `min_sum_hessian_in_leaf` (default `200.0`, counting leaf horizons) and restored `min_data_in_leaf` default to `20` (raw rows)
 - Added load-time and fit-time warnings when a LightGBM level cannot form two leaves and will fit a constant model
 - Added `LevelFeatures::pair_names` and `pair_row`: a two-sided primary's row of its features, then `mean_<p>` and `diff_<p>` of the sides' payoffs
+- Added `"any"` as a side's margin in `[model.primary]`'s per-side `margin` (`SideMargin::Any`), which any finite expected R clears
 
 ### Breaking Changes
 
@@ -65,6 +66,7 @@ Released on TBD (UTC).
 - Removed `SideRow` and `DatasetRow::side`; build a level's row by `LevelFeatures::side_row` or `pair_row` from `DatasetRow::payoffs`
 - Renamed `SideModel` to `ComponentModel`, removed `Pair::new` and `Pair::side`, and changed `StoredModel::load` to take its `ModelRole`; build a `Pair` variant
 - Changed `DecidingModels::pick_among` to take the primary's features and each side's payoffs; pass `DatasetRow::payoffs`
+- Changed `Margins` and `payoff::pick` to hold each side's margin as a `SideMargin`; write a margin `r` as `SideMargin::AtLeast(r)`
 
 ### Fixes
 

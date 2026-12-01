@@ -1026,7 +1026,7 @@ mod tests {
         backtest::Commission,
         model::{
             blueprint::ModelBlueprint,
-            config::{Level, LevelConfig, Margins, ModelConfig},
+            config::{Level, LevelConfig, Margins, ModelConfig, SideMargin},
             dataset::DatasetVenue,
             decide::{DecisionRule, FeatureRow},
             deciding::testing::UNCHANGED,
@@ -1096,8 +1096,8 @@ mod tests {
                     24,
                     NetR {
                         margin: Margin::PerSide(Margins {
-                            long: Some(R::new(1.0)),
-                            short: Some(R::new(0.5)),
+                            long: Some(SideMargin::AtLeast(R::new(1.0))),
+                            short: Some(SideMargin::AtLeast(R::new(0.5))),
                         }),
                     },
                 ),
@@ -1610,7 +1610,7 @@ mod tests {
         let long_only = with_margins(
             config(),
             Margins {
-                long: Some(R::new(0.5)),
+                long: Some(SideMargin::AtLeast(R::new(0.5))),
                 short: None,
             },
         );
@@ -1891,7 +1891,7 @@ mod tests {
         let long_only = with_margins(
             config(),
             Margins {
-                long: Some(R::new(0.5)),
+                long: Some(SideMargin::AtLeast(R::new(0.5))),
                 short: None,
             },
         );
@@ -2732,8 +2732,8 @@ mod tests {
         let mut config = with_margins(
             day_meta(),
             Margins {
-                long: Some(R::new(2.0)),
-                short: Some(R::new(1.0)),
+                long: Some(SideMargin::AtLeast(R::new(2.0))),
+                short: Some(SideMargin::AtLeast(R::new(1.0))),
             },
         );
         config.target.spec = Target::builder()
@@ -2758,7 +2758,7 @@ mod tests {
         let long_only = with_margins(
             day_meta(),
             Margins {
-                long: Some(R::new(0.0)),
+                long: Some(SideMargin::AtLeast(R::new(0.0))),
                 short: None,
             },
         );

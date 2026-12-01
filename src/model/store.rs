@@ -82,7 +82,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use super::{
     blueprint::ModelBlueprint,
     calibration::{Expected, Ksplit, Line},
-    config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, Traded},
+    config::{
+        Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin, Traded,
+    },
     features::{Fingerprint, LevelFeatures},
     learner::{LearnerConfig, Model, SavedModel},
     schedule::Retrain,
@@ -1098,12 +1100,14 @@ fn retrain_setting(retrain: Retrain) -> String {
     }
 }
 
-/// Returns the label as the model set key holds it, with its rule and settings, each margin in R,
-/// as in `net_r margins long 0.5R short none`.
+/// Returns the label as the model set key holds it, with its rule and settings, each margin in R or
+/// `any`, as in `net_r margins long 0.5R short none`.
 ///
 /// Margins in another unit are another store.
 fn label_text(label: Label) -> String {
-    let margin = |margin: Option<R>| margin.map_or_else(|| "none".to_string(), |r| r.to_string());
+    let margin = |margin: Option<SideMargin>| {
+        margin.map_or_else(|| "none".to_string(), |margin| margin.to_string())
+    };
 
     match label {
         Label::NetR(NetR {
@@ -1330,8 +1334,8 @@ mod tests {
                 primary: LevelConfig::builder()
                     .label(Label::NetR(NetR {
                         margin: Margin::PerSide(Margins {
-                            long: Some(R::new(0.5)),
-                            short: Some(R::new(0.5)),
+                            long: Some(SideMargin::AtLeast(R::new(0.5))),
+                            short: Some(SideMargin::AtLeast(R::new(0.5))),
                         }),
                     }))
                     .window(SignedDuration::from_hours(48))
@@ -1549,7 +1553,7 @@ mod tests {
         let mut long_only = config();
         long_only.levels.primary.label = Label::NetR(NetR {
             margin: Margin::PerSide(Margins {
-                long: Some(R::new(0.5)),
+                long: Some(SideMargin::AtLeast(R::new(0.5))),
                 short: None,
             }),
         });
@@ -1744,8 +1748,8 @@ mod tests {
         config.target.spec.limit = SignedDuration::from_mins(30);
     }))]
     #[case::more_horizons(primary_changed(|primary| primary.min_horizons = 50))]
-    #[case::another_long_margin(margins_changed(|margins| margins.long = Some(R::new(0.75))))]
-    #[case::another_short_margin(margins_changed(|margins| margins.short = Some(R::new(0.75))))]
+    #[case::another_long_margin(margins_changed(|margins| margins.long = Some(SideMargin::AtLeast(R::new(0.75)))))]
+    #[case::another_short_margin(margins_changed(|margins| margins.short = Some(SideMargin::AtLeast(R::new(0.75)))))]
     #[case::no_short(margins_changed(|margins| margins.short = None))]
     #[case::another_risk(changed(with_meta(), |config| config.target.risk = "1%".parse().unwrap()))]
     #[case::another_dataset_balance(changed(with_meta(), |config| {
@@ -1765,6 +1769,29 @@ mod tests {
         let listed = |config: &ModelConfig| models(dir.path(), config).model_sets().unwrap();
 
         assert_eq!(listed(&with_meta()), [at(MIDNIGHT)]);
+        assert!(listed(&other).is_empty());
+    }
+
+    /// A side's margin of `any` keys a store of its own, apart from the side left out and from
+    /// any margin in R.
+    #[rstest]
+    #[case::the_short_left_out(margins_changed(|margins| margins.short = None))]
+    #[case::the_short_at_half_an_r(with_meta())]
+    #[case::the_short_at_nought(margins_changed(|margins| {
+        margins.short = Some(SideMargin::AtLeast(R::new(0.0)));
+    }))]
+    fn a_sides_margin_of_any_lists_none_of_the_model_sets_of_another_margin(
+        #[case] other: ModelConfig,
+    ) {
+        let any_short = margins_changed(|margins| margins.short = Some(SideMargin::Any));
+        let dir = tempfile::tempdir().unwrap();
+        models(dir.path(), &any_short)
+            .publish(&model_set(MIDNIGHT, &[vec![0.5]], true))
+            .unwrap();
+
+        let listed = |config: &ModelConfig| models(dir.path(), config).model_sets().unwrap();
+
+        assert_eq!(listed(&any_short), [at(MIDNIGHT)]);
         assert!(listed(&other).is_empty());
     }
 
@@ -2074,7 +2101,7 @@ mod tests {
         let mut long_only = config();
         long_only.levels.primary.label = Label::NetR(NetR {
             margin: Margin::PerSide(Margins {
-                long: Some(R::new(0.5)),
+                long: Some(SideMargin::AtLeast(R::new(0.5))),
                 short: None,
             }),
         });

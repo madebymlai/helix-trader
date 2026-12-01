@@ -2,7 +2,8 @@
 //!
 //! - `R`: the money a trade risks. A stop's loss is one R. Without a stop, a move of one ATR
 //!   against the trade is one R. P&L in R is P&L divided by that money. A model's margins are in R
-//!   (`model::config::Margin`). Each is the least net R its decision expects of a trade it takes.
+//!   (`model::config::Margin`), each the least net R its decision expects of a trade it takes; a
+//!   side's margin of `"any"` sets none (`model::config::SideMargin`).
 //! - `Risk`: the fraction of equity a trade risks at the config's stake. The config sets it as
 //!   `[trade] risk`, written as a percentage such as `"0.5%"`.
 //! - `Stake`: the config's `Risk` times a multiple the strategy picks. A trade sent at a stake

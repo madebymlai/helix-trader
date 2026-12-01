@@ -18,7 +18,7 @@
 //! The models are trained at midnight of the 22nd and the 23rd, each on a window of 46 hours. The
 //! catalog runs from 21:00 of the 19th, the 3 hours of warmup before the first day of the first
 //! window, which begins at 02:00 of the 20th, to 01:00 of the 24th, past the last trade of the
-//! backtest. The long's margin, -1e9R, takes every decision, each closed 30 minutes later, before
+//! backtest. The long's margin, any, takes every decision, each closed 30 minutes later, before
 //! the next.
 
 use std::{
@@ -70,7 +70,7 @@ const CONFIG: &str = r#"
 
     [model.primary]
     window = "46h"
-    label = { net_r = { margin = { long = "-1e9R" } } }
+    label = { net_r = { margin = { long = "any" } } }
     min_horizons = 1
     learner = { kind = "fake" }
 "#;
