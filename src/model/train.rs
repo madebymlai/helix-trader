@@ -436,9 +436,8 @@ impl Training {
                 .out_of_fold
                 .iter()
                 .zip(&expected)
-                .filter(|&(&prediction, expected_r)| {
-                    MetaVerdict::of(expected_r.as_f64() + slope.apply(prediction), margin)
-                        .accepted()
+                .filter(|&(&prediction, &expected_r)| {
+                    MetaVerdict::of(expected_r, slope.apply(prediction), margin).accepted()
                 })
                 .count(),
         );
@@ -1825,6 +1824,45 @@ mod tests {
         );
     }
 
+    /// Five disjoint rows whose sides realize opposite R (mean 0.25R, diff +2.5R at 0.8 and -2.5R
+    /// at 0.2): the level line is flat at `C' = 0.25R` and the centered side call is noiseless
+    /// (`center = 0.56`, `beta = 25/3`), giving `D' = +2R` at 0.8 (`E'_long = 1.25R`,
+    /// `E'_short = -0.75R`) and `D' = -3R` at 0.2 (`E'_long = -1.25R`, `E'_short = 1.75R`). Equal
+    /// margins of 1R pick all five rows (three longs and two shorts) and of 1.5R pick the two
+    /// shorts alone; without `D'`, `C' = 0.25R` picks none.
+    #[rstest]
+    #[case::both_sides_picked(1.0, 5)]
+    #[case::higher_side_picked_alone(1.5, 2)]
+    fn a_two_sided_primary_picks_from_its_calibrated_level_and_side_call(
+        #[case] margin: f64,
+        #[case] picked: usize,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = with_margins(
+            config(),
+            Margins {
+                long: Some(SideMargin::AtLeast(R::new(margin))),
+                short: Some(SideMargin::AtLeast(R::new(margin))),
+            },
+        );
+        let side_rows = vec![
+            row_of("2026-01-06T06:00:00Z", vec![0.8], (true, false), hour()),
+            row_of("2026-01-06T09:00:00Z", vec![0.2], (false, true), hour()),
+            row_of("2026-01-06T12:00:00Z", vec![0.8], (true, false), hour()),
+            row_of("2026-01-06T15:00:00Z", vec![0.2], (false, true), hour()),
+            row_of("2026-01-06T18:00:00Z", vec![0.8], (true, false), hour()),
+        ];
+
+        let trained =
+            training(dir.path(), config).train_at(at("2026-01-07T00:00:00Z"), |_, _| Ok(side_rows));
+
+        assert!(trained.succeeded(), "{trained:?}");
+        assert_eq!(
+            trained.reached.primary,
+            Some(counted(5, 4, 1, Some(picked)))
+        );
+    }
+
     #[rstest]
     fn a_train_replays_from_the_first_day_of_the_window_to_its_end() {
         let dir = tempfile::tempdir().unwrap();
@@ -2656,6 +2694,34 @@ mod tests {
         };
         assert_eq!(slope.beta, 0.0);
         close(slope.center, -0.575);
+    }
+
+    /// On the 7th's four picks (`E'_primary` of 0.95R at 0.49 and 0.7R at 0.44): a baseline meta
+    /// has slope nought, so its calibrated residual is 0 and it expects `E'_primary` alone (4 picks
+    /// at 0.5R, 2 at 0.8R); the fake meta adds `META_SLOPE` (+1.125R at 0.49 and -1.125R at 0.44),
+    /// expecting 2.075R and -0.425R (2 picks at 1.5R, 0 at 2.5R).
+    #[rstest]
+    #[case::baseline_all_primary_picks_clear(LearnerConfig::Baseline {}, 0.5, 4)]
+    #[case::baseline_filters_primary_picks_by_e(LearnerConfig::Baseline {}, 0.8, 2)]
+    #[case::residual_adds_to_primary_e(LearnerConfig::Fake {}, 1.5, 2)]
+    #[case::above_every_residual_adjusted_e(LearnerConfig::Fake {}, 2.5, 0)]
+    fn a_metas_picks_add_its_calibrated_residual_to_the_out_of_fold_pairs_e(
+        #[case] learner: LearnerConfig,
+        #[case] margin: f64,
+        #[case] picked: usize,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = day_meta();
+        let meta = config.levels.meta.as_mut().unwrap();
+        meta.learner = learner;
+        meta.label = Label::NetR(NetR {
+            margin: Margin::Single(R::new(margin)),
+        });
+
+        let (_, trained, _) = at_the_eighth(dir.path(), config, two_days());
+
+        assert!(trained.succeeded(), "{trained:?}");
+        assert_eq!(trained.reached.meta, Some(counted(4, 3, 1, Some(picked))));
     }
 
     /// `mid_0`, which both levels read, then `mid_1` as `declared`.

@@ -114,9 +114,10 @@ impl Picked {
 }
 
 impl MetaVerdict {
-    /// The meta's verdict on its expected R `estimate`, the pick's `E'` plus the meta's calibrated
-    /// residual: accepted if it is finite and reaches `margin` (`R::reached_by`).
-    pub(super) fn of(estimate: f64, margin: R) -> Self {
+    /// The meta's verdict on a pick expecting `expected_r`, adjusted by its calibrated residual
+    /// `delta`: accepted if `expected_r + delta` is finite and reaches `margin` (`R::reached_by`).
+    pub(super) fn of(expected_r: R, delta: f64, margin: R) -> Self {
+        let estimate = expected_r.as_f64() + delta;
         match R::finite(estimate).filter(|r| margin.reached_by(r.as_f64())) {
             Some(r) => Self::Accepted(r),
             None => Self::Declined(estimate),
@@ -247,7 +248,7 @@ impl DecidingModels {
                 features: reads,
             }) => {
                 let delta = model.predict_delta(&reads.meta_row(features, payoffs, picked))?;
-                Some(MetaVerdict::of(picked.expected_r.as_f64() + delta, *margin))
+                Some(MetaVerdict::of(picked.expected_r, delta, *margin))
             }
             Some(LoadedLevel::Pair { .. }) => {
                 unreachable!("a meta with a per-side `margin` behind a primary is refused at load")
