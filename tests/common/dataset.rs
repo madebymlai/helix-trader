@@ -16,7 +16,7 @@ use helix_trader::{
     backtest::{Backtest, Commission},
     model::{
         blueprint::ModelBlueprint,
-        calibration::Line,
+        calibration::{CenteredSlope, Line},
         config::{
             Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
         },
@@ -25,7 +25,10 @@ use helix_trader::{
         features::{Feature, FeatureSet, FeatureSetBuilder},
         handle::{Decision, Mode, ModelHandle, SettledRows},
         learner::{LearnerConfig, TrainingSet},
-        store::{ModelManifest, ModelRole, Probe, StoredLevel, StoredModel, StoredModelSet},
+        store::{
+            ModelCalibration, ModelManifest, ModelRole, Probe, StoredLevel, StoredModel,
+            StoredModelSet,
+        },
         targets::{BracketSpec, Distance, Side, Target, TargetConfig, TargetRow},
     },
     strategy::{
@@ -523,8 +526,10 @@ pub(crate) fn missing() -> FeatureSetBuilder {
     )
 }
 
-pub(crate) const CALIBRATION: Line = Line {
-    alpha: 0.1,
+/// The centered slope `0.5 (f - 0.1)` of every meta: a meta predicting `f` expects the primary's
+/// `E'` plus it.
+pub(crate) const CALIBRATION: CenteredSlope = CenteredSlope {
+    center: 0.1,
     beta: 0.5,
 };
 
@@ -612,8 +617,8 @@ pub(crate) fn baseline_stored(
     let probe = vec![0.5; width];
     let prediction = model.predict(&probe).unwrap();
     let calibration = Some(match role {
-        ModelRole::Meta => CALIBRATION,
-        _ => AS_PREDICTED,
+        ModelRole::Meta => ModelCalibration::Centered(CALIBRATION),
+        _ => ModelCalibration::Line(AS_PREDICTED),
     });
     StoredModel {
         manifest: ModelManifest {

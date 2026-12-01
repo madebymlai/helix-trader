@@ -21,7 +21,8 @@ use nautilus_analysis::{
 use nautilus_core::UnixNanos;
 use serde::{Deserialize, Serialize};
 
-use super::{dataset::DatasetRow, targets::Side};
+use super::{dataset::DatasetRow, deciding::Picked};
+use crate::strategy::risk::R;
 
 /// The multiple of the commission that the stressed earnings use.
 pub const STRESS: f64 = 1.5;
@@ -43,6 +44,8 @@ pub(super) struct Example {
     pub features: Vec<f64>,
     /// The trade on the side picked.
     pub trade: Trade,
+    /// The primary's `E'` of that trade.
+    pub expected_r: R,
     pub ts_event: UnixNanos,
     pub settled_at: UnixNanos,
 }
@@ -116,11 +119,12 @@ impl Earnings {
 }
 
 impl Example {
-    /// The example of the model row `features`, on `side`'s trade at `row`.
-    pub(super) fn on(row: &DatasetRow, side: Side, features: Vec<f64>) -> Self {
+    /// The example of the model row `features`, on the trade at `row` of the side `picked`.
+    pub(super) fn on(row: &DatasetRow, picked: Picked, features: Vec<f64>) -> Self {
         Self {
             features,
-            trade: row.trade(side),
+            trade: row.trade(picked.side),
+            expected_r: picked.expected_r,
             ts_event: row.ts_event,
             settled_at: row.settled_at,
         }
@@ -128,6 +132,11 @@ impl Example {
 
     pub(super) fn realized(&self) -> f64 {
         self.trade.realized()
+    }
+
+    /// The trade's net R less the primary's `E'` of it, which the meta learns.
+    pub(super) fn residual(&self) -> f64 {
+        self.realized() - self.expected_r.as_f64()
     }
 }
 

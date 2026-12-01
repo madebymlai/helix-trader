@@ -32,7 +32,6 @@ use crate::{
         config::ModelConfig,
         dataset::DatasetRow,
         deciding::testing::{self, GOLD, gold},
-        earnings::Example,
         features::testing::last_mid,
     },
     strategy::requirements::TickSeries,
@@ -1206,7 +1205,7 @@ fn a_trade_on_a_stop_worth_under_half_a_cent_realizes_over_its_exact_worth() {
     });
 
     for side in [Side::Long, Side::Short] {
-        let realized = Example::on(&row, side, vec![]).realized();
+        let realized = row.trade(side).realized();
         assert!((realized + 2.0).abs() < 1e-12, "{side:?}: {realized}");
     }
 }

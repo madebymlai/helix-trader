@@ -11,8 +11,9 @@
 //!   a value in R or `"any"` (`SideMargin`, `store::Pair`, `payoff::pick`). Trading both sides,
 //!   it has a level model and a side-call model, calibrated together; trading one, that side's
 //!   model, calibrated by its level line (`Margins::traded`).
-//! - A single value, `margin = "0.2R"`, takes or leaves the side picked: one model, calibrated by
-//!   its level line, held to the margin (`store::LoadedModel`).
+//! - A single value, `margin = "0.2R"`, takes or leaves the side picked: one model of the pick's
+//!   residual over the primary's `E'`, calibrated by its centered slope, the `E'` plus it held to
+//!   the margin (`store::LoadedMeta`).
 //!
 //! Only these pairs of levels load: a primary with a per-side `margin` and no meta, or with a meta
 //! with a single `margin`. Any other pair is refused at parsing, naming the field. The keys of the
