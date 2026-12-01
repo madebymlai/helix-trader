@@ -567,6 +567,7 @@ mod tests {
     /// The centered slope of the meta, `x - 0.6`, over the primary's `E'`.
     const CALIBRATION: CenteredSlope = CenteredSlope {
         center: 0.6,
+        scale: 1.0,
         beta: 1.0,
     };
 
@@ -620,9 +621,12 @@ mod tests {
             level: Line {
                 alpha: short / 2.0,
                 beta: 0.5,
+                center: 0.0,
+                scale: 1.0,
             },
             side_call: CenteredSlope {
                 center: short,
+                scale: 1.0,
                 beta: 1.0,
             },
         }
@@ -634,6 +638,7 @@ mod tests {
         level: AS_PREDICTED,
         side_call: CenteredSlope {
             center: 0.0,
+            scale: 1.0,
             beta: 0.0,
         },
     };
@@ -1621,5 +1626,236 @@ Meta model scores, out of sample, over the span
         let second = second.score;
         assert_eq!(second.rows, 2);
         close(second.skill, 1.0 - 0.65 * 9.0 / 8.0);
+    }
+
+    /// Regression for #134: when the out-of-fold primary draws a tiny positive slope while the
+    /// live primary draws a normal slope, a Ridge meta (`L2` or `Huber`, two-sided or one-sided,
+    /// time-only or `1R/1R` bracket) must not extrapolate `PICKED_FEATURES` by `beta_live /
+    /// beta_oof` into tens or hundreds of R.
+    #[rstest]
+    #[case::two_sided_l2(false, false, crate::model::learner::RidgeObjective::L2, 75)]
+    #[case::two_sided_huber(
+        false,
+        false,
+        crate::model::learner::RidgeObjective::Huber { delta: 2.0 },
+        75
+    )]
+    #[case::two_sided_bracket(false, true, crate::model::learner::RidgeObjective::L2, 59)]
+    #[case::one_sided_l2(true, false, crate::model::learner::RidgeObjective::L2, 75)]
+    fn a_ridge_meta_does_not_explode_when_the_oof_primary_draws_a_tiny_slope(
+        #[case] one_sided: bool,
+        #[case] bracket: bool,
+        #[case] objective: crate::model::learner::RidgeObjective,
+        #[case] seed: u64,
+    ) {
+        use crate::{
+            model::{
+                learner::{RidgeConfig, RidgeObjective},
+                targets::{BracketSpec, Distance},
+                train::Outcome as TrainOutcome,
+            },
+            strategy::{Declared, EmaArgs, IndicatorsConfig, Series},
+        };
+        let _: RidgeObjective = objective;
+        let tables: IndicatorsConfig = toml::from_str(
+            r#"
+            x0 = { period = 1, price_type = "MID" }
+            z = { period = 1, price_type = "MID" }
+            "#,
+        )
+        .unwrap();
+        let quotes = [Series::quotes(InstrumentId::from(GOLD))];
+        let features = FeatureSet::builder()
+            .feature(&quotes, Declared::<EmaArgs>::new("x0"), &tables)
+            .feature(&quotes, Declared::<EmaArgs>::new("z").meta(), &tables)
+            .build()
+            .unwrap();
+        let quarter = SignedDuration::from_mins(15);
+        let spec = if bracket {
+            Target::builder()
+                .bracket(BracketSpec {
+                    take_profit: Distance::Atr(Decimal::ONE),
+                    stop: Distance::Atr(Decimal::ONE),
+                    atr: None,
+                })
+                .limit(quarter)
+                .build()
+        } else {
+            Target::builder()
+                .limit(quarter)
+                .atr(crate::model::targets::DEFAULT_ATR)
+                .build()
+        };
+        let margins = if one_sided {
+            Margins {
+                long: Some(SideMargin::Any),
+                short: None,
+            }
+        } else {
+            Margins {
+                long: Some(SideMargin::Any),
+                short: Some(SideMargin::Any),
+            }
+        };
+        let window_days = 10_i64;
+        let total_days = 32_i64;
+        let config = ModelConfig::builder()
+            .decision(DecisionRule::Every(quarter))
+            .target(
+                TargetConfig::builder()
+                    .instrument_id(InstrumentId::from(GOLD))
+                    .risk("0.5%".parse().unwrap())
+                    .spec(spec)
+                    .build(),
+            )
+            .retrain(SignedDuration::from_hours(24))
+            .dataset(venue())
+            .levels(Levels {
+                primary: LevelConfig::builder()
+                    .label(Label::NetR(NetR {
+                        margin: Margin::PerSide(margins),
+                    }))
+                    .window(SignedDuration::from_hours(24 * window_days))
+                    .min_horizons(50)
+                    .learner(LearnerConfig::Ridge(RidgeConfig::builder().build()))
+                    .build(),
+                meta: Some(
+                    LevelConfig::builder()
+                        .label(Label::NetR(NetR {
+                            margin: Margin::Single(R::new(0.03)),
+                        }))
+                        .window(SignedDuration::from_hours(24 * window_days))
+                        .min_horizons(50)
+                        .learner(LearnerConfig::Ridge(
+                            RidgeConfig::builder().objective(objective).build(),
+                        ))
+                        .build(),
+                ),
+            })
+            .build();
+        let bp = ModelBlueprint::new(StrategyId::from(STRATEGY), features, config, requirements())
+            .unwrap();
+
+        let start = at("2026-01-01T00:00:00Z");
+        let train_at = start + SignedDuration::from_hours(24 * 20);
+        let test_end = start + SignedDuration::from_hours(24 * 30);
+        let data_end = start + SignedDuration::from_hours(24 * total_days);
+
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let normal = |rng: &mut fastrand::Rng| {
+            let (u, v) = (1.0 - rng.f64(), rng.f64());
+            (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+        };
+        let usd = Currency::USD();
+        let payoff = if bracket {
+            vec![1.0, 1.0, 0.0, 0.03]
+        } else {
+            vec![0.0, 0.03]
+        };
+        let rows: Vec<TargetRow> = (0..96 * total_days)
+            .map(|i| {
+                let x0 = normal(&mut rng);
+                let z = normal(&mut rng);
+                let eps = normal(&mut rng);
+                let ic = if z > 0.0 { 0.14 } else { 0.0 };
+                let (rl, rs) = if bracket {
+                    let p_up = (0.5 + 0.5 * ic * x0.clamp(-2.5, 2.5)).clamp(0.05, 0.95);
+                    if rng.f64() < p_up {
+                        (0.97, -1.03)
+                    } else {
+                        (-1.03, 0.97)
+                    }
+                } else {
+                    let m = ic * x0 + (1.0 - ic * ic).sqrt() * eps;
+                    (m - 0.03, -m - 0.03)
+                };
+                let exit_of = |r: f64| {
+                    if !bracket {
+                        Exit::Time
+                    } else if r > 0.0 {
+                        Exit::TakeProfit
+                    } else {
+                        Exit::Stop
+                    }
+                };
+                let when = start + quarter * i32::try_from(i).unwrap();
+                let ns = UnixNanos::from(when);
+                TargetRow {
+                    decision: FeatureRow {
+                        strategy_id: StrategyId::from(STRATEGY),
+                        features: vec![x0, z],
+                        ts_event: ns,
+                        ts_init: ns,
+                    },
+                    payoff: PerSide {
+                        long: payoff.clone(),
+                        short: payoff.clone(),
+                    },
+                    outcomes: Outcomes {
+                        long: Outcome {
+                            pnl: Money::new(rl * 100.0, usd),
+                            commission: Money::new(3.0, usd),
+                            exit: exit_of(rl),
+                            unit: Money::new(100.0, usd),
+                        },
+                        short: Outcome {
+                            pnl: Money::new(rs * 100.0, usd),
+                            commission: Money::new(3.0, usd),
+                            exit: exit_of(rs),
+                            unit: Money::new(100.0, usd),
+                        },
+                    },
+                    settled_at: UnixNanos::from(when + quarter),
+                }
+            })
+            .collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let (catalog, models) = (dir.path().join("catalog"), dir.path().join("models"));
+        std::fs::create_dir_all(&catalog).unwrap();
+        bp.dataset(&catalog)
+            .unwrap()
+            .write(&rows, start, data_end)
+            .unwrap();
+        let trained = bp
+            .training(&catalog, &models)
+            .unwrap()
+            .train_at(train_at, |_, _| anyhow::bail!("no replay"));
+        assert!(
+            matches!(trained.outcome, TrainOutcome::Published { .. }),
+            "{trained:?}"
+        );
+
+        let store = bp.model_store(&models).unwrap();
+        let mut deciding = DecidingModels::new(&store).unwrap();
+        let test_rows = bp
+            .dataset(&catalog)
+            .unwrap()
+            .read(train_at, test_end)
+            .unwrap();
+        let mut max_abs_expected = 0.0_f64;
+
+        for row in &test_rows {
+            if let Some(taken) = deciding
+                .decide(Timestamp::from(row.ts_event), &row.features, row.payoffs())
+                .unwrap()
+                && let Some(meta_e) = taken.meta_expected_r
+            {
+                max_abs_expected = max_abs_expected.max(meta_e.as_f64().abs());
+            }
+        }
+        let walk = bp.walk_forward(&catalog, &models).unwrap();
+        let meta = walk.scores(train_at, test_end).unwrap().meta.unwrap();
+        let mean_error = meta.score.mean_error.unwrap();
+        let skill = meta.score.skill.unwrap();
+        assert!(
+            max_abs_expected < 1.0,
+            "meta E' exploded to {max_abs_expected:.3}R"
+        );
+        assert!(
+            mean_error.abs() < 0.2,
+            "meta mean_error exploded to {mean_error:+.3}R"
+        );
+        assert!(skill > -0.1, "meta skill collapsed to {skill:+.3}");
     }
 }

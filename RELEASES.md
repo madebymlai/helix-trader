@@ -5,6 +5,12 @@ Released on TBD (UTC).
 ### Breaking Changes
 
 - Changed calibration's Horseshoe prior global scale from 1 to 2; train again
+- Changed the store version to 19 and `PICKED_FEATURES` to `picked_side`, `signed_side_call_z` and `level_z`; train again
+- Changed `Line`, `CenteredSlope` and `Expected` to carry `center`, `scale`, `level_z` and `side_call_z`; update struct literals
+
+### Fixes
+
+- Fixed Ridge meta exploding expected R when an out-of-fold primary draws a tiny slope, and dropped rounding-noise-only columns in Ridge and calibration
 
 ### Documentation Updates
 

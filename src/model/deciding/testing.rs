@@ -73,6 +73,7 @@ pub(crate) fn gold() -> InstrumentAny {
 pub(crate) const CALIBRATION: CenteredSlope = CenteredSlope {
     center: 0.1,
     beta: 0.5,
+    scale: 1.0,
 };
 
 /// The R a baseline of `tenths` predicts: `(tenths - 5) / 10`.
@@ -84,6 +85,8 @@ pub(crate) fn r(tenths: usize) -> f64 {
 pub(crate) const AS_PREDICTED: Line = Line {
     alpha: 0.0,
     beta: 1.0,
+    center: 0.0,
+    scale: 1.0,
 };
 
 /// The calibration that leaves a two-sided primary's predictions as they are, `C' = C` and
@@ -93,6 +96,7 @@ pub(crate) const UNCHANGED: Ksplit = Ksplit {
     side_call: CenteredSlope {
         center: 0.0,
         beta: 1.0,
+        scale: 1.0,
     },
 };
 

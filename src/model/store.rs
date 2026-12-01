@@ -113,7 +113,7 @@ static PUBLISHES: AtomicU64 = AtomicU64::new(0);
 ///
 /// It is keyed with the model set key (`model_set_directory`). Bump it by hand when they change,
 /// which keys every store anew and trains every model again.
-const VERSION: u32 = 18;
+const VERSION: u32 = 19;
 
 /// A strategy's published model sets, keyed by its dataset's fingerprint and its model set key.
 #[derive(Debug, Clone)]
@@ -509,6 +509,21 @@ impl LoadedModel {
     /// Returns an error if `Model::predict` fails.
     pub fn predict(&self, row: &[f64]) -> anyhow::Result<f64> {
         Ok(self.calibration.apply(self.model.predict(row)?))
+    }
+
+    /// Returns the calibrated expectation of `row`, beside its standardized raw signal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `Model::predict` fails.
+    pub fn expect(&self, row: &[f64]) -> anyhow::Result<Expected> {
+        let raw = self.model.predict(row)?;
+        Ok(Expected {
+            level: self.calibration.apply(raw),
+            side_call: 0.0,
+            level_z: self.calibration.z(raw),
+            side_call_z: 0.0,
+        })
     }
 }
 
@@ -1021,10 +1036,9 @@ impl Pair {
         payoffs: PerSide<&[f64]>,
     ) -> anyhow::Result<Expected> {
         match self {
-            Self::OneSide { side, model } => Ok(Expected {
-                level: model.predict(&reads.side_row(features, payoffs.of(*side)))?,
-                side_call: 0.0,
-            }),
+            Self::OneSide { side, model } => {
+                model.expect(&reads.side_row(features, payoffs.of(*side)))
+            }
             Self::Orthogonal {
                 level,
                 side_call,
@@ -1058,6 +1072,8 @@ impl Pair {
             } => Expected {
                 level: level.baseline,
                 side_call: side_call.baseline,
+                level_z: 0.0,
+                side_call_z: 0.0,
             }
             .of(side),
         }
@@ -1489,10 +1505,13 @@ mod tests {
         level: Line {
             alpha: 0.1,
             beta: 0.5,
+            center: 0.0,
+            scale: 1.0,
         },
         side_call: CenteredSlope {
             center: 0.1,
             beta: 1.5,
+            scale: 1.0,
         },
     };
 
@@ -1500,6 +1519,7 @@ mod tests {
     const META: CenteredSlope = CenteredSlope {
         center: 0.1,
         beta: 0.5,
+        scale: 1.0,
     };
 
     /// The calibration a model of `role` holds: a one-sided primary's level line, a meta's
@@ -1919,11 +1939,11 @@ mod tests {
     #[rstest]
     #[case::without_a_meta(
         config(),
-        "a1f324f1d0cdf985ab28014d096c29f421ceea9cd698a6c6f3ffbac9e07e6528"
+        "b8f69fa6b0e04d756883c018bb77db3c9bbc3b71cfd368e57ed024af2fd8500b"
     )]
     #[case::with_a_meta(
         with_meta(),
-        "e34f104c7108d611cecee6e23270f889855a48f1a3c12dd964f29d2c14b5d184"
+        "1c7b33cdf670cb1cf8f9a6f9ef7dc23a20fee49d48341d6fc3b71587d0954a22"
     )]
     fn a_fixed_strategys_model_sets_keep_their_directory(
         #[case] config: ModelConfig,
@@ -1951,7 +1971,7 @@ mod tests {
     #[rstest]
     #[case::lightgbm(
         LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
-        "74f1f072938e455542e5bbcffadd221c307b03b613a44bafd7b7e3904b55d056"
+        "75b9f250fcae07fd6936b626c022b17d4064ceafeb977a8195b7a205a0493395"
     )]
     #[case::lightgbm_at_a_negative_nought(
         LearnerConfig::LightGbm(
@@ -1960,11 +1980,11 @@ mod tests {
                 .min_gain_to_split(-0.0)
                 .build()
         ),
-        "74f1f072938e455542e5bbcffadd221c307b03b613a44bafd7b7e3904b55d056"
+        "75b9f250fcae07fd6936b626c022b17d4064ceafeb977a8195b7a205a0493395"
     )]
     #[case::perpetual(
         LearnerConfig::Perpetual(PerpetualConfig::builder().memory_limit(1.0).build()),
-        "62139c2964ea2478a7edd7127950d9f8fdacfb74a8684ec83f3cba95bcfbd5f8"
+        "b5632d9d6763e411a3a0524ac172ef98f2d42b733c38bd1328855f2804698634"
     )]
     fn a_learner_at_its_defaults_keeps_its_model_set_key(
         #[case] learner: LearnerConfig,
