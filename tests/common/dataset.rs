@@ -17,7 +17,9 @@ use helix_trader::{
     model::{
         blueprint::ModelBlueprint,
         calibration::Line,
-        config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
+        config::{
+            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+        },
         dataset::DatasetVenue,
         decide::{self, DecisionRule, FeatureRow},
         features::{Feature, FeatureSet, FeatureSetBuilder},
@@ -207,8 +209,8 @@ pub(crate) fn config() -> ModelConfig {
                 SignedDuration::from_hours(46),
                 NetR {
                     margin: Margin::PerSide(Margins {
-                        long: Some(R::new(0.0)),
-                        short: Some(R::new(0.0)),
+                        long: Some(SideMargin::AtLeast(R::new(0.0))),
+                        short: Some(SideMargin::AtLeast(R::new(0.0))),
                     }),
                 },
             ),

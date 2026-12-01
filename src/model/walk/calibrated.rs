@@ -66,7 +66,7 @@ use crate::{
     model::{
         blueprint::ModelBlueprint,
         calibration::Ksplit,
-        config::{Label, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
+        config::{Label, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin},
         dataset::DatasetVenue,
         decide::{DecisionRule, FeatureRow},
         features::{FeatureSet, testing::last_mid},
@@ -260,8 +260,8 @@ fn config(stream: Stream) -> ModelConfig {
             primary: LevelConfig::builder()
                 .label(Label::NetR(NetR {
                     margin: Margin::PerSide(Margins {
-                        long: Some(R::new(MARGIN)),
-                        short: Some(R::new(MARGIN)),
+                        long: Some(SideMargin::AtLeast(R::new(MARGIN))),
+                        short: Some(SideMargin::AtLeast(R::new(MARGIN))),
                     }),
                 }))
                 .window(SignedDuration::from_hours(24 * WINDOW_DAYS))

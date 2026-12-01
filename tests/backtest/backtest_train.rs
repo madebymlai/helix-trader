@@ -13,7 +13,9 @@ use std::{path::Path, rc::Rc};
 
 use helix_trader::{
     model::{
-        config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
+        config::{
+            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+        },
         features::{Feature, FeatureSet},
         learner::{LearnerConfig, LightGbmConfig},
         store::{ModelRole, StoredLevel, StoredModelSet},
@@ -108,8 +110,8 @@ fn config() -> ModelConfig {
             primary: LevelConfig::builder()
                 .label(Label::NetR(NetR {
                     margin: Margin::PerSide(Margins {
-                        long: Some(R::new(0.0)),
-                        short: Some(R::new(0.0)),
+                        long: Some(SideMargin::AtLeast(R::new(0.0))),
+                        short: Some(SideMargin::AtLeast(R::new(0.0))),
                     }),
                 }))
                 .window(SignedDuration::from_hours(70))

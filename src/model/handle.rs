@@ -935,7 +935,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{
-            config::{Label, Margin, Margins, ModelConfig, NetR},
+            config::{Label, Margin, Margins, ModelConfig, NetR, SideMargin},
             decide::FeatureRow,
             deciding::testing::{
                 AUD, GOLD, Predicting, STRATEGY, at, baseline, blueprint_of, both_sides, config,
@@ -1429,7 +1429,7 @@ mod tests {
         };
         config.levels.primary.label = Label::NetR(NetR {
             margin: Margin::PerSide(Margins {
-                long: Some(R::new(0.3)),
+                long: Some(SideMargin::AtLeast(R::new(0.3))),
                 short: None,
             }),
         });
@@ -1481,8 +1481,8 @@ mod tests {
         let mut config = bracket_config(10);
         config.levels.primary.label = Label::NetR(NetR {
             margin: Margin::PerSide(Margins {
-                long: Some(R::new(0.3)),
-                short: Some(R::new(0.3)),
+                long: Some(SideMargin::AtLeast(R::new(0.3))),
+                short: Some(SideMargin::AtLeast(R::new(0.3))),
             }),
         });
         // The long expects 0.1R and the short 0.5R

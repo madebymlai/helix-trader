@@ -13,17 +13,14 @@
 
 use std::{path::Path, rc::Rc};
 
-use helix_trader::{
-    model::{
-        config::{Margins, ModelConfig},
-        dataset,
-        features::FeatureSet,
-        schedule::Retrain,
-        store::ModelStore,
-        targets::Side,
-        walk::WalkForward,
-    },
-    strategy::risk::R,
+use helix_trader::model::{
+    config::{Margins, ModelConfig, SideMargin},
+    dataset,
+    features::FeatureSet,
+    schedule::Retrain,
+    store::ModelStore,
+    targets::Side,
+    walk::WalkForward,
 };
 use jiff::{SignedDuration, Timestamp};
 use nautilus_core::UnixNanos;
@@ -49,7 +46,7 @@ fn config_daily() -> ModelConfig {
             ..hourly_trades()
         },
         Margins {
-            long: Some(R::new(f64::MIN)),
+            long: Some(SideMargin::Any),
             short: None,
         },
     )

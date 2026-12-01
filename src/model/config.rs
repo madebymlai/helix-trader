@@ -7,10 +7,10 @@
 //!
 //! A level's label is what it learns, and carries the level's decision rule (`Label`). A `net_r`
 //! label has one key, `margin`, whose form is the rule and decides the level's models (`Margin`):
-//! - A per-side table, `margin = { long, short }`, picks the side, each side held to its margin
-//!   (`store::Pair`, `payoff::pick`). Trading both sides, it has a level model and a side-call
-//!   model, calibrated together; trading one, that side's model, calibrated by its level line
-//!   (`Margins::traded`).
+//! - A per-side table, `margin = { long, short }`, picks the side, each side held to its margin,
+//!   a value in R or `"any"` (`SideMargin`, `store::Pair`, `payoff::pick`). Trading both sides,
+//!   it has a level model and a side-call model, calibrated together; trading one, that side's
+//!   model, calibrated by its level line (`Margins::traded`).
 //! - A single value, `margin = "0.2R"`, takes or leaves the side picked: one model, calibrated by
 //!   its level line, held to the margin (`store::LoadedModel`).
 //!
@@ -20,6 +20,8 @@
 //! `LevelFields`), and so is `calibration`, which no level has: a level is calibrated out of fold
 //! over its whole window (`train`). A meta section has no meta section of its own. Writing one is refused at load
 //! as an unknown field.
+
+use std::fmt::Display;
 
 use jiff::SignedDuration;
 use nautilus_common::config::{ConfigError, ConfigErrorCollector, ConfigResult};
@@ -312,7 +314,7 @@ pub struct NetR {
 /// level's rule.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Margin {
-    /// A per-side table, `{ long = "0.5R", short = "0.5R" }`, picks the side: a model for each side
+    /// A per-side table, `{ long = "0.5R", short = "any" }`, picks the side: a model for each side
     /// traded, whose calibrated expected R must clear the side's margin (`payoff::pick`).
     PerSide(Margins),
     /// A single value, `"0.2R"`, takes or leaves the side picked: one model, whose calibrated
@@ -350,20 +352,21 @@ impl<'de> de::Visitor<'de> for MarginForm {
     }
 }
 
-/// The sides a strategy trades, each with the calibrated expected net R a trade must clear
-/// (`payoff`). A side without one has no model, so it is not trained, stored, scored or traded.
-/// For example, `{ long = "0.5R" }` is a long-only model.
+/// The sides a strategy trades, each with the margin its calibrated expected net R must clear
+/// (`SideMargin`, `payoff`). A side without one has no model, so it is not trained, stored, scored
+/// or traded. For example, `{ long = "0.5R" }` is a long-only model, and `{ long = "any", short =
+/// "any" }` trades the side expected the more, whatever its expected R.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Margins {
-    pub long: Option<R>,
-    pub short: Option<R>,
+    pub long: Option<SideMargin>,
+    pub short: Option<SideMargin>,
 }
 
 impl Margins {
     /// Returns the margin of `side`, if it is traded.
     #[must_use]
-    pub const fn of(&self, side: Side) -> Option<R> {
+    pub const fn of(&self, side: Side) -> Option<SideMargin> {
         match side {
             Side::Long => self.long,
             Side::Short => self.short,
@@ -371,7 +374,7 @@ impl Margins {
     }
 
     /// Returns the sides traded, the long first, each with its margin.
-    pub fn sides(self) -> impl Iterator<Item = (Side, R)> {
+    pub fn sides(self) -> impl Iterator<Item = (Side, SideMargin)> {
         Side::BOTH
             .into_iter()
             .filter_map(move |side| self.of(side).map(|margin| (side, margin)))
@@ -393,6 +396,69 @@ impl Margins {
         }
     }
 }
+
+/// A traded side's margin in a per-side `margin`: the least calibrated expected net R its trade
+/// must have, such as `"0.5R"`, or `"any"`, which any finite expected R clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideMargin {
+    /// The least expected net R, such as `"0.5R"`.
+    AtLeast(R),
+    /// No floor, written `"any"`: any finite expected net R clears.
+    Any,
+}
+
+impl SideMargin {
+    /// Returns whether `expected` clears it.
+    #[must_use]
+    pub fn cleared_by(self, expected: R) -> bool {
+        match self {
+            Self::AtLeast(margin) => expected >= margin,
+            Self::Any => true,
+        }
+    }
+}
+
+impl Display for SideMargin {
+    /// Writes it as a config does, `0.5R` or `any`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AtLeast(margin) => margin.fmt(f),
+            Self::Any => f.write_str("any"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SideMargin {
+    /// Reads `"any"` as `Any` and a value in R as `AtLeast`, refusing any other value naming both.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(SideMarginForm)
+    }
+}
+
+struct SideMarginForm;
+
+impl de::Visitor<'_> for SideMarginForm {
+    type Value = SideMargin;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(SIDE_MARGIN_FORMS)
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<SideMargin, E> {
+        if text == "any" {
+            return Ok(SideMargin::Any);
+        }
+        text.parse()
+            .map(SideMargin::AtLeast)
+            .map_err(|e: anyhow::Error| {
+                E::custom(format!("{text:?} is not {SIDE_MARGIN_FORMS}: {e:#}"))
+            })
+    }
+}
+
+/// The forms of a `SideMargin`, which its refusals name.
+const SIDE_MARGIN_FORMS: &str = "a side's margin, a value in R such as \"0.5R\" or \"any\", \
+     which any finite expected R clears";
 
 /// The sides a per-side `margin` trades.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -910,8 +976,8 @@ mod tests {
                 primary: LevelConfig {
                     label: Label::NetR(NetR {
                         margin: Margin::PerSide(Margins {
-                            long: Some(R::new(0.5)),
-                            short: Some(R::new(0.5))
+                            long: Some(SideMargin::AtLeast(R::new(0.5))),
+                            short: Some(SideMargin::AtLeast(R::new(0.5)))
                         })
                     }),
                     learner: LearnerConfig::Fake {},
@@ -1073,9 +1139,56 @@ mod tests {
         };
         assert_eq!(
             margins.sides().collect::<Vec<_>>(),
-            [(Side::Long, R::new(0.5))]
+            [(Side::Long, SideMargin::AtLeast(R::new(0.5)))]
         );
         assert_eq!(margins.of(Side::Short), None);
+    }
+
+    #[rstest]
+    #[case::both_any(
+        r#"{ long = "any", short = "any" }"#,
+        Margins { long: Some(SideMargin::Any), short: Some(SideMargin::Any) }
+    )]
+    #[case::the_long_any(r#"{ long = "any" }"#, Margins { long: Some(SideMargin::Any), short: None })]
+    #[case::any_beside_a_value_in_r(
+        r#"{ long = "any", short = "0.1R" }"#,
+        Margins {
+            long: Some(SideMargin::Any),
+            short: Some(SideMargin::AtLeast(R::new(0.1))),
+        }
+    )]
+    #[case::a_value_below_nought(
+        r#"{ long = "-0.02R" }"#,
+        Margins { long: Some(SideMargin::AtLeast(R::new(-0.02))), short: None }
+    )]
+    fn a_per_side_margin_reads_any_and_values_in_r(#[case] margin: &str, #[case] read: Margins) {
+        let config = load(&primary(&format!(
+            "label = {{ net_r = {{ margin = {margin} }} }}"
+        )))
+        .unwrap();
+
+        assert_eq!(
+            config.levels.primary.label,
+            Label::NetR(NetR {
+                margin: Margin::PerSide(read)
+            })
+        );
+    }
+
+    #[rstest]
+    #[case::none(r#""none""#)]
+    #[case::another_word(r#""all""#)]
+    #[case::any_capitalized(r#""Any""#)]
+    #[case::a_float("0.5")]
+    #[case::an_integer("1")]
+    #[case::a_value_in_r_unsuffixed(r#""0.5""#)]
+    fn a_sides_margin_of_neither_form_is_refused_at_parsing_naming_both(#[case] margin: &str) {
+        let err = refused_parsing(&primary(&format!(
+            "label = {{ net_r = {{ margin = {{ long = {margin} }} }} }}"
+        )));
+
+        assert!(err.contains(r#""any""#), "the unbounded form: {err}");
+        assert!(err.contains(r#""0.5R""#), "the form in R: {err}");
     }
 
     fn dataset_of(line: &str) -> anyhow::Result<DatasetVenue> {

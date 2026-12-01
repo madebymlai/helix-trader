@@ -18,7 +18,9 @@ use crate::{
     model::{
         blueprint::ModelBlueprint,
         calibration::{CenteredSlope, Ksplit, Line},
-        config::{Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR},
+        config::{
+            Label, Level, LevelConfig, Levels, Margin, Margins, ModelConfig, NetR, SideMargin,
+        },
         dataset::DatasetVenue,
         decide::DecisionRule,
         features::{FeatureSet, testing::last_mid},
@@ -145,7 +147,7 @@ pub(crate) fn config() -> ModelConfig {
         .levels(Levels {
             primary: net_r(NetR {
                 margin: Margin::PerSide(Margins {
-                    long: Some(R::new(0.0)),
+                    long: Some(SideMargin::AtLeast(R::new(0.0))),
                     short: None,
                 }),
             }),
@@ -158,8 +160,8 @@ pub(crate) fn both_sides() -> ModelConfig {
     let mut config = config();
     config.levels.primary.label = Label::NetR(NetR {
         margin: Margin::PerSide(Margins {
-            long: Some(R::new(0.0)),
-            short: Some(R::new(0.0)),
+            long: Some(SideMargin::AtLeast(R::new(0.0))),
+            short: Some(SideMargin::AtLeast(R::new(0.0))),
         }),
     });
     config
