@@ -27,6 +27,7 @@ Released on TBD (UTC).
 - Added shrinkage of each calibration slope by its t-statistic under a Horseshoe prior, its variance over the overlap of the rows' trades (`Spans`)
 - Added LightGBM `min_sum_hessian_in_leaf` (default `200.0`, counting leaf horizons) and restored `min_data_in_leaf` default to `20` (raw rows)
 - Added load-time and fit-time warnings when a LightGBM level cannot form two leaves and will fit a constant model
+- Added `LevelFeatures::pair_names` and `pair_row`: a two-sided primary's row of its features, then `mean_<p>` and `diff_<p>` of the sides' payoffs
 
 ### Breaking Changes
 
@@ -59,6 +60,12 @@ Released on TBD (UTC).
 - Replaced the payoff feature `entry_cost` with `spread_r` and `commission_r`, the round trip's spread and commission; build the datasets and train again
 - Changed a pair's side call to a `CenteredSlope` and `Ksplit::fit` to take the rows' `Spans`; read `beta` and `center`, pass `Spans::new`
 - Changed `Reached` to hold `Rows` with `Slice` (rows and `Horizons`) and `min_horizons`, and `train` to report them; match the new lines
+- Changed a two-sided primary to fit a level model on `(Y_L + Y_S) / 2` and a side-call model on `Y_L - Y_S`, each calibrated directly; train again
+- Changed the store version to 16, a two-sided primary's files to `level.json` and `side_call.json`; train again
+- Replaced `ModelManifest::side` with `role` (`ModelRole`), checked at load against its file; match `ModelRole`
+- Replaced `StoredLevel::Pair` with `Orthogonal`, and `Pair` with an enum of `OneSide` and `Orthogonal`; read `Pair::expect` and `Pair::baseline`
+- Changed `Ksplit` to hold a `CenteredSlope` side call and `apply` to take the level and side-call predictions; pass both
+- Removed `Ksplit::fit`, `SideRow`, `LevelFeatures::side_rows`, `DatasetRow::side` and `Example::of_side`; use `Line::fit`, `CenteredSlope::fit` and `pair_row`
 
 ### Fixes
 
@@ -82,6 +89,7 @@ Released on TBD (UTC).
 - Changed the files vendored from `nautilus_engineering` to `6d56c40`: markdownlint-cli2 0.24.2 and two rustfmt options
 - Changed the Rust formatting check to `nautilus_engineering`'s `check-rust-formatting`, over whole files and module declaration order
 - Changed the gated option series fill test to count each contract once, beside the definition recording its window's day as asked
+- Added synthetic calibration scenarios at a cost drawn per decision and on 1R and 2R brackets, and the calibrated level's error against the true level
 
 ### Documentation Updates
 
@@ -90,6 +98,7 @@ Released on TBD (UTC).
 - Changed the README's quick-start commands to wrap over several lines, so they read without scrolling
 - Added to the LSE READMEs how Nautilus' `GreeksCalculator` takes a dividend yield for an option's cost of carry
 - Changed the model guide's warmup to state the closure rule alone, each example config working out its own warmup in a comment
+- Changed the model guide to describe a two-sided primary's level and side-call models, their payoff row, calibration, roles and files
 
 ---
 
