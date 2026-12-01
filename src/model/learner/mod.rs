@@ -10,14 +10,17 @@
 //! - `perpetual`: gradient-boosted trees on squared loss, or a Huber loss where its `objective`
 //!   says so, stopped by a budget. It needs a memory limit, fits far slower than LightGBM and
 //!   saves models many times larger.
+//! - `ridge`: a line on the standardized features under an L2 penalty, on squared error or Huber's
+//!   loss, helix's own with no library.
 //! - `baseline`: the training mean, the benchmark every score is read against.
 //! - `fake`: the row's first feature, to steer predictions in tests. It is behind the
 //!   `test-support` feature.
 //!
 //! Labels are real values fitted on squared error, or on a Huber loss where a learner's
 //! `objective` sets one, each row weighted by its weight in the set (`TrainingSet::weighted`),
-//! which each adapter hands its library. The model predicts a row's expected label, or under a
-//! Huber loss a value its tails pull less, from features in the order it was fitted on. NaN means missing in every adapter. The port, not the
+//! which each adapter hands its library or, for Ridge, fits by itself. The model predicts a row's
+//! expected label, or under a Huber loss a value its tails pull less, from features in the order
+//! it was fitted on. NaN means missing in every adapter. The port, not the
 //! adapter, checks a row's width before predicting. A wrong width is therefore an error, never a
 //! library panic nor a prediction from shifted columns.
 //!
@@ -32,6 +35,7 @@
 mod baseline;
 mod lightgbm;
 mod perpetual;
+mod ridge;
 
 #[cfg(feature = "test-support")]
 mod fake;
@@ -40,6 +44,7 @@ use std::fmt::Debug;
 
 pub use lightgbm::{LightGbmConfig, LightGbmObjective};
 pub use perpetual::{PerpetualConfig, PerpetualObjective};
+pub use ridge::{RidgeConfig, RidgeObjective};
 use serde::{Deserialize, Serialize};
 
 /// The learner of a strategy's model, loaded from TOML.
@@ -53,6 +58,8 @@ pub enum LearnerConfig {
     LightGbm(LightGbmConfig),
     /// PerpetualBooster, with its settings.
     Perpetual(PerpetualConfig),
+    /// A penalized line, with its settings.
+    Ridge(RidgeConfig),
     /// The mean of the training labels for every row.
     Baseline {},
     /// The row's first feature, or the mean of the training labels where it is missing.
@@ -67,12 +74,13 @@ impl LearnerConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if the settings are ones the library would not honor (see
-    /// `LightGbmConfig::validate` and `PerpetualConfig::validate`).
+    /// Returns an error if the settings are ones the learner would not honor (see
+    /// `LightGbmConfig::validate`, `PerpetualConfig::validate` and `RidgeConfig::validate`).
     pub fn validate(&self) -> anyhow::Result<()> {
         match self {
             Self::LightGbm(config) => config.validate(),
             Self::Perpetual(config) => config.validate(),
+            Self::Ridge(config) => config.validate(),
             Self::Baseline {} => Ok(()),
             #[cfg(feature = "test-support")]
             Self::Fake {} => Ok(()),
@@ -106,6 +114,7 @@ impl LearnerConfig {
         match self {
             Self::LightGbm(_) => "lightgbm",
             Self::Perpetual(_) => "perpetual",
+            Self::Ridge(_) => "ridge",
             Self::Baseline {} => "baseline",
             #[cfg(feature = "test-support")]
             Self::Fake {} => "fake",
@@ -116,6 +125,7 @@ impl LearnerConfig {
         match self {
             Self::LightGbm(config) => config,
             Self::Perpetual(config) => config,
+            Self::Ridge(config) => config,
             Self::Baseline {} => &baseline::Baseline,
             #[cfg(feature = "test-support")]
             Self::Fake {} => &fake::Fake,
@@ -138,7 +148,7 @@ impl TrainingSet {
     /// Returns a set of `labels.len()` rows of `width` features each, every row of weight 1.
     ///
     /// `features` holds the rows one after another. NaN marks a missing feature. The labels are
-    /// fitted on their squared error.
+    /// fitted on the learner's loss (see the module doc).
     ///
     /// # Errors
     ///
@@ -152,7 +162,7 @@ impl TrainingSet {
         Self::weighted(width, features, labels, weights)
     }
 
-    /// Returns the set of `new`, each row's squared error weighted by its one of `weights`.
+    /// Returns the set of `new`, each row's loss weighted by its one of `weights`.
     ///
     /// A weight is not rescaled: a row of weight `w` counts as `w` rows wherever a learner sums
     /// them, such as the leaf mass LightGBM holds to `min_sum_hessian_in_leaf`. LightGBM's
@@ -390,6 +400,7 @@ mod tests {
         [
             LearnerConfig::LightGbm(LightGbmConfig::builder().build()),
             LearnerConfig::Perpetual(PerpetualConfig::builder().memory_limit(1.0).build()),
+            LearnerConfig::Ridge(RidgeConfig::builder().build()),
             LearnerConfig::Baseline {},
             LearnerConfig::Fake {},
         ]
@@ -509,6 +520,11 @@ mod tests {
         ),
         "PerpetualBooster"
     );
+    contract!(
+        ridge,
+        LearnerConfig::Ridge(RidgeConfig::builder().build()),
+        "ridge"
+    );
     contract!(baseline, LearnerConfig::Baseline {}, "baseline");
     contract!(fake, LearnerConfig::Fake {}, "fake");
 
@@ -522,6 +538,10 @@ mod tests {
     #[case::perpetual_memory_limit_of_nought(
         LearnerConfig::Perpetual(PerpetualConfig::builder().memory_limit(0.0).build()),
         "0 GB"
+    )]
+    #[case::ridge_lambda_of_nought(
+        LearnerConfig::Ridge(RidgeConfig::builder().lambda(0.0).build()),
+        "lambda 0"
     )]
     fn a_setting_refused_at_load_is_refused_at_fit(
         #[case] learner: LearnerConfig,
@@ -669,6 +689,27 @@ mod tests {
         r#"learner = { kind = "perpetual", memory_limit = 1.0, objective = "squared_loss" }"#,
         LearnerConfig::Perpetual(PerpetualConfig::builder().memory_limit(1.0).build())
     )]
+    #[case::ridge_with_defaults(
+        r#"learner = { kind = "ridge" }"#,
+        LearnerConfig::Ridge(RidgeConfig {
+            lambda: 1.0,
+            objective: RidgeObjective::L2,
+        })
+    )]
+    #[case::ridge_on_squared_error(
+        r#"learner = { kind = "ridge", lambda = 4, objective = "l2" }"#,
+        LearnerConfig::Ridge(RidgeConfig {
+            lambda: 4.0,
+            objective: RidgeObjective::L2,
+        })
+    )]
+    #[case::ridge_on_huber_loss(
+        r#"learner = { kind = "ridge", lambda = 0.5, objective = { huber = { delta = 2.0 } } }"#,
+        LearnerConfig::Ridge(RidgeConfig {
+            lambda: 0.5,
+            objective: RidgeObjective::Huber { delta: 2.0 },
+        })
+    )]
     fn a_learner_loads_from_toml_its_unset_settings_at_their_defaults(
         #[case] toml: &str,
         #[case] expected: LearnerConfig,
@@ -699,6 +740,19 @@ mod tests {
     #[case::a_lightgbm_objective_named_as_perpetual_names_it(
         r#"learner = { kind = "perpetual", memory_limit = 1.0, objective = { huber = { alpha = 2.0 } } }"#,
         "huber"
+    )]
+    #[case::a_misspelt_setting_of_ridge(r#"learner = { kind = "ridge", alpha = 1.0 }"#, "alpha")]
+    #[case::an_unknown_objective(
+        r#"learner = { kind = "ridge", objective = "quantile" }"#,
+        "quantile"
+    )]
+    #[case::a_huber_loss_without_its_delta(
+        r#"learner = { kind = "ridge", objective = { huber = {} } }"#,
+        "delta"
+    )]
+    #[case::a_misspelt_setting_of_huber(
+        r#"learner = { kind = "ridge", objective = { huber = { delta = 1.0, epsilon = 1.35 } } }"#,
+        "epsilon"
     )]
     fn a_learner_is_rejected_at_load_naming_the_key_at_fault(
         #[case] toml: &str,

@@ -2,10 +2,10 @@
 //! `Training::train_at` on each day of a span and judged out of sample by `WalkForward` on
 //! synthetic rows of a known edge.
 //!
-//! A decision every 15 minutes reads one feature, or 8 or 10, each drawn standard normal, and
-//! ranks its trades by `x`, of unit variance (`Edge`): the one feature, the mean of the first
-//! three over its standard deviation, or the one feature beyond 1.645 on either side, its 10% of
-//! tails, and nought between. It opens one of three kinds of target (`Trades`):
+//! A decision every 15 minutes reads one feature, or 8, 10 or 15 (`FEATURES`), each drawn standard
+//! normal, and ranks its trades by `x`, of unit variance (`Edge`): the one feature, the mean of
+//! the first three over its standard deviation, or the one feature beyond 1.645 on either side,
+//! its 10% of tails, and nought between. It opens one of three kinds of target (`Trades`):
 //! - Time-only at one cost. Its trade moves by `m = ic x + sqrt(1 - ic^2) e + drift`, in R: the
 //!   long realizes `m - 0.05` and the short `-m - 0.05`, the 0.05 its commission, so the ranking's
 //!   correlation with each side's R is `ic`. The noise `e` is standard normal, or of fat tails on
@@ -51,7 +51,9 @@
 //! rows, about a meta's: its folds of about 358 rows cannot hold the default's two leaves of 200
 //! horizons, so a bagged learner (`Learner::Bagged`) lowers that floor to 50 and regularizes by
 //! `lambda_l2` and bags instead. A Huber learner (`Learner::Huber`) is the default under Huber's
-//! loss, and PerpetualBooster (`Learner::Perpetual`) is fitted at its default budget. Each
+//! loss, PerpetualBooster (`Learner::Perpetual`) is fitted at its default budget, and Ridge
+//! (`Learner::Ridge`) fits fifteen features at its default penalty on squared error or Huber's
+//! loss at a cost and margin of 0.03R. Each
 //! scenario scores 20 days, 1920 rows, on each of four seeds, `SEEDS`, and pools them; a figure a
 //! scenario's doc quotes is that pooled figure, as `--nocapture` prints it, unless it says it is
 //! of 16 seeds. The bounds of the scenarios added with the bagged, Huber and PerpetualBooster
@@ -91,7 +93,10 @@ use crate::{
         dataset::DatasetVenue,
         decide::{DecisionRule, FeatureRow},
         features::FeatureSet,
-        learner::{LearnerConfig, LightGbmConfig, LightGbmObjective, PerpetualConfig},
+        learner::{
+            LearnerConfig, LightGbmConfig, LightGbmObjective, PerpetualConfig, RidgeConfig,
+            RidgeObjective,
+        },
         store::StoredLevel,
         targets::{
             BracketSpec, Distance, Exit, Outcome, Outcomes, PerSide, Target, TargetConfig,
@@ -128,7 +133,9 @@ const DECISIONS_A_DAY: i64 = 96;
 const SEEDS: [u64; 4] = [1, 2, 3, 108];
 
 /// The features a decision reads, of which a stream reads its `features` first.
-const FEATURES: [&str; 10] = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9"];
+const FEATURES: [&str; 15] = [
+    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+];
 
 /// The features a linear edge is spread over, equally.
 const INFORMATIVE: usize = 3;
@@ -183,6 +190,8 @@ enum Learner {
     },
     /// PerpetualBooster at `budget`.
     Perpetual { budget: f32 },
+    /// Ridge at its default penalty, on its loss.
+    Ridge(RidgeObjective),
 }
 
 /// How the features rank the trades: the ranking `s`, of unit variance, that the move holds `ic`
@@ -353,6 +362,9 @@ fn config(stream: Stream) -> ModelConfig {
                 .budget(budget)
                 .build(),
         ),
+        Learner::Ridge(objective) => {
+            LearnerConfig::Ridge(RidgeConfig::builder().objective(objective).build())
+        }
     };
     let limit = quarter() * i32::try_from(stream.spans).unwrap();
     let spec = match stream.trades {
@@ -843,6 +855,20 @@ const fn regularized(stream: Stream, rounds: u32, learning_rate: f64) -> Stream 
     )
 }
 
+/// A disjoint stream of no drift reading all of `FEATURES`, of `noise`, at 0.03R cost and margin,
+/// fitted by Ridge on squared error.
+const fn many(ic: f64, noise: Noise) -> Stream {
+    learned(
+        costing(noisy(wide(ic, FEATURES.len()), noise), 0.03),
+        Learner::Ridge(RidgeObjective::L2),
+    )
+}
+
+/// `stream` fitted by Ridge on Huber's loss, linear beyond `delta` R off its line.
+const fn ridge_huber(stream: Stream, delta: f64) -> Stream {
+    learned(stream, Learner::Ridge(RidgeObjective::Huber { delta }))
+}
+
 /// The figures of `stream` on each of `SEEDS`, pooled, printed as `--nocapture` shows them.
 fn pooled(stream: Stream) -> Figures {
     let pooled = SEEDS
@@ -877,7 +903,8 @@ fn pooled(stream: Stream) -> Figures {
 #[case::student_t3(noisy(stream(0.0, (0.0, 0.0), 1), Noise::StudentT3))]
 #[case::huber_jumps(learned(noisy(stream(0.0, (0.0, 0.0), 1), Noise::Jumps), HUBER))]
 #[case::perpetual_wide(learned(wide(0.0, 10), PERPETUAL))]
-#[ignore = "trains about 19,200 LightGBM models; run with `cargo test calibrated -- --ignored`"]
+#[case::many_features(many(0.0, Noise::Normal))]
+#[ignore = "trains about 19,200 models; run with `cargo test calibrated -- --ignored`"]
 fn on_no_edge_the_calibration_fires_on_hardly_any_row(#[case] stream: Stream) {
     let figures = pooled(stream);
 
@@ -914,6 +941,22 @@ fn a_regularized_learners_picks_are_calibrated_up_to_what_they_foresee(#[case] s
 
     assert!(figures.slopes().1 > 1.5, "{figures:?}");
     assert!(figures.captured() > 0.6, "{figures:?}");
+    assert!(figures.bias().abs() < 0.1, "{figures:?}");
+}
+
+/// On fifteen features, three sharing a weak linear edge and twelve of noise, Ridge's picks capture
+/// a part of the oracle's profit and realize what they expect to within 0.1R, whether the move's
+/// noise is normal or fat-tailed, on squared error or on Huber's loss.
+#[rstest]
+#[case::weak(many(0.06, Noise::Normal))]
+#[case::fat_tailed(many(0.08, Noise::StudentT3))]
+#[case::fat_tailed_on_huber_loss(ridge_huber(many(0.08, Noise::StudentT3), 1.0))]
+#[ignore = "trains about 19,200 Ridge models; run with `cargo test calibrated -- --ignored`"]
+fn on_many_features_of_a_linear_edge_ridges_picks_earn_what_they_expect(#[case] stream: Stream) {
+    let figures = pooled(stream);
+
+    assert!(figures.picks > 0, "{figures:?}");
+    assert!(figures.captured() > 0.0, "{figures:?}");
     assert!(figures.bias().abs() < 0.1, "{figures:?}");
 }
 
