@@ -163,6 +163,14 @@ struct Fold {
     training: Vec<usize>,
 }
 
+/// A target a model of a level is fitted to over the level's window: the model's name, then its row
+/// and its label on each of the window's rows, in the window's order.
+struct Labeled<'a> {
+    name: &'a str,
+    rows: &'a [Vec<f64>],
+    labels: &'a [f64],
+}
+
 /// A level's models fitted on its whole window, with its out-of-fold calibration.
 struct CrossFitted {
     calibration: Ksplit,
@@ -384,8 +392,25 @@ impl Training {
             DecidingModels::pick_among(&pair, margins, &sides)
         })
         .context("making the meta model's rows")?;
+        let spans: Vec<Span> = examples
+            .iter()
+            .map(|example| Span {
+                start: example.ts_event,
+                end: example.settled_at,
+            })
+            .collect();
+        let labels: Vec<f64> = examples.iter().map(Example::realized).collect();
+        let rows: Vec<Vec<f64>> = examples
+            .into_iter()
+            .map(|example| example.features)
+            .collect();
+        let labeled = Labeled {
+            name: "meta",
+            rows: &rows,
+            labels: &labels,
+        };
         let mut cross = level
-            .cross_fit(&[examples], &["meta"], &mut reached.meta)
+            .cross_fit(&spans, &[labeled], &mut reached.meta)
             .context("fitting the meta model")?;
         let refit = cross.models.remove(0);
         let fitted = Fitted {
@@ -416,17 +441,42 @@ impl Training {
         let level = &self.levels.primary;
         let window = in_fit(rows, fit);
         let sides: Vec<Side> = margins.sides().map(|(side, _)| side).collect();
-        let examples: Vec<Vec<Example>> = sides
+        let spans: Vec<Span> = window
+            .iter()
+            .map(|row| Span {
+                start: row.ts_event,
+                end: row.settled_at,
+            })
+            .collect();
+        let rows: Vec<Vec<Vec<f64>>> = sides
             .iter()
             .map(|&side| {
                 window
                     .iter()
-                    .map(|row| Example::of_side(row, side, &level.features))
+                    .map(|row| row.side(side, &level.features).features)
                     .collect()
             })
             .collect();
-        let names: Vec<&str> = sides.iter().map(|side| side.name()).collect();
-        let cross = level.cross_fit(&examples, &names, reached)?;
+        let labels: Vec<Vec<f64>> = sides
+            .iter()
+            .map(|&side| {
+                window
+                    .iter()
+                    .map(|row| row.trade(side).realized())
+                    .collect()
+            })
+            .collect();
+        let series: Vec<Labeled> = sides
+            .iter()
+            .zip(&rows)
+            .zip(&labels)
+            .map(|((side, rows), labels)| Labeled {
+                name: side.name(),
+                rows,
+                labels,
+            })
+            .collect();
+        let cross = level.cross_fit(&spans, &series, reached)?;
         let mut models = vec![];
         let mut fitted = vec![];
 
@@ -489,16 +539,17 @@ impl Fitting {
 
     /// Fits the level's models on their window and calibrates them out of fold.
     ///
-    /// `examples` holds each model's examples, `names` its name, each list the same rows of the
-    /// window in time order. Each model is fitted on the whole window first, weighted by the
-    /// window's span uniqueness (`Spans::uniqueness`), giving its published fit, its weighted
-    /// baseline, its probes spread across the window, and its unweighted mean prediction over the
-    /// window (`full_mean`). For each fold (`folds`), each model is fitted on the fold's training
-    /// rows weighted by uniqueness within that fold's training spans, and evaluated on every row of
-    /// the window (reading features alone) to obtain its unweighted window mean (`fold_mean`); each
-    /// held row's prediction is re-based by `pred - fold_mean + full_mean` so leave-one-fold-out
-    /// drift shifts do not anti-correlate with held labels. Those re-based predictions, one for
-    /// each row, calibrate the models unweighted (`Ksplit::fit`) over the rows' spans.
+    /// The window's rows are in time order, row `i` spanning `spans[i]`, and `series` holds a model
+    /// for each target, with its row and its label on each of them. Each model is fitted on the
+    /// whole window first, weighted by the window's span uniqueness (`Spans::uniqueness`), giving
+    /// its published fit, its weighted baseline, its probes spread across the window, and its
+    /// unweighted mean prediction over the window (`full_mean`). For each fold (`folds`), each
+    /// model is fitted on the fold's training rows weighted by uniqueness within that fold's
+    /// training spans, and evaluated on every row of the window (reading features alone) to obtain
+    /// its unweighted window mean (`fold_mean`); each held row's prediction is re-based by
+    /// `pred - fold_mean + full_mean` so leave-one-fold-out drift shifts do not anti-correlate
+    /// with held labels. Those re-based predictions, one for each row, calibrate the models
+    /// unweighted (`Ksplit::fit`) over the rows' spans.
     ///
     /// # Errors
     ///
@@ -509,43 +560,44 @@ impl Fitting {
     /// - The calibration is not finite.
     fn cross_fit(
         &self,
-        examples: &[Vec<Example>],
-        names: &[&str],
+        spans: &[Span],
+        series: &[Labeled],
         reached: &mut Option<Rows>,
     ) -> anyhow::Result<CrossFitted> {
-        let spans: Vec<Span> = examples[0]
-            .iter()
-            .map(|example| Span {
-                start: example.ts_event,
-                end: example.settled_at,
-            })
-            .collect();
+        debug_assert!(
+            series
+                .iter()
+                .all(|labeled| labeled.rows.len() == spans.len()
+                    && labeled.labels.len() == spans.len()),
+            "a row and a label of each series for each span"
+        );
         let window_spans = Spans::new(spans.iter().copied());
         let window_weights = window_spans.uniqueness();
-        let folds = folds(&spans);
+        let folds = folds(spans);
         let fold_weights: Vec<Vec<f64>> = folds
             .iter()
             .map(|fold| Spans::new(fold.training.iter().map(|&j| spans[j])).uniqueness())
             .collect();
         self.ensure_rows(&window_weights, &folds, &fold_weights, reached)?;
-        let mut models = Vec::with_capacity(examples.len());
-        let mut full_means = Vec::with_capacity(examples.len());
+        let window: Vec<usize> = (0..spans.len()).collect();
+        let mut models = Vec::with_capacity(series.len());
+        let mut full_means = Vec::with_capacity(series.len());
 
-        for (model, &name) in examples.iter().zip(names) {
-            let window: Vec<&Example> = model.iter().collect();
+        for labeled in series {
+            let name = labeled.name;
             let fitted = self
-                .fit_model(&window, &window_weights)
+                .fit_model(labeled, &window, &window_weights)
                 .with_context(|| format!("fitting the {name} model on its window"))?;
-            let predictions = window_predictions(&fitted, model, name)?;
+            let predictions = window_predictions(&fitted, labeled, spans)?;
             full_means.push(mean_prediction(&predictions));
-            let probes = spread(model.len())
+            let probes = spread(labeled.rows.len())
                 .map(|i| Probe {
-                    row: model[i].features.clone(),
+                    row: labeled.rows[i].clone(),
                     prediction: predictions[i],
                 })
                 .collect();
             models.push(Refit {
-                baseline: self.baseline(&window, &window_weights)?,
+                baseline: self.baseline(labeled, &window, &window_weights)?,
                 model: fitted,
                 probes,
             });
@@ -554,15 +606,17 @@ impl Fitting {
         let mut predicted = vec![vec![]; spans.len()];
 
         for (fold, weights) in folds.iter().zip(&fold_weights) {
-            for ((model, &name), &full_mean) in examples.iter().zip(names).zip(&full_means) {
-                let training: Vec<&Example> = fold.training.iter().map(|&j| &model[j]).collect();
-                let fitted = self.fit_model(&training, weights).with_context(|| {
-                    format!(
-                        "fitting the {name} model of fold {} of {CALIBRATION_FOLDS}",
-                        fold.index + 1
-                    )
-                })?;
-                let predictions = window_predictions(&fitted, model, name)?;
+            for (labeled, &full_mean) in series.iter().zip(&full_means) {
+                let fitted = self
+                    .fit_model(labeled, &fold.training, weights)
+                    .with_context(|| {
+                        format!(
+                            "fitting the {} model of fold {} of {CALIBRATION_FOLDS}",
+                            labeled.name,
+                            fold.index + 1
+                        )
+                    })?;
+                let predictions = window_predictions(&fitted, labeled, spans)?;
                 let fold_mean = mean_prediction(&predictions);
 
                 for i in fold.held.clone() {
@@ -571,7 +625,7 @@ impl Fitting {
                     } else {
                         (predictions[i] - fold_mean) + full_mean
                     };
-                    predicted[i].push((rebased, model[i].realized()));
+                    predicted[i].push((rebased, labeled.labels[i]));
                 }
             }
         }
@@ -658,36 +712,52 @@ impl Fitting {
         Ok(())
     }
 
-    /// Fits the level's learner on `examples` weighted by `weights`, as every model of the level is
-    /// fitted.
+    /// Fits the level's learner on the rows `training` of `labeled`, in that order, weighted by
+    /// `weights`, as every model of the level is fitted.
     ///
     /// # Errors
     ///
     /// Returns an error if a label is no finite number, or the learner fails.
-    fn fit_model(&self, examples: &[&Example], weights: &[f64]) -> anyhow::Result<Model> {
-        self.learner.fit(&self.training_set(examples, weights)?)
+    fn fit_model(
+        &self,
+        labeled: &Labeled,
+        training: &[usize],
+        weights: &[f64],
+    ) -> anyhow::Result<Model> {
+        self.learner
+            .fit(&self.training_set(labeled, training, weights)?)
     }
 
-    /// Returns the uniqueness-weighted training mean of R on `examples`, which the baseline learner
-    /// predicts on any row.
+    /// Returns the uniqueness-weighted mean label of the rows `training` of `labeled`, which the
+    /// baseline learner predicts on any row.
     ///
     /// # Errors
     ///
     /// Returns an error if a label is no finite number, or the learner fails.
-    fn baseline(&self, examples: &[&Example], weights: &[f64]) -> anyhow::Result<f64> {
+    fn baseline(
+        &self,
+        labeled: &Labeled,
+        training: &[usize],
+        weights: &[f64],
+    ) -> anyhow::Result<f64> {
         LearnerConfig::Baseline {}
-            .fit(&self.training_set(examples, weights)?)?
-            .predict(&examples[0].features)
+            .fit(&self.training_set(labeled, training, weights)?)?
+            .predict(&labeled.rows[training[0]])
     }
 
-    fn training_set(&self, examples: &[&Example], weights: &[f64]) -> anyhow::Result<TrainingSet> {
+    fn training_set(
+        &self,
+        labeled: &Labeled,
+        training: &[usize],
+        weights: &[f64],
+    ) -> anyhow::Result<TrainingSet> {
         TrainingSet::weighted(
             self.feature_names.len(),
-            examples
+            training
                 .iter()
-                .flat_map(|example| example.features.clone())
+                .flat_map(|&i| labeled.rows[i].iter().copied())
                 .collect(),
-            examples.iter().map(|example| example.realized()).collect(),
+            training.iter().map(|&i| labeled.labels[i]).collect(),
             weights.to_vec(),
         )
     }
@@ -719,13 +789,18 @@ fn failed(e: &anyhow::Error) -> Outcome {
     })
 }
 
-/// Evaluates `fitted` on every row of `model`, checking that each prediction is finite.
-fn window_predictions(fitted: &Model, model: &[Example], name: &str) -> anyhow::Result<Vec<f64>> {
-    model
+/// Evaluates `fitted` on every row of `labeled`, row `i` spanning `spans[i]`, checking that each
+/// prediction is finite.
+fn window_predictions(
+    fitted: &Model,
+    labeled: &Labeled,
+    spans: &[Span],
+) -> anyhow::Result<Vec<f64>> {
+    labeled
+        .rows
         .iter()
-        .map(|example| {
-            finite_prediction(fitted.predict(&example.features)?, name, example.ts_event)
-        })
+        .zip(spans)
+        .map(|(row, span)| finite_prediction(fitted.predict(row)?, labeled.name, span.start))
         .collect()
 }
 
@@ -2514,21 +2589,42 @@ mod tests {
             min_horizons: 1,
             learner: LearnerConfig::Fake {},
         };
-        let example = |time, p| {
-            Example::on(
-                &DatasetRow::of(&row_of(time, vec![p], (true, true), hour())),
-                Side::Short,
+        let window: Vec<(DatasetRow, Vec<f64>)> = [
+            ("2026-01-07T08:00:00Z", 0.6),
+            ("2026-01-07T13:00:00Z", 0.55),
+            ("2026-01-07T15:00:00Z", f64::INFINITY),
+        ]
+        .into_iter()
+        .map(|(time, p)| {
+            (
+                DatasetRow::of(&row_of(time, vec![p], (true, true), hour())),
                 vec![p, 1.3, 1.2, 0.05, 0.08, -1.0, 0.65, 0.0, 0.65],
             )
+        })
+        .collect();
+        let spans: Vec<Span> = window
+            .iter()
+            .map(|(row, _)| Span {
+                start: row.ts_event,
+                end: row.settled_at,
+            })
+            .collect();
+        let rows: Vec<Vec<f64>> = window
+            .iter()
+            .map(|(_, meta_row)| meta_row.clone())
+            .collect();
+        let labels: Vec<f64> = window
+            .iter()
+            .map(|(row, _)| row.trade(Side::Short).realized())
+            .collect();
+        let labeled = Labeled {
+            name: "meta",
+            rows: &rows,
+            labels: &labels,
         };
-        let examples = vec![
-            example("2026-01-07T08:00:00Z", 0.6),
-            example("2026-01-07T13:00:00Z", 0.55),
-            example("2026-01-07T15:00:00Z", f64::INFINITY),
-        ];
 
         let err = level
-            .cross_fit(&[examples], &["meta"], &mut None)
+            .cross_fit(&spans, &[labeled], &mut None)
             .err()
             .unwrap();
 

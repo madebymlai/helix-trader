@@ -71,6 +71,11 @@ pub struct Earnings {
 }
 
 impl Trade {
+    /// The trade's net R, its net P&L over its unit, which a model of its side learns.
+    pub(super) fn realized(self) -> f64 {
+        self.r_at(1.0)
+    }
+
     fn r_at(self, factor: f64) -> f64 {
         (1.0 - factor).mul_add(self.commission, self.pnl) / self.unit
     }
@@ -127,7 +132,7 @@ impl Example {
     }
 
     pub(super) fn realized(&self) -> f64 {
-        self.trade.r_at(1.0)
+        self.trade.realized()
     }
 }
 
