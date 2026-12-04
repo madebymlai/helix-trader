@@ -1,38 +1,33 @@
 # IC Markets
 
-IC Markets is a cTrader broker: a line of `CTRADER_BROKERS` in the [routing table](../mod.rs). Its venue and its clients are named `ICMARKETS`, and its accounts `ICMARKETS-DEMO` and `ICMARKETS-LIVE`. The [cTrader adapter](../../../crates/ctrader/README.md) does the rest: definitions, quotes, the session and the execution client. A live run reading a series other than quotes is refused before anything connects (see [live](../../live/README.md#startup-and-routing)).
+IC Markets is configured as a cTrader broker entry in `CTRADER_BROKERS` ([routing table](../mod.rs)) using venue/client name `ICMARKETS` and accounts `ICMARKETS-DEMO` / `ICMARKETS-LIVE`. Instrument definitions, quotes, session handling, and execution are provided by the [cTrader adapter](../../../crates/ctrader/README.md). Live runs subscribing to any series other than quotes fail preflight ([Live startup](../../live/README.md#startup-and-routing)).
 
-See [catalog](../../catalog/README.md) for shared fill semantics and [live](../../live/README.md) for startup, routing, reconciliation and recording.
+See [Catalog](../../catalog/README.md) for shared fill semantics and [Live](../../live/README.md) for startup, routing, reconciliation, and recording.
 
 ## Account
 
-Set `IC_ACCOUNT_ID` to the account's ctidTraderAccountId and `IC_ENVIRONMENT` to `demo` or `live`. The app and the token pair are the cTrader login's, shared with every broker (see [credentials](../../../crates/ctrader/README.md#credentials)).
+Set `IC_ACCOUNT_ID` to your `ctidTraderAccountId` and `IC_ENVIRONMENT` to `demo` or `live`. App credentials and OAuth tokens are shared across all cTrader brokers under the same login ([cTrader credentials](../../../crates/ctrader/README.md#credentials)).
 
-Startup checks the account before it builds the node (see [account](../../../crates/ctrader/README.md#account)). IC accounts are hedging by default.
+Startup verifies account type and access before building the live node ([cTrader account checks](../../../crates/ctrader/README.md#account)). IC Markets accounts default to hedging mode.
 
 ## Margins and costs
 
-The margin rule is the adapter's (see [margins](../../../crates/ctrader/README.md#margins)). On the demo account the leverage is 1:30, under gold's 1:200 and EUR/USD's 1:1000, giving a margin fraction of 1/30. IC's demo symbols have one tier, which covers every size. Higher tiers elsewhere can require more margin.
+Margins follow the [cTrader adapter rule](../../../crates/ctrader/README.md#margins) (inverse of the lower of account leverage and the symbol's first dynamic-leverage tier). On the demo account (1:30 leverage, below gold's 1:200 and EUR/USD's 1:1000), margin is `1/30` across a single tier; higher-tier accounts may require more margin. Both catalog and live instruments store these margins, and backtests run at 1x leverage.
 
-Both catalog and live instruments use these margins. IC backtests use leverage 1.
-
-The demo account's commission is IC's Raw charge, 30 USD per million per side, charged in the account's currency: a backtest's `--commission-rate 0.00003`.
+The demo account uses IC Markets' Raw Spread commission: `30 USD` per million notional per side in account currency (`--commission-rate 0.00003` in backtests).
 
 ## Conversions
 
-For a EUR account trading USD-quoted instruments, list `EURUSD.ICMARKETS` in the strategy's `[trade] conversions`. cTrader's history serves quotes alone, so the live clients load the pair and read its quotes (`venues::rate_series`).
-
-Nautilus' risk engine needs the pair's rate for margin validation and denies orders without it. Until a quote of the pair reaches the cache there is no rate, and a trade is not sent (see [FX conversions](../../live/README.md#fx-conversions)).
+For a EUR account trading USD-quoted instruments, add `EURUSD.ICMARKETS` to `[trade].conversions`. Because cTrader serves quotes only, Helix loads and subscribes to pair quotes automatically (`venues::rate_series`). Nautilus requires a cached FX rate for margin validation and sizing; trades are skipped until the first quote arrives ([Live FX conversions](../../live/README.md#fx-conversions)).
 
 ## Tests
 
-Offline tests of the clients' wiring are in `src/venues`. Those of the environment, the credential and the rest of the adapter are in [the crate](../../../crates/ctrader/README.md#tests).
+Offline wiring tests live in `src/venues`, and adapter tests live in [crates/ctrader](../../../crates/ctrader/README.md#tests).
 
-The demo tests in `tests/live/` run on the broker `NAUTILUS_CTRADER_RUN` names in the shell, here `ic`, and on its demo account only.
+Demo integration tests in `tests/live/` target IC Markets when `NAUTILUS_CTRADER_RUN=ic` (demo accounts only; run one module per process):
 
-- `ctrader_orders_demo` and `ctrader_restart_demo` place demo-account orders. Verify the account and check it afterwards. The restart test needs the account flat in gold, and its tests run one at a time.
-- `ctrader_token_demo` is the renewal test. It rotates the login's real token pair, every broker's, so run it only when prepared to recover the credentials (see [the adapter's tests](../../../crates/ctrader/README.md#tests)).
-- Run live-node tests in separate processes (see [live](../../live/README.md#tests)).
+- `ctrader_orders_demo` and `ctrader_restart_demo` place demo orders (`ctrader_restart_demo` requires the account to be flat in gold and single-threaded).
+- `ctrader_token_demo` rotates the shared live cTrader OAuth token pair across all brokers; run it only when prepared to manage or recover credentials ([cTrader credentials](../../../crates/ctrader/README.md#recovering-credentials)).
 
 ```sh
 NAUTILUS_CTRADER_RUN=ic cargo test --test live ctrader_demo:: -- --nocapture

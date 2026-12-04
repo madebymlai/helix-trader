@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # RELEASES.md records changes, and .github/, docs/architecture.md and
-# docs/documenting-code.md hold the process, workarounds among their subjects,
+# docs/documentation.md hold the process, workarounds among their subjects,
 # rather than marking code.
 EXCLUDED = (
     "crates/lse/docs-snapshot/",
@@ -35,7 +35,7 @@ EXCLUDED = (
     ".github/",
     "RELEASES.md",
     "docs/architecture.md",
-    "docs/documenting-code.md",
+    "docs/documentation.md",
 )
 
 # "Temporary" opening a sentence; the other markers in any case.

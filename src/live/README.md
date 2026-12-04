@@ -1,246 +1,180 @@
 # Running live
 
-`helix-trader live` runs one strategy on a Nautilus live node, including for paper accounts. Run only one live module per process: Nautilus owns process-wide state and logging.
+`helix-trader live` runs one strategy in a Nautilus `LiveNode` against a live or paper/demo venue. Run only one live node per process because Nautilus owns process-wide logging and runtime state.
 
-Start with a paper account and review the venue restrictions before enabling orders: [IB](../venues/ib/README.md), [IC Markets](../venues/ic/README.md), [Pepperstone](../venues/pepperstone/README.md), [OKX](../venues/okx/README.md). General strategy configuration and warmup are in [strategy](../strategy/README.md); model internals are in [model](../model/README.md).
+Validate on a paper or demo account and review venue restrictions before enabling real orders: [IB](../venues/ib/README.md), [IC Markets](../venues/ic/README.md), [Pepperstone](../venues/pepperstone/README.md), [OKX](../venues/okx/README.md). See [Strategy](../strategy/README.md) for configuration and warmup, and [Model](../model/README.md) for model strategy internals.
 
 ```sh
 helix-trader live ema --config ema.toml
 ```
 
-Options are in `helix-trader live --help` and the maintained config. The command reads `.env` without overriding variables already in the environment; keep credentials out of code and git. It starts the IB gateway when needed and starts or reuses Redis. Stop it with SIGINT or SIGTERM.
+Run `helix-trader live --help` for CLI flags. The command loads `.env` without overriding existing environment variables; keep credentials out of source control. It starts or reuses Redis and (when needed) IB Gateway. Stop the node cleanly with `SIGINT` or `SIGTERM`.
 
-## Running several processes
+## Running multiple processes
 
-- Each process needs its own trader ID.
-- IB processes need distinct client IDs, and a client ID divisible by 1000 is refused.
-- Processes trading one venue account need distinct trader ID tags, the part after the final hyphen. Nautilus puts only the tag in client order, order list and position IDs, so `HELIX-001` and `OTHER-001` collide.
+- Give each process a unique trader ID.
+- Give each IB process a distinct client ID; IDs divisible by 1000 are rejected.
+- Processes sharing one venue account must use distinct trader ID tags (the suffix after the final hyphen). Nautilus embeds only that tag in client order, order list, and position IDs, so `HELIX-001` and `OTHER-001` collide.
 
 ## Startup and routing
 
 ### Startup order
 
-1. Recover the staging identity.
-2. Validate venue configuration and accounts.
-3. Prepare the clients and start Redis.
-4. Build the node, promoting recovered staging data before strategy warmup.
-5. Register the retrain actor of a retrained strategy (see [Retraining](#retraining)), then the strategy.
-6. Load the cache, connect and reconcile.
+1. Recover the persistent staging instance identity.
+2. Validate venue configs, accounts, and stream capabilities.
+3. Prepare venue clients and start or reuse Redis.
+4. Build the `LiveNode` and promote any recovered staging files before warmup.
+5. Register the retrain actor (if `[model].retrain` is configured; see [Retraining](#retraining)), then the strategy.
+6. Load the execution cache, connect clients, and run startup reconciliation.
 7. Start the trader.
 
-Reconciliation failure aborts startup. Periodic open-order and position checks continue while the node runs.
+Startup reconciliation failures abort the run. Periodic open-order and position checks continue while the node runs.
 
-### Claims
+### External order claims
 
-The strategy claims the external orders of the instruments it trades (`[trade] instruments`); [strategy](../strategy/README.md#configuration-and-series) says how. Two claims on one instrument conflict. The pairs of `[trade] conversions` and the instruments its features read are not claimed, so an order or position on one of them, another strategy's or placed by hand, is not taken for the strategy's own.
+The strategy claims external orders only for its traded instruments (`[trade].instruments`; see [Strategy configuration](../strategy/README.md#configuration-and-series)). Two claims on the same instrument conflict. Instruments read solely for `[trade].conversions` or features are not claimed, so manual or external orders on them are left untouched.
 
 ### Routing
 
-The instrument venue selects the source of its live data and its broker, each a part of its row in the [routing table](../venues/mod.rs).
+Each instrument's venue selects its live data client and execution broker from the [routing table](../venues/mod.rs):
 
-- OKX, IC Markets and Pepperstone instruments route to their own clients for both.
-- `LSEDGE`, `GLBX`, `XNAS` and `OPRA` live data is [LSE](../venues/lse/README.md)'s, with no execution client of LSE's.
-- Every other venue's data routes to IB's data client by venue (`RoutingConfig::venues`), and every other order to IB's execution client, the default route of orders.
+- **OKX, IC Markets, Pepperstone**: Both live data and execution route to their own clients.
+- **`LSEDGE`, `GLBX`, `XNAS`, `OPRA`**: Live data routes to [LSE](../venues/lse/README.md). `LSEDGE` has no broker; `GLBX`, `XNAS`, and `OPRA` execute through IB.
+- **All other venues**: Live data routes to IB's data client by explicit venue route (`RoutingConfig::venues`), and execution routes to IB as the default execution client.
 
-Helix makes no data client the default route. Nautilus' data engine makes the first data client registered on no venue the default itself (`DataEngine::register_client`, `set_default_client`), and the node builder registers its clients in `HashMap` order, so which one is the default is unspecified. Nothing depends on it, because every venue a run reads has a route, and requests naming a client, the warmup's definitions and the roller's post contracts, reach it whatever the routes. `src/venues/mod.rs` tests the routes with either client registering first.
+Helix does not configure a default data client. Nautilus' data engine assigns the first data client registered without venue routes as default in `HashMap` order, so nothing in Helix relies on default data routing: every venue has an explicit route, and client-targeted requests (warmup definitions, roller post-roll contracts) name their client directly. `src/venues/mod.rs` tests routing under both client registration orders.
 
-### LSE-routed venues
+### Definitions and position modes
 
-What LSE streams and refuses live is in [LSE](../venues/lse/README.md). One refusal catches a common declaration: LSE streams no candles, so a `GLBX` or `XNAS` contract's external bars are refused live. Declare `INTERNAL` bars built from its quotes or trades instead.
+- **Definitions**: For `GLBX`, `XNAS`, and `OPRA`, IB loads contracts on connect and caches their definitions (including OPRA multipliers from IB contract details, 100 for standard contracts) before the strategy starts. Because LSE publishes no definitions, `LSEDGE` definitions come from the local catalog via warmup requests (`strategy::warmup`).
+- **Position modes**: Live nodes inherit each broker's account mode (`venues::oms_type`): netting on IB and OKX, hedging on IC Markets and Pepperstone. Backtests mirror these modes.
 
-`LSEDGE` has no broker. The broker of `GLBX`, `XNAS` and `OPRA` is IB, whose clients load their contracts for orders.
+### Series preflight check
 
-### Definitions
+Before connecting, `live` verifies every subscribed series (bar sources, tick series, traded instrument quotes, and conversion pairs) against what each venue's live data client actually streams (`venues::streams`). Unsupported series fail startup immediately instead of starting silently deaf (Nautilus' default `log_not_implemented` only logs a warning without notifying the strategy).
 
-- IB's clients give the definitions of `GLBX`, `XNAS` and `OPRA` contracts live. The node puts what its data clients publish at connect in the cache before the strategy starts, so the warmup asks none of them.
-- An `OPRA` contract's live definition is IB's, its multiplier from IB's contract details (100 for a standard contract), as the catalog's Databento definition's is.
-- LSE publishes no definitions, so an `LSEDGE` instrument's come from the catalog. The warmup asks the definition of each instrument it warms up that the cache lacks, before its requests and the strategy's subscriptions, and the data engine answers from the catalog (see `strategy::warmup`).
+| Venue                                  | Streamed live data                                                                                         |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| IC Markets, Pepperstone                | Quotes only ([IC Markets](../venues/ic/README.md))                                                         |
+| OKX                                    | Quotes, trades, candles, L2 book ([OKX](../venues/okx/README.md#live-data))                                |
+| IB                                     | Quotes, trades, external time bars (>= 5s), L2 book deltas ([IB](../venues/ib/README.md#live-data))        |
+| LSE (`LSEDGE`, `GLBX`, `XNAS`, `OPRA`) | See [LSE live](../venues/lse/README.md#live) (no candles; use `INTERNAL` bars built from quotes or trades) |
 
-### Position modes
+Book subscriptions use each venue's native format (`venues::book_format`; see [Strategy bars and ticks](../strategy/README.md#bars-and-ticks)). For example, IB book depth is rejected while IB deltas and OKX book depth/deltas are accepted.
 
-Positions follow the execution client's account mode: IB and OKX net, IC Markets and Pepperstone hedge (`venues::oms_type`). Backtests simulate the same modes. Account checks and order restrictions are in the venue docs.
+Custom series are checked against their type's live source (`venues::streams_custom`). Because neither LSE nor catalog-only types stream custom data live, any live run subscribing to a custom series currently fails preflight. When `venues::live_clients` wires `LseRow` custom series for a node with no LSE-routed instruments, it attaches LSE's client with no venue routes and targets it by client ID.
 
-### Series check
+### Option series and futures roots
 
-Before anything connects, the start checks every series the run subscribes to against what its venue's live data client streams (`venues::streams`), and refuses one it does not stream, naming the series and why. Without the check the run would start deaf to the series: Nautilus' data clients answer a subscription they do not implement by logging "Handler not implemented" (`log_not_implemented`), and the data engine logs a failed subscription alone, so the strategy is never told.
-
-The checked series are:
-
-- the sources of the strategy's series: an internal bar type by the quotes or trades it is built from, a composite bar type by its external source bars;
-- a traded instrument's quotes;
-- a conversion pair's series.
-
-What each client streams:
-
-- cTrader brokers: quotes alone ([IC Markets](../venues/ic/README.md)).
-- OKX: quotes, trades, candles and book ([OKX](../venues/okx/README.md#live-data)).
-- IB: quotes, trades, its own time bars and book deltas ([IB](../venues/ib/README.md#live-data)).
-- LSE: see [LSE](../venues/lse/README.md).
-
-A run subscribes to a book in its venue's format (`venues::book_format`), the one its live data client streams, and the warmup requests the deltas' history at the same book type. The formats per venue are in [strategy](../strategy/README.md#configuration-and-series). A run reading IB's book depth is refused; one reading IB's deltas or OKX's book is not.
-
-Custom data is of one kind, a custom series, an instrument's custom data under its id included. Each is checked against its type's row's live data source alone (`venues::streams_custom`), and a run reading any is refused, naming it: LSE's client streams none of its rows, and nothing streams a type with no row.
-
-The node has LSE's client for a custom series of LSE's rows whether or not an instrument of the run routes to it. That client then streams no instrument and takes no venue's route, and the strategy's subscription to the series names it (see [strategy](../strategy/README.md#warmup)). LSE's rows are the only custom type a source serves; another source's client still comes from the run's instruments alone.
-
-### Option series
-
-An option series is checked before anything connects too; the live rules are in [option series](../option_series/README.md#live). The start refuses:
-
-- a series whose definitions client cannot be asked: they are asked of the venue's live definitions client (`venues::option_definitions`, IB's for `GLBX` and `OPRA`), so the run needs the IB account and the series' IB symbols must map to their venues unambiguously (see [IB](../venues/ib/README.md#option-series));
-- a missing key of its live data client, LSE's: the client is told the series' underlying, whose key the node reads when it builds the client, and the build fails naming the variable;
-- for a `GLBX` series, a set beyond the CME key's plan, which is read from LSE to count the set against (see [LSE](../venues/lse/README.md)).
-
-The strategy loads its contracts once the node runs.
-
-### Futures roots
-
-For a futures root, the live node loads the current and next contracts at startup. A strategy's roller (see [strategy](../strategy/README.md#configuration-and-series)) requests future contracts ahead of each roll, of the client its venue's definitions are asked of live (IB's for `GLBX`).
-
-Live root bars are refused: the post-roll price is not yet known, and backward-adjusting existing bars would change a running strategy's frame. Read contract bars or root ticks instead.
-
-Routing does not guarantee IB supports a particular instrument. See [instrument identity](../catalog/README.md#instrument-identity) for vendor IDs and [rolls](../rolls/README.md) for the calendar and transitions.
+- **Option series**: Preflight rejects option series whose live definitions client is unavailable (IB is required for `GLBX` and `OPRA`, with unambiguous venue mappings; see [IB option series](../venues/ib/README.md#option-series)), missing LSE API keys, or `GLBX` sets exceeding the CME plan's stream limit (see [LSE stream limits](../venues/lse/README.md#stream-limits)). Contracts load once the node starts; see [Option series live](../option_series/README.md#live).
+- **Futures roots**: Startup loads the current and next contracts; the strategy's roller requests upcoming contracts ahead of each roll from the live definitions client (IB for `GLBX`). Live continuous root bars are rejected because future roll prices are unknown; use dated-contract bars or rolled root ticks instead. See [Rolls](../rolls/README.md).
 
 ## FX conversions
 
-A strategy whose `[trade] conversions` lists FX pairs sizes each trade on the account's equity converted at Nautilus' cached rates of the pairs; the rules are in [strategy](../strategy/README.md#orders-and-positions). Live, the rates behave as follows.
+Strategies with `[trade].conversions` convert account equity into the traded instrument's P&L currency using Nautilus' cached FX rates (see [Strategy conversions](../strategy/README.md#conversions)):
 
-- Arrival: a live run reads the pairs with no step of the trader's. The clients of the pairs' venue load them, and the strategy's warmup requests each pair's history over the strategy's warmup in the form the strategy reads it (see [strategy](../strategy/README.md#configuration-and-series)): a cTrader pair's quotes, an IDEALPRO pair's 1-minute BID and ASK bars (see [IB](../venues/ib/README.md#trading-and-warmup)). The warmup builds nothing. The strategy then subscribes from where the warmup ends, through the subscriptions every strategy holds (`strategy::subscriptions`), the quotes as any tick series, the bars as any bar type.
-- Source: Nautilus' data engine caches each quote and bar it processes, a response's among them, and the rates are read from the cache: a pair's latest quote, else the closes of its latest BID and ASK bars.
-- Closed market: the warmup gives each pair its latest quote or bars at the start, however old, so a start while the market is closed has the rate of its close if the warmup reaches back to it.
-- No rate: until a pair's first quote or bars reach the cache there is no rate through it, as after a warmup holding none of the pair. A trade sized then is not sent, and the strategy logs an error naming the instrument, the equity the account holds and the rates it was not converted at. The first trade after the quote is sized as usual.
+- **Warmup and subscription**: Live clients load the conversion pairs automatically. Warmup fetches pair history (quotes on cTrader; 1-minute BID and ASK bars on IB) so rates are cached at startup, then subscribes live from the warmup boundary.
+- **Rate lookup**: Nautilus caches every processed quote and bar; conversions read the latest quote, falling back to the closes of the latest BID and ASK bars.
+- **Closed markets**: If warmup reaches back to the previous close, the strategy starts with that closing rate even when markets are closed.
+- **Missing rate**: Before a pair's first quote or bar reaches the cache, trades requiring that rate are skipped and logged as errors; normal sizing resumes once a rate arrives.
 
 ## Redis and reconciliation
 
 ### Starting Redis
 
-Pull the image before the first live start; startup creates the container but does not pull it:
+Pull the Redis image before your first live run (`live` creates the container but does not pull images):
 
 ```sh
 docker pull docker.io/library/redis:7.4.11-alpine
 ```
 
-Set `DOCKER_HOST` when using a non-default Docker socket, including Podman. Redis binds port 6379 to loopback only, without a password.
+Set `DOCKER_HOST` when using a non-default socket such as Podman. Redis binds to loopback port `6379` with no password.
 
-### What Redis holds
+### Cache scope and reconciliation limits
 
-`helix-redis` persists execution cache entries on the `helix-redis-data` Docker volume, keyed by trader ID across runs and venues. Market data and strategy state are not persisted there; warmup rebuilds strategy state. Closed entries are purged from memory, not Redis.
+`helix-redis` persists execution cache entries on the `helix-redis-data` Docker volume, keyed by trader ID across runs and venues. Market data and strategy state are not persisted; warmup rebuilds them. Closed entries are purged from memory, not from Redis.
 
-Reconciliation can recover venue changes since the previous run. One case it can miss: an IB order rejected while the node was down may remain submitted if IB no longer reports it, and a strategy waiting for it can stall.
-
-### Open orders
-
-The open-order check keeps Nautilus' default open-only mode (`open_check_open_only`). An order the cache holds open that its venue no longer lists open is asked of its client alone, so an order closed while the node was down is reconciled:
-
-- IB answers from its completed orders.
-- OKX answers by the order's id.
-- cTrader answers from its order list since the order's creation.
-
-An order no venue reports, as that IB rejection, stays open.
-
-Nautilus' full-history mode would reject it, but the mode asks each client's bulk order report for closed orders too, and cTrader's lists open orders alone (its reconcile request). The mode therefore stays off while cTrader is a live venue.
-
-### Positions
-
-On a position that differs from its venue's, the position check asks for the venue's fills of the last 60 minutes (`position_check_lookback_mins`, the default of Nautilus' `ExecutionManagerConfig`) and applies those the cache lacks. A missed fill older than the window, as after the venue was unreachable that long, is not applied; Nautilus aligns the position with a synthetic fill instead.
-
-### A lost entry order
-
-A position whose entry order the cache lost (its Redis keys deleted, or a crash before the order was written) is reconciled as an external order without the entry's time-limit tag, so no time close is armed for it. Close it by hand.
+- **Open-order check**: Uses Nautilus' default open-only mode (`open_check_open_only`). Any cached open order missing from the venue's open-order list is queried individually (completed orders on IB, order ID lookup on OKX, order list since creation on cTrader). Orders the venue no longer reports (such as an IB order rejected while the node was down) remain open in cache and can stall a strategy waiting on them. Full-history mode stays disabled because cTrader's bulk reconciliation report lists open orders only.
+- **Position check**: When local and venue positions diverge, Nautilus queries fills over the last 60 minutes (`position_check_lookback_mins`). Fills missed during longer outages are reconciled with synthetic fills rather than actual venue fills.
+- **Lost entry orders**: If Redis loses an open position's entry order (deleted keys or crash before persistence), reconciliation imports it as an external order without Helix's time-limit tag. Close such positions manually.
 
 ### Resetting a trader's cache
 
-Stop the trader's node and delete only that trader's keys, substituting its ID:
+Stop the trader first, then delete only that trader's Redis keys (substituting your trader ID):
 
 ```sh
 docker exec helix-redis redis-cli --scan --pattern 'trader-HELIX-001:*' \
   | xargs -r docker exec -i helix-redis redis-cli del
 ```
 
-- This destroys that trader's cached execution history across all venues.
-- It leaves venue positions and orders, the catalog, staging files and other traders' keys alone.
-- A full Redis flush destroys every trader's cache, so flush-on-start is no per-trader reset.
-- Reconcile the actual account before resuming.
+This deletes execution history across all venues for that trader ID while leaving venue orders/positions, the catalog, staging files, and other traders untouched. Avoid full Redis flushes when multiple traders share `helix-redis`. Reconcile live account state before restarting.
 
 ## Recording and recovery
 
 ### Streaming and promotion
 
-The node streams market data to `--staging` outside the catalog, promotes it daily and on clean shutdown, and deletes each promoted staging file. Readers and retrains see streamed rows only after promotion. Built bars are stored as external bars; warmup data itself is not streamed.
+The live node streams incoming market data to `--staging` (outside the catalog), promotes completed files daily and on clean shutdown, and removes promoted staging files. Readers and retrains see streamed data only after promotion. Internally built bars are stored as external bars; warmup data is not streamed.
 
-Catalog files accumulate. Leave them unconsolidated: Nautilus' `consolidate_catalog` and `consolidate_data` merge a directory's files into one spanning the first start to the last end, across the slivers between them, which then count as covered and are never asked of the venue. The `_by_period` variants keep such holes.
+Do not run `consolidate_catalog` or `consolidate_data` on accumulated catalog files: consolidation merges gaps between files into single continuous spans that appear covered and are never refetched. The `_by_period` variants preserve gaps.
 
-### After a crash
+### Crash recovery
 
-Each trader's persistent instance ID is stored in staging. Restart with the same trader and staging directory: recovery seals complete batches and promotes them before warmup, so warmup write-back cannot overlap unrecovered data.
+Each trader writes its persistent instance ID inside `--staging`. Restart with the same trader ID and staging directory so startup seals and promotes completed batches before warmup runs, preventing warmup writeback from overlapping unrecovered files.
 
-- An empty identity file fails startup rather than orphaning the old run.
-- The last unflushed second can be lost.
+- An empty identity file aborts startup rather than orphaning prior staging data.
+- Up to the last unflushed second of streamed data can be lost on a hard crash.
 
-### A refused staging file
+### Refused staging files
 
-A staged file overlapping catalog data fails the promotion that meets it, which names it, and Nautilus sets it aside as `.feather.refused`. Interval promotion can split OKX rows with the same timestamp across files and cause such an overlap. Later promotions skip the file, so the start after that failure goes on without its rows. To promote them:
+If a staged file overlaps existing catalog data (for example, interval promotion splitting same-timestamp OKX rows across files), promotion fails naming the file and Nautilus renames it with a `.feather.refused` suffix. Subsequent starts skip `.refused` files. To recover those rows:
 
-1. Resolve the overlap.
+1. Resolve the overlap in the catalog or staging file.
 2. Remove the `.refused` suffix.
-3. Restart.
+3. Restart the node.
 
 ### Coverage
 
-Catalog coverage is not proof of complete market data (see [catalog](../catalog/README.md#fill-paths)). Here, promotion leaves small interval gaps, downtime leaves gaps, and a disconnect within one file may look covered.
-
-Warmup asks the venue for missing coverage. Certified cTrader and OKX responses can be written back; IB warmup responses are not. Backtests and retrains read stored rows through gaps.
+Live catalog coverage does not guarantee gap-free data (see [Catalog](../catalog/README.md#fill-paths)): promotions, disconnects, and downtime all leave gaps. Warmup requests missing intervals from venues; certified cTrader and OKX responses write back to the catalog, while IB warmup responses do not. Backtests and retrains read through gaps.
 
 ## Retraining
 
-Without `retrain` in `[model]`, a strategy has no retrain actor, timer or launch. It trades on the store as it is, picking up externally published models at the next decision, with the usual bar-build delay (see [strategy](../strategy/README.md#bars-and-sessions)).
+If `[model].retrain` is omitted, no retrain actor or timer runs; the strategy trades on existing models in the store and picks up externally published model sets at the next decision (subject to bar-build delay; see [Bars and sessions](../strategy/README.md#bars-and-sessions)).
 
-### The store
+### Store validation at startup
 
-A model strategy reads the store of its config. `[model] dataset` keys the store and its retrains' training, and the dataset balance is converted at the live rate (see [model](../model/README.md#targets-and-datasets)). The strategy's own trades are staked on the live account's equity.
+Model strategies read their configured model store and train using `[model].dataset` (converting dataset balance at the live FX rate, while live orders size on live account equity; see [Targets and datasets](../model/README.md#targets-and-datasets)). Traded instruments and conversion pairs must exist in `--catalog`. Before building the node, startup:
 
-The strategy's traded instruments and its conversion pairs must be in `--catalog`, which its models and retrains are built from. Startup, before any node is built:
+- Fails if `--catalog` is missing or lacks a traded instrument or conversion pair.
+- Fails if `[trade].conversions` cannot reach a traded instrument's P&L currency from the dataset balance currency.
+- Warns if the store has no valid model yet (the strategy stays idle until a model is published).
 
-- refuses a missing catalog, or a catalog lacking a traded instrument or a pair;
-- refuses a dataset balance whose currency the pairs do not reach a traded instrument's P&L currency from;
-- warns, naming the store, when it holds no model to trade on yet: the strategy makes no trade until `train` or a retrain publishes one there.
+### Retrain actor
 
-### The retrain actor
+When `[model].retrain` is configured, Helix registers a Nautilus actor named `RETRAIN-<strategy id>` before the strategy ([`launcher.rs`](../model/launcher.rs)). At each epoch-aligned grid timestamp `t`, it spawns `helix-trader train --at t` in a child process (required because Nautilus allows only one node per process). Even if execution is delayed, `t` remains both the data cutoff and the model set's `valid_from` timestamp (see [Model scheduling](../model/README.md#scheduling)).
 
-A retrained strategy has a Nautilus actor added before the strategy, named `RETRAIN-<strategy id>` (see [`launcher.rs`](../model/launcher.rs)). Its own clock sets the retrain time `t` on the epoch-aligned grid. It launches `train --at t` in a child process, because Nautilus cannot run a second node in the live process. Even if the launch is delayed, `t` remains both the data cutoff and the model set's timestamp (see [model](../model/README.md#scheduling)).
+Before launching `train --at t`, the actor checks `ParquetDataCatalog::query_last_timestamp` for every required bar source and tick series and waits until all reach at or past `t`:
 
-For each bar source and tick series at `t`, the actor asks Nautilus for the end of its latest catalog interval (`ParquetDataCatalog::query_last_timestamp`) and starts the train when every end is at or after `t`.
+- Quiet periods covered through `t` satisfy the check without requiring new ticks.
+- Custom series and internal window gaps are not checked (see [Coverage](#coverage)).
+- If any series lags `t`, the actor logs the first lagging series and retries every minute while the previous model set continues trading.
 
-- A catalog covering a quiet period through `t` needs no further quote or trade.
-- The check excludes custom series and gap detection in the training window (see [Coverage](#coverage)).
-- If a series has no interval or its latest ends before `t`, the actor logs the first such series and checks again every minute. The previous model set keeps deciding while it waits.
+### Catch-up, concurrency, and logging
 
-### Catch-up and concurrency
+- **Startup catch-up**: On start, the actor trains the most recent grid timestamp `<= now` if missing from the store.
+- **Single-flight**: Only one retrain runs per strategy at a time. A new trigger while training is in progress is skipped with a warning; a new trigger while waiting for data supersedes the waiting trigger with a warning. Skipped timestamps can be backfilled later with `train --from --to`.
+- **Single writer**: Run only one training writer against a given model store at a time.
+- **Logging**: Child `stdout` logs as `INFO` and `stderr` as `WARN` through the parent node's Nautilus logger (`NAUTILUS_LOG` controls child verbosity; no separate child log file is created). Completion logs `INFO` on publish/already-published and `ERROR` on failure, leaving the prior model active.
+- **Activation and shutdown**: The next decision rescans the store and swaps to the latest valid model set. A child still running at node shutdown finishes independently.
 
-- At its start the actor trains the latest retrain time, the last grid time not after the start, if the store holds no model set of it, as after the node was down then.
-- Only one retrain per strategy runs at a time. A retrain due while another runs is skipped with a warning.
-- A retrain due while another waits for its data replaces the waiting one, which is skipped with a warning.
-- A skipped retrain time loses nothing a later `train --from --to` cannot rebuild.
-
-Run one training writer against a model store at a time.
-
-### Logging and outcome
-
-- The child's standard output and standard error go through the node's Nautilus logger, so the node's log file holds the train's whole output, its report among it (see [scheduling](../model/README.md#scheduling)). Each output line is logged as info, each error line, its warnings and errors, as a warning.
-- The child logs as `NAUTILUS_LOG` says, with plain lines and no log file of its own.
-- The retrain logs its outcome on finishing, without waiting for a decision: info when its model set was published or already published, error with the reason when it published nothing, the previous model set deciding on.
-- The next decision lists the store again and selects the latest model set valid at that decision time.
-- A child still running at shutdown finishes independently.
-
-See [model](../model/README.md#store-validity-and-versions) for validity and store contracts, and [backtest](../backtest/README.md#model-retraining) for walk-forward operation.
+See [Store, validity and versions](../model/README.md#store-validity-and-versions) for store contracts and [Backtest retraining](../backtest/README.md#model-retraining) for walk-forward alignment.
 
 ## Verification limits
 
-- A real-venue live retrain has not been verified. Replay across streamed gaps and crash recovery have offline coverage, not a general guarantee of venue behavior.
-- An `OPRA` contract's live definition and multiplier from IB's contract details are unverified on a live gateway.
+- Real-venue live retraining has not been verified end to end; streaming gap replay and crash recovery have offline test coverage only.
+- Live `OPRA` contract definitions and multipliers from IB contract details have not been verified against a live gateway.
 
 ## Tests
 
-`tests/live/` holds end-to-end tests on real venues, each module gated by its own environment variables, and one hermetic module, `streaming`. The routing of a live node built with LSE's and IB's clients, whichever registers first, is tested in `src/venues/mod.rs`.
+`tests/live/` contains real-venue end-to-end tests (gated by venue environment variables) plus the hermetic `streaming` module. Live client routing across LSE and IB registration orders is tested in `src/venues/mod.rs`.
 
-Venue end-to-end tests may place real orders, even on a demo or paper account; read the venue docs and test before enabling them. Run live-node tests in separate processes because of Nautilus process-wide state.
+Real-venue live tests may place orders even on demo or paper accounts; read the venue guide and test source before running them. Run each live test module in its own process due to Nautilus process-wide state.
