@@ -1,110 +1,107 @@
 # Option series
 
-An option series is an option underlying's contracts of the products a strategy names, at its nearest expiries. A config names one in `[data].series` (`OptionSeries`; an example is [model_option_flow.toml](../../config/model_option_flow.toml)). The set rule turns it into the contracts read at each moment, and the rotator tells the strategy as the set changes.
+An option series tracks all calls and puts of configured option products on an underlying across its nearest expiries. Strategies declare option series in `[data].series` (`OptionSeries`; see [`config/model_option_flow.toml`](../../config/model_option_flow.toml)). A deterministic set rule selects active contracts over time, and `Rotator` notifies the strategy whenever the active set changes.
 
-Nothing here names a venue. The form of a contract's name is a fact of its venue's routing row ([venues](../venues/mod.rs), `OPTION_ROWS`).
+This module is venue-agnostic; contract naming and capabilities come from `OPTION_ROWS` in the [routing table](../venues/mod.rs).
 
-## The entry
+## Entry format
 
-`option_underlying` stands in place of `instrument_id`, so the name is read as the underlying's options, never as its own series. Two kinds of name are read:
+In `[data].series`, `option_underlying` replaces `instrument_id` so the entry is treated strictly as an option series:
 
-- A futures root of the roll calendar (`GC.GLBX`): its options sit on its dated contracts.
-- Any other underlying (`SPX.OPRA`): its options sit on it.
+- **Futures root** (listed in the roll calendar, e.g., `GC.GLBX`): Tracks options whose underlying is any dated contract of that root.
+- **Direct underlying** (e.g., `SPX.OPRA` or `SPXW.OPRA`): Tracks options directly on that underlying.
 
-An option's underlying is the one its definition names, as Nautilus' Databento decoder writes it, and Databento's OPRA record names a root's own. SPXW's options are on `SPXW.OPRA`, so SPX's monthlies and SPXW's weeklies are two series, and naming SPXW on `SPX.OPRA` is refused as a product on another underlying ([tests.rs](tests.rs) decodes both from captured definitions).
+An option's underlying is the value written by Nautilus' Databento decoder. On OPRA, Databento sets the underlying to the option root itself, so `SPX.OPRA` (monthlies) and `SPXW.OPRA` (weeklies) are separate series; listing product `SPXW` under `SPX.OPRA` is rejected (verified on captured definitions in [`tests.rs`](tests.rs)).
 
-The config is refused as the TOML is read when the entry has no product or a product twice, a missing or zero `expiries`, or a key a series of options does not take (`OptionSeries`). It is refused at validation, under `data.series[i]`, when its venue's row serves no options or its data kind is not trades. GLBX and OPRA serve options' trades alone, so the data kind of an option series is trades. A source serving more opens it by its row alone; see [LSE](../venues/lse/README.md) for what it serves of options.
+Config validation rejects entries with empty or duplicate `products`, missing or zero `expiries`, invalid keys, unsupported venues, or data kinds other than `trades` (both `GLBX` and `OPRA` serve option trades only; see [LSE](../venues/lse/README.md)).
 
-Products are listed, never discovered: Databento's parent symbology names one product's options (`OG.OPT`) and has no query of every product on an underlying. A contract's product is read from its id as its venue names it. On GLBX it is the product code before the month code and the two year digits (`OG1F27 C3700` is OG1's). On OPRA it is the root in OCC's first six characters (`SPXW  261218C06000000` is SPXW's).
+Products must be listed explicitly because Databento parent symbology queries one product at a time (e.g., `OG.OPT`) rather than all products on an underlying:
 
-## The set
+- **`GLBX`**: Product code precedes the month code and two-digit year (`OG1F27 C3700` -> `OG1`).
+- **`OPRA`**: Product is the OCC root in the first six characters (`SPXW  261218C06000000` -> `SPXW`).
 
-The set at a time is every call and put, at every strike, of the listed products in the nearest `expiries` after that time (`set_at`). Three rules fix which contracts those are:
+## Contract set
 
-- Option series expiring at one instant count as one expiry, whichever products and underlyings they are of, so two expiries are the two nearest instants. With fewer expiries known than asked, the set holds them all.
-- A contract counts from the first refresh at or after its earliest definition's `ts_init`. The refresh is midnight UTC (`REFRESH`), the start of a dataset's day and of an LSE export's, so a strike listed mid-life joins at the next midnight. A backtest counts it so as live does, and never reads a contract earlier than a live run would.
-- A contract is the series' if its underlying, on its venue, is the named one or, for a root, any dated contract of it (`rolls::dated_root_of`, which owns the symbology rule). The match is every futures month code, never the calendar's traded months: OG's September and October options exercise into October's future, `GCV`, which GC never rolls through.
+At any timestamp `t`, `set_at` selects every call and put across all strikes of the listed products in the nearest `expiries` distinct expiry timestamps strictly after `t`:
 
-The contracts are those of Nautilus' cache, by venue and underlying (`Cache::instruments`), filtered by expiry.
+- **Shared expiries**: Contracts expiring at the exact same instant count as one expiry across all listed products. If fewer expiries exist than requested, all known expiries are included.
+- **Listing refresh**: A contract becomes eligible at the first daily refresh (`REFRESH`, 00:00 UTC) at or after its earliest definition's `ts_init`. Strikes listed intraday join at the next midnight UTC in both backtest and live runs.
+- **Underlying match**: Matches the named underlying or, for a futures root, any dated contract matching `rolls::dated_root_of` across all futures month codes (for example, `OG` September/October options exercise into `GCV`, even though `GC` never rolls through October).
+
+Active contracts are filtered from Nautilus' cache (`Cache::instruments`) by venue, underlying, and expiry.
 
 ## Underlyings
 
-A series on a futures root also reads, in its data kind, the dated futures its members sit on (`OptionSeries::future_of`, `OptionSet::underlyings`): `GCV26` for OG's September and October options, `GCG27` for its January ones. Nautilus' `GreeksCalculator` values an option from its underlying's price in the cache, its mid, else its last trade (`Cache::price`, `PriceType::Mid` then `Last`, at Nautilus' pinned rev). The futures' trades put that price there whichever future a member sits on, which the root's front contract, a month the calendar trades, is not always.
+For an option series on a futures root, Helix also subscribes to and replays trades for every dated future backing an active option (`OptionSeries::future_of`, `OptionSet::underlyings`, such as `GCV26` for October `OG` options). This keeps Nautilus' cache populated with the underlying price that `GreeksCalculator` reads (`Cache::price`, `PriceType::Mid` then `Last`), even when that future is not the roll calendar's front contract.
 
-The futures' trades reach the cache, never a feature: a feature on an option series gets its members' trades alone.
-
-A series on any other underlying (`SPX.OPRA`, `SPXW.OPRA`) reads no underlying. OPRA's records name an index or a stock root as an option's underlying, which no source here defines or streams as an instrument. A feature that needs the underlying's price uses a series of its own.
+- Backing futures trades update the cache only; features attached to the option series receive option trades exclusively.
+- Non-root underlyings (`SPX.OPRA`, `SPXW.OPRA`) do not auto-load an underlying series because no provider defines OPRA index/equity roots as traded instruments here. Declare a separate series if a feature needs the underlying price.
 
 ## Rotation
 
-The `Rotator` is the roller's counterpart ([rolls](../rolls/README.md)). At the strategy's start it returns each series' set. It then alerts 1 ns before each change, an expiry or a refresh adding a strike, and returns the sets then. The alert is early because the backtest engine delivers a time's data before its alerts.
+`Rotator` mirrors `Roller` ([Rolls](../rolls/README.md)). At strategy startup it returns the initial contract sets, then schedules alerts 1 ns before each expiry or midnight refresh (1 ns early because backtests deliver data before alerts at the same timestamp).
 
-The model handle hands each rotation to its subscriptions and to its features (`FeatureSet::rotate`). The subscriptions subscribe the joining contracts and futures in the series' data kind and drop the leaving ones, keeping a contract another series or a tick series still reads. A root's roll keeps its pre contract subscribed while an option series reads it (`Rotator::reads`, `Subscriptions::roll`).
+On each rotation, `ModelHandle` updates subscriptions and notifies features (`FeatureSet::rotate`):
 
-A feature or event filter on an option series needs a reset hook (`OptionSetHandler`) and is refused at build without one. The hook's contract is in [model strategies](../model/README.md#features-and-data).
-
-A trade carries the aggressor side its source gives, the same in a backtest as live. A feature signs trades with no side, LSE's US options', by the tick rule (`model::features::TickRule`, see the model README).
-
-The series reads its members' trades through the plain subscription API. Nautilus' option chain carries quotes and greeks alone.
+- Subscriptions add newly joining options and backing futures and drop leaving ones, preserving any contract still used by another series. Root rolls also keep pre-roll futures subscribed while an option series still references them (`Rotator::reads`, `Subscriptions::roll`).
+- Every feature or event filter reading an option series must implement `OptionSetHandler` (refused at build without one; see [Model features](../model/README.md#features-and-data)).
+- Trades preserve provider aggressor sides where available; for unsigned feeds (such as LSE US options), use `model::features::TickRule`.
+- Option series subscribe via plain trade subscriptions because Nautilus' built-in option chain carries quotes and Greeks only.
 
 ## Replay
 
-A backtest and a dataset run read the series' definitions from the catalog. Before the node is built they refuse, naming the entry, a product with no definition on the venue and a product whose options are on another underlying.
+Backtests and dataset runs read option definitions from the catalog and fail before building the node if a listed product has no definitions on the venue or maps to a different underlying.
 
-Each contract's trades replay over the slices it is in the set over the window (`slices`), and the futures its members sit on replay over their slices merged (`DataRequirements::option_slices`). Each slice ends 1 ns before the change it leaves at. Each contract is registered in the cache as the run starts, at the `ts_init` its definition is stored with. A slice with no trades stored is warned of, as for any series.
+Each contract replays over the slices where it belongs to the active set (ending 1 ns before departure), and backing futures replay over their merged slices (`DataRequirements::option_slices`). Contracts register at startup using their stored `ts_init`; slices without stored trades log warnings like any other series.
 
-A contract stored with several definitions counts from its earliest, whichever order the fills stored them in (`OptionSeries::defined`). Nautilus registers a contract's definitions in `ts_init` order and keeps the first of those alike but for their times (`BacktestEngine::add_instrument`), so the replay and the strategy's set agree. It fails the run on definitions of one contract that differ in more than their times (`already registered with a different definition`).
+When multiple definitions exist for the same contract, the contract counts from its earliest `ts_init` (`OptionSeries::defined`). Nautilus registers definitions in `ts_init` order, deduplicating identical definitions and failing if two definitions for one contract differ in terms other than timestamps.
 
 ## Fill
 
-`fill-catalog` fills a series in two steps (`venues::fill_history`):
+`fill-catalog` populates option series in two phases (`venues::fill_history`):
 
-1. It writes each product's definitions first, from the definitions source of the venue's row, Databento's, so a contract listed before the window counts from its start and from its earliest definition whatever order windows are filled in. [Databento](../venues/databento/README.md) holds how the days are asked.
-2. It computes the set over the window from the catalog's definitions, as a backtest does (`DataRequirements::option_slices`). It then fills each contract's data kind over the slices it is in the set alone, and each future the members sit on over their slices, contract by contract through the node fill, from LSE for GLBX and OPRA. A contract's definition is answered from the catalog and a future's is asked of its row's definitions source like any future's.
+1. **Definitions**: Fetches each product's definitions from Databento first so contracts listed prior to the fill window count from their earliest definition regardless of fill order (see [Databento option definitions](../venues/databento/README.md#option-definitions)).
+2. **Trades**: Computes active contract and backing-future slices from the catalog (`DataRequirements::option_slices`) and fills each contract's trades over its active slices through the node fill (LSE for `GLBX` and `OPRA`).
 
-A product with no definition, or on another underlying, fails the fill naming it before the node runs. Resume, quota stops and the uncovered tail are as for any series ([catalog](../catalog/README.md#fill-paths)), with three costs particular to options:
+Products with no definitions or wrong underlyings fail before the node starts. Standard resume and quota rules apply ([Catalog](../catalog/README.md#fill-paths)), with three option-specific behaviors:
 
-- Nautilus records an answer of no rows as coverage only beside a stored file of the series (`ParquetDataCatalog::record_empty_coverage`), so a contract that never traded in the window is asked again on every run.
-- A member LSE lists no listing of, as LSE lists only some of the exchange's strikes, stays in the set with no trades. The LSE client answers its requests with none and warns once a fill naming it, and the fill goes on. A backtest warns of its slice with no trades stored, and a live run streams nothing of it and warns so once.
-- LSE answers a day before its option history as one with no trades ([the adapter](../../crates/lse/README.md#exports) says how), so the fill cannot tell the two apart and records no rows, and the contract is asked again every run.
+- Nautilus records empty coverage only adjacent to existing files (`record_empty_coverage`), so contracts with zero trades in a window are re-requested on every refill.
+- Strikes unlisted by LSE remain in the set with no trades; LSE warns once per fill and continues (backtests warn on the empty slice; live runs warn once and stream nothing for that strike).
+- Because LSE returns "no rows" for dates prior to its option history start ([LSE exports](../../crates/lse/README.md#exports)), refills cannot distinguish missing history from zero-trade days and retry those contracts each run.
 
 ## Live
 
-A live run reads a series as a backtest does, but for where its definitions come from. They come from the client the venue's row names (`venues::option_definitions`), IB's for GLBX and OPRA. [IB](../venues/ib/README.md#option-series) holds how the chain is asked.
+Live runs fetch option definitions from the venue's live definitions client (`venues::option_definitions`, IB for `GLBX` and `OPRA`; see [IB option series](../venues/ib/README.md#option-series)).
 
-A model strategy asks for the definitions at its start (`Rotator::live`, `Rotator::request`) and starts the rest once the client answers (`ModelHandle::on_data_response`):
-
-- The rotator's first sets.
-- The warmup, which requests each member's and each future's history over the warmup window, catalog first.
-- The subscriptions of their trades on the venue's live data client, LSE's: a GLBX member on LSE's CME stream at Level 1, an OPRA member through its underlying's chain (see [LSE](../venues/lse/README.md)).
-
-Decisions wait for it, as for any warmup.
+At startup, a model strategy requests definitions (`Rotator::live`, `Rotator::request`). Once the response arrives (`ModelHandle::on_data_response`), Helix computes initial sets, runs catalog-first warmup for active contracts and backing futures, and subscribes to live trades on LSE (`GLBX` at CME Level 1; `OPRA` via underlying chains; see [LSE live](../venues/lse/README.md#option-series)). Decisions wait until warmup finishes.
 
 ### Start failures
 
-That start goes on after the strategy's `on_start` returned, whose error Nautilus would only log. Its failure therefore shuts the node down with its reason (`shutdown_system`). The causes are:
+Because definition loading completes asynchronously after `on_start` returns (where Nautilus would only log errors), fatal start failures explicitly shut down the node (`shutdown_system`):
 
-- A failed answer.
-- A product whose contracts in the answer are on another underlying, as a backtest refuses one.
-- A series of whose products the answer holds no contract at all, which would read nothing.
-- A set the live data cannot stream at once, its members and the futures they sit on together with the run's other series of the venue, past the contracts the live data source holds (`venues::StreamLimits`, LSE's CME Group plan at Level 1). It fails at the start, as the set grows at an expiry or a refresh, or at a root's roll that keeps the pre contract it reads.
-- An index: IB loads a stock's chain alone (`venues::ib::option_definitions`), so a live series on an index lists no contract and fails its start.
+- Definition request failure.
+- A product whose contracts belong to a different underlying.
+- A series with zero contracts across all listed products.
+- An active set (plus backing futures and other venue series) exceeding LSE's CME Level 1 contract cap (`venues::StreamLimits`), either at startup, on rotation, or during a root roll that retains the pre-roll future.
+- An index underlying (on `OPRA`, IB loads stock chains only, yielding zero contracts).
 
-A product with no contract in the answer while others have some is logged and passed over, its contracts joining once listed. A weekly is listed only some weeks, as OG4 after a month's fourth Friday until the next month's is listed. A backtest instead refuses a product with no definition over its whole window (`OptionSeries::unlisted`, `OptionSeries::defined`).
+If one product in a multi-product series has no currently listed contracts (for example, a weekly product between cycles), it is logged and skipped until listed, unlike backtests which reject products with no definitions over the full window.
 
-### Counting from the listing
+### Live listing timestamps
 
-IB's client stamps a contract when it loads it, not when the exchange listed it. A live contract therefore counts from the refresh it was first listed at: for the start's answer, the latest refresh, and for later ones, the first refresh after the rotator finds it.
+Because IB stamps contracts at fetch time rather than exchange listing time, live contracts count from the latest midnight refresh at startup and from the next midnight refresh for newly discovered strikes.
 
-The rotator asks for the definitions again `DEFINITIONS_LEAD` (15 minutes) before each refresh and lists the answer's new strikes at it, as a backtest counts a strike defined that day from the next refresh. A failed answer is logged, and its strikes join at a later refresh.
+`Rotator` re-requests definitions `DEFINITIONS_LEAD` (15 minutes) before each midnight refresh so newly listed strikes join at midnight, matching backtests. Failed refreshes log an error and retry at the next cycle. If a response contains fewer than `expiries + 1` expiries, the query window doubles up to 366 days; beyond that, the rotator logs a warning and uses the available expiries.
 
-An answer must list, within its window, the expiries the set reads and the next, which joins as the front one ends, so the live set is a backtest's at the start and at each expiry. An answer listing fewer, as a product expiring less often than monthly does within the first window, is asked again over twice the window, up to a year. Past that the set reads the expiries listed and logs it.
+Two minor backtest-vs-live differences remain for newly listed intraday strikes (affecting less than one day):
 
-Two differences from a backtest remain, both of the listing's time IB does not give. They touch only strikes listed that day, read for less than a day:
+- At startup, a strike listed since the last midnight joins immediately rather than at the next midnight.
+- A strike appearing within the 15-minute pre-refresh lead joins one refresh later.
 
-- At a start, a strike listed since the latest refresh counts from it, where a backtest counts it from the next.
-- A strike the client lists within the lead or after the refresh joins a refresh later.
+### IB and Databento parity
 
-### IB and Databento agree on a contract
+Live IB definitions and catalog Databento definitions must agree on ID, strike, right, expiry, underlying, and multiplier (pinned by `drift_ib_and_databento_define_an_option_alike`):
 
-What IB's adapter writes and Databento's decoder writes must agree on a contract's id, strike, right, expiry, underlying and multiplier, as a live set and a backtest's are of one contract (`drift_ib_and_databento_define_an_option_alike`, on captured definitions). At Nautilus' pinned rev they agree on a GLBX option and, but for the expiry, on an OPRA stock option. IB's adapter takes an OPRA stock option's expiry from the session's close, 21:15 UTC for AAPL's, where Databento gives the last trade's, 21:00. A live set therefore rotates an OPRA expiry 15 minutes after a backtest's, though no trade falls between them. An OPRA index's options do not line up at all: IB writes SPXW's on `^SPX`, where Databento writes them on `SPXW` (`an_opra_root_s_options_are_on_the_underlying_nautilus_gives_them`), as [IB](../venues/ib/README.md#option-series) also states.
+- **`GLBX` options**: Exact match at the pinned Nautilus revision.
+- **`OPRA` equity options**: Match except expiry timestamp: IB uses session close (21:15 UTC for `AAPL`) while Databento uses last trade (21:00 UTC), shifting live rotation by 15 minutes during a zero-trade window.
+- **`OPRA` index options**: Incompatible: IB assigns `SPXW` options to `^SPX` while Databento assigns them to `SPXW` (see [IB option series](../venues/ib/README.md#option-series)).

@@ -3,15 +3,20 @@
   <img src="docs/assets/banner.svg" alt="helix trader" width="100%">
 </p>
 
-# Helix trader
+# Helix Trader
 
-A systematic trading system in Rust built on [NautilusTrader](https://github.com/nautechsystems/nautilus_trader). The same strategy type runs in backtest, paper and live on Interactive Brokers, OKX, and IC Markets and Pepperstone (cTrader hedging accounts), and can read London Strategic Edge's market data, which trades nothing.
+Helix Trader is a systematic trading system written in Rust on top of [NautilusTrader](https://github.com/nautechsystems/nautilus_trader). The same strategy code runs in backtest, paper, and live modes across Interactive Brokers, OKX, IC Markets, and Pepperstone (cTrader hedging accounts), with read-only market data support for London Strategic Edge (LSE).
 
 ## Quick start
 
-The build requires Rust (minimum in [Cargo.toml](Cargo.toml)), clang, cmake, mold and protoc; the linker is set in [.cargo/config.toml](.cargo/config.toml). Running live also needs Docker or Podman for IB Gateway and the live cache: see [live](src/live/README.md).
+### Prerequisites
 
-The maintained example uses IC Markets. Follow the [IC Markets setup](src/venues/ic/README.md) and create `.env` from [.env.example](.env.example) before filling its catalog.
+- **Build tools**: Rust (minimum version in [Cargo.toml](Cargo.toml)), `clang`, `cmake`, `mold`, and `protoc`. Linker settings live in [.cargo/config.toml](.cargo/config.toml).
+- **Live runtime**: Docker or Podman for IB Gateway and the Redis live cache. See [Live](src/live/README.md).
+
+### Run the example
+
+The maintained example runs on IC Markets. Complete the [IC Markets setup](src/venues/ic/README.md) and create `.env` from [.env.example](.env.example) before filling the catalog.
 
 ```sh
 cargo build --release
@@ -22,23 +27,23 @@ target/release/helix-trader backtest ema --config config/ema.toml \
   --commission-rate 0.00003 --balance "10000 USD"
 ```
 
-The strategy config is the universe shared by `fill-catalog`, `backtest`, `live` and `train`, so check its venue requirements when changing instruments. Each command's `--help` lists what it does and its options.
+The strategy TOML config defines the instrument universe for `fill-catalog`, `backtest`, `live`, and `train`. Check the relevant venue guide when changing instruments, and run `<command> --help` for full CLI flags.
 
-Live trading can place real orders. Before running `live`, follow [live setup and the relevant venue guide](src/live/README.md), including account mode and credentials, and start on a demo account.
+Live trading can place real orders. Before running `live`, review [Live](src/live/README.md) and the venue guide for account mode and credential requirements, and validate on a paper or demo account first.
 
 ## Tests
 
-Run `cargo test` for the unit tests and the integration tests that run a strategy, such as the golden rows. What a test must prove, and where it goes, is in [testing](docs/testing.md).
+Run `cargo test` for unit tests and integration tests (including golden dataset rows). See [Testing](docs/testing.md) for test layers, fixtures, and conventions.
 
-After changing a strategy, also run its unit tests, which `strategy-tests` enables (see [testing](docs/testing.md)):
+After modifying a strategy, run its strategy-gated unit tests:
 
 ```sh
 cargo test --features strategy-tests --lib strategy::<name>::
 ```
 
-Lint with `cargo clippy --all-targets --all-features`; `--all-features` is for clippy only.
+Run Clippy with `cargo clippy --all-targets --all-features` (`--all-features` is for linting only).
 
-Real-venue live tests are gated by `NAUTILUS_IB_RUN=1`, `NAUTILUS_OKX_RUN=1`, `NAUTILUS_CTRADER_RUN=ic` or `pepperstone`, or `NAUTILUS_LSE_RUN=1`. They can place orders or rotate tokens, so read the [live](src/live/README.md) and venue documentation first. Run one live module per process (see [testing](docs/testing.md)), for example:
+Real-venue live tests are gated by environment variables: `NAUTILUS_IB_RUN=1`, `NAUTILUS_OKX_RUN=1`, `NAUTILUS_CTRADER_RUN=ic` or `pepperstone`, and `NAUTILUS_LSE_RUN=1`. These tests can place orders or rotate live OAuth tokens, so read [Live](src/live/README.md) and the target venue guide first. Run one live test module per process (see [Testing](docs/testing.md)):
 
 ```sh
 NAUTILUS_CTRADER_RUN=ic cargo test --test live ctrader_demo:: -- --nocapture
@@ -46,20 +51,28 @@ NAUTILUS_CTRADER_RUN=ic cargo test --test live ctrader_demo:: -- --nocapture
 
 ## Documentation
 
-- [Architecture](docs/architecture.md): design and process constraints.
-- [Testing](docs/testing.md): the test seams, where expected values come from, and the live tests.
-- [Documenting code](docs/documenting-code.md): comments, doc comments and their Rustdoc sections.
-- [Releases](docs/releases.md): how release notes are kept.
-- [Catalog](src/catalog/README.md): catalog filling.
-- [Strategy](src/strategy/README.md): strategy authoring and configuration.
-- [Model](src/model/README.md): model strategy internals.
-- [Option series](src/option_series/README.md): option series sets and their fill.
-- [Backtest](src/backtest/README.md): replay, costs and limitations.
-- [Live](src/live/README.md): node operations.
-- [Rolls](src/rolls/README.md): futures calendar and continuous bars.
-- Venues, each with its history, live data and account setup: [IB](src/venues/ib/README.md), [IC Markets](src/venues/ic/README.md), [Pepperstone](src/venues/pepperstone/README.md), [OKX](src/venues/okx/README.md), [LSE](src/venues/lse/README.md), [Databento](src/venues/databento/README.md).
-- Adapter crates: [cTrader](crates/ctrader/README.md), under IC Markets and Pepperstone; [LSE](crates/lse/README.md), a data client only.
+### Core guides
+
+- [Architecture](docs/architecture.md): Design rules, Nautilus integration, and process constraints.
+- [Testing](docs/testing.md): Test layers, fixtures, and live test isolation.
+- [Documenting code](docs/documenting-code.md): Comments, doc comments, and Rustdoc sections.
+- [Releases](docs/releases.md): Release notes and publishing workflow.
+
+### Modules
+
+- [Catalog](src/catalog/README.md): Historical fills, preflight checks, and instrument identity.
+- [Strategy](src/strategy/README.md): Strategy authoring, config, sizing, bars, and warmup.
+- [Model](src/model/README.md): Model strategies, datasets, learners, calibration, meta-labeling, and stores.
+- [Option series](src/option_series/README.md): Option series definitions, contract sets, rotation, and live chains.
+- [Backtest](src/backtest/README.md): Replay semantics, fill models, costs, reports, and trades output.
+- [Live](src/live/README.md): Live node lifecycle, routing, Redis reconciliation, recording, and retraining.
+- [Rolls](src/rolls/README.md): Futures roll calendar, contract transitions, and continuous bars.
+
+### Venues and adapters
+
+- **Venues**: [IB](src/venues/ib/README.md), [IC Markets](src/venues/ic/README.md), [Pepperstone](src/venues/pepperstone/README.md), [OKX](src/venues/okx/README.md), [LSE](src/venues/lse/README.md), [Databento](src/venues/databento/README.md).
+- **Adapter crates**: [cTrader](crates/ctrader/README.md) (shared by IC Markets and Pepperstone) and [LSE](crates/lse/README.md) (data-only client).
 
 ## Disclaimer
 
-A personal research project, not financial advice. Trading carries risk of loss; run live only what you have backtested and paper traded.
+This is a personal research project and not financial advice. Trading involves risk of loss; deploy live only what you have thoroughly backtested and paper traded.

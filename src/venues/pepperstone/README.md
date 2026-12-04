@@ -1,47 +1,42 @@
 # Pepperstone
 
-Pepperstone is a cTrader broker: a line of `CTRADER_BROKERS` in the [routing table](../mod.rs). Its venue and its clients are named `PEPPERSTONE`, and its accounts `PEPPERSTONE-DEMO` and `PEPPERSTONE-LIVE`. The [cTrader adapter](../../../crates/ctrader/README.md) does the rest: definitions, quotes, the session and the execution client.
+Pepperstone is configured as a cTrader broker entry in `CTRADER_BROKERS` ([routing table](../mod.rs)) using venue/client name `PEPPERSTONE` and accounts `PEPPERSTONE-DEMO` / `PEPPERSTONE-LIVE`. Instrument definitions, quotes, session handling, and execution are provided by the [cTrader adapter](../../../crates/ctrader/README.md).
 
-See [catalog](../../catalog/README.md) for shared fill semantics and [live](../../live/README.md) for startup, routing, reconciliation and recording.
+See [Catalog](../../catalog/README.md) for shared fill semantics and [Live](../../live/README.md) for startup, routing, reconciliation, and recording.
 
 ## Account
 
-Set `PEPPERSTONE_ACCOUNT_ID` to the account's ctidTraderAccountId and `PEPPERSTONE_ENVIRONMENT` to `demo` or `live`. The app and the token pair are the cTrader login's, shared with every broker (see [credentials](../../../crates/ctrader/README.md#credentials)). The token must grant the account: the app's Playground lists what it grants, and the broker of each.
+Set `PEPPERSTONE_ACCOUNT_ID` to your `ctidTraderAccountId` and `PEPPERSTONE_ENVIRONMENT` to `demo` or `live`. App credentials and OAuth tokens are shared across all cTrader brokers under the same login ([cTrader credentials](../../../crates/ctrader/README.md#credentials)); verify in the cTrader Playground that your token grants access to the Pepperstone account.
 
-Startup checks the account before it builds the node (see [account](../../../crates/ctrader/README.md#account)).
+Startup verifies account type and access before building the live node ([cTrader account checks](../../../crates/ctrader/README.md#account)).
 
 ## Margins and costs
 
 ### Margins
 
-The maintained account is the *Pepperstone - Europe* demo, in USD at 1:30. The margin rule is the adapter's (see [margins](../../../crates/ctrader/README.md#margins)):
+The maintained account is *Pepperstone - Europe* demo (USD, 1:30 leverage). Margins follow the [cTrader adapter rule](../../../crates/ctrader/README.md#margins):
 
-- Gold has leverage 1:20 (its tier, under the account's), so its margin is 1/20.
-- EUR/USD has leverage 1:30, so its margin is 1/30.
-- Higher tiers can require more margin.
+- **Gold (`XAUUSD`)**: 1:20 tier leverage -> `1/20` margin; max order size (and synthetic quote size) is `5,000 oz`.
+- **`EURUSD`**: 1:30 account leverage -> `1/30` margin.
+- Higher-tier sizes can require additional margin.
 
-Both catalog and live instruments use these margins. Backtests use leverage 1.
-
-Gold's maximum order, and so its synthetic quote size, is 5,000 oz.
+Both catalog and live definitions carry these margins, and backtests run at 1x leverage.
 
 ### Commissions
 
-The account charges per lot per side, in the account's currency, rounded to its cents:
+Pepperstone Razor charges per lot per side in account currency, rounded to cents:
 
-- 3.5 USD on gold, a lot being 100 oz, so a side of 1 oz costs 0.04 USD (as observed on demo).
-- 3 USD on EUR/USD, a lot being 100,000 EUR.
+- **Gold**: `3.50 USD` per 100 oz lot (`--commission-per-quantity "0.035 USD"`; 1 oz fills observed at `0.04 USD` on demo).
+- **`EURUSD`**: `3.00 USD` per 100,000 EUR lot (`--commission-per-quantity "0.00003 USD"`).
 
-A backtest charges them with `--commission-per-quantity`, the amount on each unit of a fill's quantity: `0.035 USD` on gold, an ounce a unit, and `0.00003 USD` on EUR/USD, a euro a unit. Each fill's charge is rounded to the cent as Nautilus rounds money, a half cent to the even cent (0.10 USD on 3 oz of gold).
-
-The demo test bounds a side of 1 oz between 0.03 and 0.04 USD, so how the account rounds a half cent is not checked.
+Backtest per-quantity charges round per fill using half-to-even cent rounding (for example, `0.10 USD` on 3 oz of gold). Exact broker half-cent tie-breaking is not pinned (demo tests bound 1 oz between `0.03` and `0.04 USD`).
 
 ## Tests
 
-The demo tests in `tests/live/` run on the broker `NAUTILUS_CTRADER_RUN` names in the shell, here `pepperstone`, and on its demo account only.
+Demo integration tests in `tests/live/` target Pepperstone when `NAUTILUS_CTRADER_RUN=pepperstone` (demo accounts only; run one module per process):
 
-- `ctrader_orders_demo` and `ctrader_restart_demo` place demo-account orders. Verify the account and check it afterwards. The restart test needs the account flat in gold, and its tests run one at a time.
-- The renewal test, which rotates the login's real token pair, is the adapter's and needs no second run here (see [the adapter's tests](../../../crates/ctrader/README.md#tests)).
-- Run live-node tests in separate processes (see [live](../../live/README.md#tests)).
+- `ctrader_orders_demo` and `ctrader_restart_demo` place demo orders (`ctrader_restart_demo` requires the account to be flat in gold and single-threaded).
+- Token renewal (`ctrader_token_demo`) is covered at the adapter level and does not need re-running per broker ([cTrader tests](../../../crates/ctrader/README.md#tests)).
 
 ```sh
 NAUTILUS_CTRADER_RUN=pepperstone cargo test --test live ctrader_demo:: -- --nocapture

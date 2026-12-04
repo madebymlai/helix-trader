@@ -1,67 +1,75 @@
 # Catalog fills
 
-`fill-catalog` loads the instruments and source series required by the strategy into a Nautilus Parquet catalog. Definitions and the source series are stored, not the internally aggregated strategy bars. Strategy requirements and bar authoring belong to [strategy](../strategy/README.md), contract transitions to [rolls](../rolls/README.md), and the backtest's use of the catalog to [backtest](../backtest/README.md).
+`fill-catalog` downloads the instrument definitions and source data series required by a strategy config into a Nautilus Parquet catalog. Only definitions and raw source series are stored; internally aggregated strategy bars are built on the fly during replay or live runs.
 
-Coverage is not completeness. A nonempty answer can mark the entire requested window covered even if the source had only part of it. Check source history depth and availability before relying on a catalog: a rerun will not necessarily retrieve missing observations inside covered windows.
+See [Strategy](../strategy/README.md) for series configuration, [Rolls](../rolls/README.md) for futures contract transitions, [Option series](../option_series/README.md#fill) for option chain fills, and [Backtest](../backtest/README.md) for how backtests consume the catalog.
+
+> **Note:** Stored coverage does not guarantee completeness. A non-empty response can mark an entire requested window as covered even if the provider returned only part of it. Verify source history depth before relying on a catalog, because rerunning `fill-catalog` skips intervals already marked covered.
 
 ## Sources
 
-The instrument's venue selects the source of its definitions and of its history, both parts of its row in the [routing table](../venues/mod.rs). One source gives both for [OKX](../venues/okx/README.md) (`OKX`), [IC Markets](../venues/ic/README.md) (`ICMARKETS`), [Pepperstone](../venues/pepperstone/README.md) (`PEPPERSTONE`) and, for every other venue, [IB](../venues/ib/README.md). Two exceptions split them:
+Each instrument's venue selects its definition source and history source from the [routing table](../venues/mod.rs):
 
-- `LSEDGE`: the definitions are the catalog's alone, written by hand, and the history is [LSE](../venues/lse/README.md)'s.
-- `GLBX`, `XNAS` and `OPRA`: the definitions are [Databento](../venues/databento/README.md)'s and the history is LSE's.
+| Venue                  | Definitions                                    | History                        |
+| ---------------------- | ---------------------------------------------- | ------------------------------ |
+| `OKX`                  | [OKX](../venues/okx/README.md)                 | OKX                            |
+| `ICMARKETS`            | [IC Markets](../venues/ic/README.md)           | IC Markets                     |
+| `PEPPERSTONE`          | [Pepperstone](../venues/pepperstone/README.md) | Pepperstone                    |
+| `LSEDGE`               | Manual catalog definitions only                | [LSE](../venues/lse/README.md) |
+| `GLBX`, `XNAS`, `OPRA` | [Databento](../venues/databento/README.md)     | LSE                            |
+| All other venues       | [IB](../venues/ib/README.md)                   | IB                             |
 
-A run may use several sources. `venues::fill_history` gives each its instruments and runs the node's fill, then IB's.
+A single fill can span multiple sources: `venues::fill_history` groups instruments by source and runs the Nautilus node fill first, then IB's direct fill.
 
-A custom series, such as an LSE reference series or an instrument's custom data under its id (a `Custom:<type name>` entry of `[data].series`, `DataRequirements::custom`), has no venue. Its type's row of the routing table (`venues::CustomRow`, LSE's `lse::LseRow`) names its history source, whatever its identifier. A type with no row, or a row with no history source, is the catalog's: it is written into the catalog from outside helix, and the fill hands it to no source and fills the config's other series. [Strategy](../strategy/README.md#configuration-and-series) owns the series' config.
+Custom series (`Custom:<type name>` in `[data].series`, `DataRequirements::custom`) have no venue. Routing uses the type's `venues::CustomRow` entry (such as `lse::LseRow`). Types without a history source are treated as externally populated catalog data and skipped by `fill-catalog`.
 
 ## Preflight
 
-Before anything connects, the fill checks every series and fails naming the first one that fails and why:
+Before connecting to any provider, `fill-catalog` validates every required series and exits on the first failure:
 
-- A series is checked against what its venue's history serves (`venues::serves`), the rule a live warmup requests history by too (see [strategy](../strategy/README.md#warmup)). Each venue's README says what its history serves.
-- A custom series, an instrument's custom data included, is checked against its type's history source alone (`venues::serves_custom`), never its venue's. One of a type with no source is the catalog's and skipped.
-- A series asking IB for bars of 30 seconds or less older than six months, counted from where the fill resumes, fails naming that ([IB](../venues/ib/README.md#history) owns the limit).
+- **Venue support**: Every market series must be served by its venue's history source (`venues::serves`, the same rule used by [live warmup](../strategy/README.md#warmup)). Check each venue README for supported series.
+- **Custom series**: Checked only against the type's history source (`venues::serves_custom`), ignoring any instrument venue. Catalog-only custom types are skipped.
+- **IB small-bar limit**: Requests to IB for bars of 30 seconds or shorter older than six months (measured from the resume point) fail immediately. See [IB history](../venues/ib/README.md#history).
 
 ## Fill paths
 
-Databento, the cTrader brokers, OKX and LSE answer historical requests through a Nautilus node. Each request names the client that answers it, which Nautilus' data engine routes by before any venue route. The node's clients therefore take no venue routes, and two sources of one venue can share the node: a `GLBX`, `XNAS` or `OPRA` instrument's definition is asked of Databento's client, and its series of LSE's. [node_fill.rs](node_fill.rs) holds the mechanics.
+### Node fill
 
-The node behaves as follows:
+Databento, cTrader brokers, OKX, and LSE fulfill historical requests through a Nautilus node ([`node_fill.rs`](node_fill.rs)). Every request explicitly targets a client ID so the data engine routes directly without venue routes, allowing two clients to share one venue (for example, Databento for `GLBX` definitions and LSE for `GLBX` history).
 
-- It asks a definition before its series, and the data engine answers a definition request from the catalog before asking the client. LSE publishes no definitions, so it fails the definition request of an instrument the catalog does not define, naming it.
-- A definition asked over a window reaches no cache, so the node asks each definition again with no window once it is answered. The catalog answers that into the node's cache, where the clients answering the series read it.
-- It requests missing intervals sequentially and writes completed responses back.
-- It waits for each answer with no deadline, as Nautilus requests have none. Each client answers every request, a failed one with its failure, and a client that never answered would leave the fill waiting until interrupted.
-- An answer its client does not report complete is counted as answered and written nowhere: its window stays missing and the next run asks for it again. LSE answers so a window reaching into the days it has not loaded yet ([LSE history](../venues/lse/README.md)).
-- A failed request stops the fill, and previously written data remains.
+Key behaviors:
 
-Each series request is one Nautilus time-range request, windowed as [time_range.rs](../time_range.rs) describes: windows are inclusive, the next starts 1 ns later, and `durations_seconds` repeats the period once per window. Adapters page within a window. Two consequences are not obvious:
+- **Definition order**: The node requests each instrument's definition before its data series. Nautilus checks the catalog first and only queries the client on a miss. Because LSE publishes no definitions, an undefined `LSEDGE` instrument fails immediately.
+- **Definition caching**: Windowed definition requests bypass the cache, so after a definition is fetched, the node re-requests it without a window to load it from the catalog into the node cache for downstream history clients.
+- **Sequential intervals**: Missing intervals are fetched sequentially and written back when complete. Requests have no client-side deadline; every client must reply with data or an error.
+- **Uncertified windows**: If a client returns a payload without marking coverage complete (for example, LSE windows extending into days not yet loaded), the node leaves that window unwritten so the next run requests it again.
+- **Failure handling**: Any failed request aborts the fill while preserving previously written files.
 
-- The request's last envelope is empty by design, so Nautilus logs one empty-response warning as each request ends.
-- An empty answer may record coverage when adjacent to stored data. An isolated empty window records nothing and is requested again. A wholly empty first fill is not an error.
+Market series use Nautilus time-range requests (see [`time_range.rs`](../time_range.rs)): windows are inclusive, each consecutive window starts 1 ns after the prior end, and adapters paginate internally. Two side effects to expect:
 
-A custom series has no definition and is asked whole over each of its slices, by its data type, as Nautilus' time-range pipeline windows no custom data request. The slice is the fill's window, but on a root each contract's series is asked over the slice it stands for the root (`DataRequirements::custom_slices`). Nautilus writes it back as custom data under its type and its data type's identifier, the one the config chose, a contract's id on a root.
+- The final envelope of a time-range request is empty by design, which causes Nautilus to log one empty-response warning per completed request.
+- An empty response records coverage only when adjacent to existing stored data. Isolated empty windows are not marked covered and are retried on the next fill; a completely empty initial fill is not an error.
 
-An option series is filled from its products' definitions first, then over each contract's slices in the set alone ([option series](../option_series/README.md#fill)).
+Custom series have no definitions and are requested whole per slice (the fill window, or per-contract slices for a futures root via `DataRequirements::custom_slices`), because Nautilus does not window custom data requests. Option series fill product definitions first, then contract trades per active slice; see [Option series fill](../option_series/README.md#fill).
 
 ### IB's direct writer
 
-Temporary: IB uses the direct `fill_catalog` writer because its client returns payloads without the completed response envelope node writeback requires (nautilus_trader#5472; helix-trader issue #4 removes the writer once Nautilus fixes it). [fill_catalog.rs](fill_catalog.rs) documents the writer. Two rules matter to a user:
+Temporary: IB uses the direct `fill_catalog` writer because Nautilus' IB client returns payloads without the completed response envelope required for node writeback (nautilus_trader#5472; helix-trader#4 removes this writer once upstream fixes it). See [`fill_catalog.rs`](fill_catalog.rs) for internals.
 
-- It resumes each series 1 ns after its stored end, even if the requested start is later, and refuses a start before the stored range. Use a new catalog to extend backwards.
-- An empty first response is an error, and an empty resumed response writes no coverage and is requested again.
+User-facing rules:
 
-It sorts by `ts_init` before writing, one bar per `ts_init` and as many ticks of one `ts_init` as differ, IB stamping its historical ticks to the second. Overlapping catalog intervals are invalid.
+- Resumes each series 1 ns after its stored end even if `--start` is later, and rejects `--start` earlier than the stored range. Use a fresh catalog to backfill earlier history.
+- An empty initial response fails the fill; an empty resumed response writes no coverage and is retried next run.
+- Records are sorted by `ts_init` before writing (one bar per `ts_init`; distinct ticks sharing a `ts_init` are kept because IB stamps historical ticks to the second). Overlapping catalog intervals are invalid.
 
 ## Instrument identity
 
-Fill and replay use the same resolved source series: a Nautilus `BarType` for bars, or a data kind and `InstrumentId` for instrument-keyed data. Windows merge only for the same series. If a strategy asks for a futures root and its December contract explicitly, December trades are read once over the combined coverage, while its quotes and bars stay separate.
+Fills and backtest replays share the same resolved series keys: a Nautilus `BarType` for bars, or a data kind plus `InstrumentId` for ticks and books. Windows merge only for identical series keys (for example, declaring both a futures root and its December contract merges December trades, while keeping quotes and bars separate).
 
-The source, catalog, strategy and live broker must agree on instrument IDs. Changing source or venue requires matching config IDs and a refilled catalog.
+The data source, catalog, strategy config, and live broker must use matching instrument IDs. Changing source or venue requires updating config IDs and refilling the catalog.
 
-IB keeps the venue of an instrument it loads by ID, so a contract the config names under Databento's venue (`ESZ21.GLBX`) keeps it live. Only a contract IB has not loaded takes its exchange's venue (`ESZ21.CME`, Nautilus' `determine_venue`).
+When IB loads a contract by ID, it preserves the config's venue (so `ESZ21.GLBX` stays `.GLBX` live). Only contracts IB has not loaded fall back to exchange-derived venues (such as `ESZ21.CME` via Nautilus' `determine_venue`).
 
 ## Tests
 
-Catalog fill tests are in `src/catalog` and `tests/node_fill`. Venue-specific test gates are in the linked venue READMEs.
+Catalog fill tests live in `src/catalog` and `tests/node_fill`. See the individual venue READMEs for gated live fill tests.

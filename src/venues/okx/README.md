@@ -1,82 +1,65 @@
 # OKX
 
-OKX serves `OKX` instruments, history and live (see the [routing table](../mod.rs)). See [catalog](../../catalog/README.md) for shared fill semantics and [live](../../live/README.md) for startup, routing, recording and recovery.
+OKX handles definitions, history, live data, and execution for `OKX` instruments ([routing table](../mod.rs)). See [Catalog](../../catalog/README.md) for shared fill semantics and [Live](../../live/README.md) for startup, routing, recording, and recovery.
 
 ## History
 
-`fill-catalog` fills swaps and X-Perps through the node with Nautilus' OKX data client, on public endpoints without a key. It fills the strategy's source series and each instrument's funding, over what the catalog lacks, funding before the other series of an instrument. Bars are requested a day at a time. The data engine writes back only the windows the client reports complete; the fill counts a window answered without that report, writes nothing for it, and asks for it again on the next run.
+`fill-catalog` fills perpetual swaps and EEA X-Perps through Nautilus' OKX data client using public endpoints (no API key needed once definitions are stored). It fetches funding rates first, then market series (bars in 1-day windows). Windows not certified complete by the client are left unwritten and retried next run.
 
-### Served series
+### Supported and unsupported series
 
-History serves what Nautilus' OKX data client requests (`venues::serves`, [`okx::serves`](mod.rs)): an instrument's trades (`request_trades`) and its candles (`request_bars`). Candles are `EXTERNAL` bars of the LAST price at a width OKX has a candle of (the widths are in [`okx::serves`](mod.rs)'s error message). The client asks OKX's trade-price candles whatever price a bar type names, so no other price is served. It implements no `request_quotes` and no book request.
+History serves what Nautilus' OKX client implements (`venues::serves`, [`okx::serves`](mod.rs)):
 
-### Refused series
-
-A series OKX does not serve fails a fill before anything connects, naming why, and gets no warmup.
-
-- No rate of an OKX pair can be read, because neither its BID and ASK bars nor its quotes are served. A config listing one in `[trade] conversions` is refused at load (see [strategy](../../strategy/README.md#configuration-and-series)).
-- Dated futures are refused.
+- **Supported**: Trades (`request_trades`) and `EXTERNAL` `LAST` candles at OKX-supported bar widths (listed in `okx::serves`).
+- **Unsupported** (fail fill preflight and skip warmup): Quotes, books, non-`LAST` bar prices, dated futures, and FX conversion pairs in `[trade].conversions` (rejected at config load because neither quotes nor BID/ASK bars exist).
 
 ### Definitions
 
-Definitions are not requested through the node, whose OKX client defines instruments with margins of 0. They are read from OKX's public API, given the account's margins (see [Funding and margins](#funding-and-margins)) and written before the node starts.
-
-Writing a definition the catalog lacks reads the account's leverage for it, so it needs the key and environment of [Account setup](#account-setup). A fill whose definitions are all stored needs no key.
+Definitions are fetched directly from OKX's public API and enriched with account leverage margins (rather than through Nautilus' data client, which sets margins to zero) before the node fill starts. Writing a new definition requires API credentials to read account leverage; refills with existing definitions need no key.
 
 ## Account setup
 
-1. Set `OKX_ENVIRONMENT` to `demo` or `live` and provide `OKX_API_KEY`, `OKX_API_SECRET` and `OKX_API_PASSPHRASE` in the environment or `.env`. Keys are specific to both region and environment. The clients use the EEA region; EEA retail accounts trade X-Perps rather than global USDT swaps. Demo and live can list different contracts, so select an instrument present in the chosen environment rather than assuming the same ID works in both.
-2. Set the account to one-way (net) position mode. Startup refuses long/short mode and does not change the account.
-3. Set each instrument's leverage manually in cross margin before filling its definition, which holds it as the instrument's margin (see [Funding and margins](#funding-and-margins)). Orders use cross margin.
-4. Disable hyphens in client order IDs in the strategy config; OKX refuses them:
+1. Set `OKX_ENVIRONMENT` (`demo` or `live`) and `OKX_API_KEY`, `OKX_API_SECRET`, `OKX_API_PASSPHRASE` in the environment or `.env`. Keys are region- and environment-specific; Helix targets EEA endpoints (EEA retail accounts trade X-Perps rather than global USDT swaps, and demo/live contract lists can differ).
+2. Set the account to **one-way (net)** position mode. Startup rejects hedge/long-short mode without altering account settings.
+3. Configure cross-margin leverage manually per instrument on OKX before filling its catalog definition. All orders submit in cross margin.
+4. Disable hyphens in client order IDs (OKX rejects hyphens):
 
    ```toml
    [base]
    use_hyphens_in_client_order_ids = false
    ```
 
-Live startup reads each instrument's definition from `--catalog` and refuses a missing one. It checks the account's leverage against the definition and refuses a mismatch; it never sets leverage.
+Live startup loads definitions from `--catalog` (failing if missing) and verifies live account leverage matches stored definition margins without modifying leverage.
 
-Temporary, helix-trader#21: the adapter does not read an account's leverage, so helix reads it through OKX's signed `GET /api/v5/account/leverage-info` ([`account.rs`](account.rs)), until Nautilus' OKX client reads it.
+Temporary: Helix reads account leverage directly via signed `GET /api/v5/account/leverage-info` ([`account.rs`](account.rs)) until Nautilus' OKX adapter exposes account leverage (helix-trader#21).
 
 ## Funding and margins
 
-Funding is requested two weeks at a time from OKX's funding history, which keeps about three months (an observation, not a guarantee; UNVERIFIED). Older funding is absent from the catalog. The first update of each request has no preceding interval, so a backtest does not settle it. Check funding depth for the full backtest window; see [backtest](../../backtest/README.md).
-
-Both instrument margin rates are the account's: 1 / the leverage the account trades the instrument at in cross margin when its definition is written, as IC's definitions hold IC's margins. A backtest locks its position's notional times that margin, so an OKX position locks notional / leverage (see [backtest](../../backtest/README.md#leverage-and-venues)). OKX liquidation and tiered maintenance rules are not simulated.
-
-A definition is written once. After changing an instrument's leverage on OKX, fill a fresh catalog, whose definition holds the new margin; `live` refuses an account whose leverage differs from the catalog's.
+- **Funding**: Fetched in 2-week chunks. OKX retains roughly three months of funding history (unverified observation); older periods have no stored funding, and the first update of each request lacks a prior interval and does not settle. Verify funding coverage across your full backtest window ([Backtest funding](../../backtest/README.md#funding)).
+- **Margins**: Both initial and maintenance margin equal `1 / cross_leverage` captured at definition fill time, so backtests lock `notional / leverage` ([Backtest margins](../../backtest/README.md#margins)). OKX liquidation and tiered maintenance rules are not simulated.
+- **Leverage changes**: Because definitions are written once, changing leverage on OKX requires filling a fresh catalog so `live` startup checks pass.
 
 ## Orders
 
-OKX denies a trade with exits: Nautilus' OKX execution client takes no stop order in an order list and does not send a bracket as OKX's attached take profit and stop loss, so the whole bracket is denied before any request (`UNSUPPORTED_ORDER_LIST`, then `ORDER_LIST_DENIED`), until nautilus_trader#5668 is fixed. A trade with a time limit alone, a market entry, is sent.
+OKX currently rejects bracket orders: Nautilus' OKX execution client does not accept stop orders inside order lists or map brackets to OKX attached TP/SL orders (`UNSUPPORTED_ORDER_LIST` / `ORDER_LIST_DENIED`, tracked upstream in nautilus_trader#5668). Time-only strategies using market entries work normally.
 
 ## Warmup and limits
 
-Composite bars warm up from catalog minute candles and then REST candles (see [strategy](../../strategy/README.md#warmup)); live minute candles arrive through WebSocket. The data engine writes the REST candles back to the catalog when the client reports their window complete. Quote-built bars and an instrument's quotes get no warmup (see [Refused series](#refused-series)): the warmup logs a warning and they start at the subscription.
-
-A warmup needing more than 500 pages of minute candles beyond the catalog, roughly 835 hours (100 candles a page, up to 300 on a page less than two hours old), fails its request: the warmup is logged incomplete and keeps the candles fetched.
-
-X-Perp candle behavior has been observed on demo; X-Perp orders have not been verified there.
+- Composite bars warm up from catalog minute candles followed by REST candles (written back when certified complete), then switch to WebSocket candles. Quotes and quote-built bars log a warmup warning and start from live subscriptions.
+- Warmups exceeding 500 REST pages beyond catalog coverage (roughly 835 hours at 100 candles/page, up to 300/page under 2 hours old) log an incomplete warmup while retaining fetched candles.
+- X-Perp candles have been verified on demo; X-Perp live orders have not yet been verified there.
 
 ## Live data
 
-OKX's live data streams an instrument's quotes, its trades and its candles, the bar types its [history](#history) serves, and its book. A live start checks every series the run subscribes to against this set before anything connects, and refuses one it does not stream (see [live](../../live/README.md#startup-and-routing)). Bars built from quotes get no warmup, so they start at the live quotes.
+Live preflight validates subscriptions against quotes, trades, supported `EXTERNAL` `LAST` candles, and L2 books:
 
-### Book
-
-A run subscribes to a book in OKX's format, the one the client takes; any other fails ([`BOOK`](live.rs) holds the format and the channels):
-
-- Deltas are of an L2_MBP book, each a price level, asked no depth. The client takes them as OKX's `books` channel, 400 levels deep.
-- Depth snapshots are five levels a side, OKX's `books5`, the most the client subscribes to.
-
-An `OrderBookDepth` holds the levels OKX sends, at most five a side, where LSE's hold ten. A feature reading depth therefore reads at most five levels a side on OKX, and no feature declares the levels it needs (see [features](../../model/README.md#features-and-data)).
-
-OKX's history serves no book, so a warmup requests none and a backtest replays the book live runs recorded.
+- **Book deltas**: `L2_MBP` via OKX's `books` channel (400 levels, no depth parameter; see `BOOK` in [`live.rs`](live.rs)).
+- **Book depth**: 5 levels per side via OKX's `books5` channel (note that LSE depth provides 10 levels per side, and features do not declare minimum depth).
+- OKX history serves no books, so backtests replay live-recorded books only.
 
 ## Tests
 
-The account-check test in `tests/live/okx_demo.rs` requires `NAUTILUS_OKX_RUN=1` in the shell and reads the demo account without placing orders. Other venue tests may place real orders; inspect their gates and account before running. See the [root README](../../../README.md#tests) for running live modules one per process.
+The demo account-check test in `tests/live/okx_demo.rs` requires `NAUTILUS_OKX_RUN=1` and reads account state without placing orders. Inspect gates before running other venue tests and run one live module per process ([Root tests](../../../README.md#tests)):
 
 ```sh
 NAUTILUS_OKX_RUN=1 cargo test --test live okx_demo:: -- --nocapture
