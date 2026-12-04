@@ -3,10 +3,12 @@
 //! Answers each call with Databento's captured answer for its dataset (`test_data/`), whatever
 //! else the call asks, and records it, but a definition asked of one symbol captured on its own
 //! (`SYMBOLS`), or of one day of it (`DATED`), and one asked from an instant a test names,
-//! answered with none. Nautilus' client
+//! answered with none, and the first definition asks a test names, refused with an HTTP status.
+//! Nautilus' client
 //! answers XNAS.ITCH's three definition records with the last one, in round lots of 100.
 
 use std::{
+    collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{Arc, Mutex},
@@ -149,6 +151,20 @@ impl MockDatabento {
         range: &'static [u8],
         undefined: &'static [&'static str],
     ) -> Self {
+        Self::start_refusing_first(range, undefined, &[])
+    }
+
+    /// Starts a mock as `start_defining_none_on` does, but answering its first definition asks with
+    /// the HTTP statuses of `refusals`, one each, as Databento's gateway answers a request it timed
+    /// out (504).
+    pub(crate) fn start_refusing_first(
+        range: &'static [u8],
+        undefined: &'static [&'static str],
+        refusals: &[u16],
+    ) -> Self {
+        let refusals = Arc::new(Mutex::new(
+            refusals.iter().copied().collect::<VecDeque<_>>(),
+        ));
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let url = format!("http://{}/", listener.local_addr().expect("an address"));
         let calls: Arc<Mutex<Vec<DatabentoCall>>> = Arc::default();
@@ -158,7 +174,8 @@ impl MockDatabento {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let log = Arc::clone(&log);
-                std::thread::spawn(move || serve(stream, &log, range, undefined));
+                let refusals = Arc::clone(&refusals);
+                std::thread::spawn(move || serve(stream, &log, range, undefined, &refusals));
             }
         });
         Self { url, calls }
@@ -178,6 +195,7 @@ fn serve(
     log: &Mutex<Vec<DatabentoCall>>,
     glbx_range: &'static [u8],
     undefined: &[&str],
+    refusals: &Mutex<VecDeque<u16>>,
 ) {
     let mut reader = BufReader::new(stream.try_clone().expect("a stream"));
     let mut writer = stream;
@@ -238,6 +256,22 @@ fn serve(
             && call.param("start") == Some(start)
             && end.is_none_or(|end| call.param("end") == Some(end))
     });
+
+    if path.ends_with("timeseries.get_range")
+        && let Some(status) = refusals.lock().expect("not poisoned").pop_front()
+    {
+        log.lock().expect("not poisoned").push(call);
+        let body = format!("<html><head><title>{status}</title></head></html>");
+        let head = format!(
+            "HTTP/1.1 {status} Refused\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = writer
+            .write_all(head.as_bytes())
+            .and_then(|()| writer.write_all(body.as_bytes()))
+            .and_then(|()| writer.flush());
+        return;
+    }
     let (content_type, answer) = match (dataset, symbol) {
         (Some(_), _) if none && path.ends_with("timeseries.get_range") => {
             ("application/octet-stream", NO_DEFINITIONS)

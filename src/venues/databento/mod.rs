@@ -34,6 +34,7 @@ use nautilus_model::{
     identifiers::{InstrumentId, Symbol, Venue},
     instruments::{Instrument, InstrumentAny, NautilusInstrumentType},
 };
+use nautilus_network::retry::{RetryConfig, RetryManager};
 use nautilus_persistence::{
     backend::parquet::catalog::ParquetDataCatalog,
     catalog::{traits::CatalogReader, types::CatalogInstrumentQuery},
@@ -337,7 +338,8 @@ impl DatabentoHistory {
 
     /// Writes Databento's answer to `request`, a parent symbol's definitions over a whole UTC day,
     /// into `path`, through a partial file renamed once complete, so that an interrupted download
-    /// leaves no file to read as asked.
+    /// leaves no file to read as asked. A `transient` failure is asked again, as Nautilus' adapters
+    /// retry (`RetryManager`).
     async fn download(
         &self,
         dataset: Dataset,
@@ -363,12 +365,30 @@ impl DatabentoHistory {
             )?)
             .path(partial.clone())
             .build();
-        self.downloads
-            .clone()
-            .timeseries()
-            .get_range_to_file(&params)
-            .await
-            .with_context(|| format!("requesting {request} of {dataset}"))?;
+        let params = &params;
+        RetryManager::new(RetryConfig {
+            // Databento's gateway ends a request at its own minute
+            operation_timeout_ms: None,
+            ..RetryConfig::default()
+        })
+        .invocation(
+            "timeseries.get_range_to_file",
+            || {
+                let mut downloads = self.downloads.clone();
+                async move {
+                    downloads
+                        .timeseries()
+                        .get_range_to_file(params)
+                        .await
+                        .map(|_| ())
+                }
+            },
+            transient,
+            |retry| databento::Error::Internal(retry.to_string()),
+        )
+        .execute()
+        .await
+        .with_context(|| format!("requesting {request} of {dataset}"))?;
         std::fs::rename(&partial, path)
             .with_context(|| format!("moving {} to {}", partial.display(), path.display()))
     }
@@ -449,6 +469,17 @@ fn weekday_before(day: Timestamp) -> Timestamp {
         if day.weekday().to_monday_one_offset() <= 5 {
             return day.timestamp();
         }
+    }
+}
+
+/// Whether Databento's client may succeed asking again after `error`: a server's refusal (5xx), such
+/// as its gateway's timeout (504), or a request that timed out or found no connection. A request
+/// is no order, so asking it again sends nothing twice.
+fn transient(error: &databento::Error) -> bool {
+    match error {
+        databento::Error::Api(refusal) => refusal.status_code.is_server_error(),
+        databento::Error::Http(failure) => failure.is_timeout() || failure.is_connect(),
+        _ => false,
     }
 }
 

@@ -49,6 +49,7 @@ Each product's answer for a day is kept in `databento/<dataset>/<parent symbol>/
 - A day Databento defines nothing on, such as a Saturday, is kept as a file with no record, so it is not asked again.
 - A day the dataset ends within is not asked, so it has no file and is asked once complete. A contract first defined in it counts from the next midnight's refresh anyway, whose definitions define it again.
 - A download is written beside its file and renamed once complete, so an interrupted fill leaves no file to read as asked.
+- A download Databento's server refuses (5xx), such as its gateway's timeout (504), or that times out or finds no connection, is asked again a few times with backoff, through Nautilus' `RetryManager`. Any other refusal fails the fill, naming the day.
 
 ## Tests
 
