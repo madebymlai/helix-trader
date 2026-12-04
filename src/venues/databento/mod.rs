@@ -13,7 +13,8 @@
 //! See `README.md`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
 };
 
@@ -217,29 +218,14 @@ impl DatabentoHistory {
                 }
             }
         }
-        let mut stored: BTreeMap<InstrumentId, OptionContract> = BTreeMap::new();
-
-        for instrument in CatalogReader::instruments(
-            catalog,
-            &CatalogInstrumentQuery::new()
-                .with_instrument_type(Some(NautilusInstrumentType::OptionContract)),
-        )
-        .context("reading the option definitions of the catalog")?
-        {
-            if let InstrumentAny::OptionContract(contract) = instrument
-                && stored
-                    .get(&contract.id)
-                    .is_none_or(|known| contract.ts_init < known.ts_init)
-            {
-                stored.insert(contract.id, contract);
-            }
-        }
         let mut definitions = Definitions {
             files,
             loader: datasets()?,
+            read: Vec::new(),
             listings: Listings::default(),
         };
 
+        // First pass: each contract's listings, from its definitions in order of time
         for (venue, products) in venues {
             let (dataset, available_end) = self.available_end(venue).await?;
             let parents: Vec<InstrumentId> = products
@@ -261,8 +247,7 @@ impl DatabentoHistory {
             })
             .await?;
 
-            // Each contract's definitions are read in order of time: a product's days the lookback
-            // asked, from the earliest, then the window's
+            // A product's days the lookback asked, from the earliest, then the window's
             asked.reverse();
             let after = last_weekday_before(start) + DAY;
             let window = days(after, day_of(end.into()) + DAY - NANO);
@@ -273,30 +258,71 @@ impl DatabentoHistory {
                     .copied()
                     .chain(window.iter().map(|&(day, _)| day))
                 {
-                    for contract in self
+                    let contracts = self
                         .read_defined(&mut definitions, dataset, parent, day, available_end)
-                        .await?
-                    {
-                        definitions.listings.read(contract);
+                        .await?;
+
+                    if !contracts.is_empty() {
+                        let file = definitions.read.len();
+                        definitions
+                            .read
+                            .push(definitions.files.of(dataset, parent, day));
+
+                        for contract in &contracts {
+                            definitions.listings.read(contract, file);
+                        }
                     }
                 }
             }
         }
+        let stored = stored_terms(catalog, definitions.listings.contracts())?;
         let first = definitions.listings.first_definitions(&stored)?;
         log::info!(
             "{} option contracts defined earlier than stored before",
             first.len()
         );
 
-        for chunk in first.chunks(10_000) {
+        // Second pass: the definitions to write, from the files that hold them
+        let mut by_file: BTreeMap<usize, BTreeSet<(InstrumentId, UnixNanos)>> = BTreeMap::new();
+        for (id, defined) in first {
+            by_file
+                .entry(defined.file)
+                .or_default()
+                .insert((id, defined.at));
+        }
+        let mut batch = Vec::new();
+
+        for (file, mut wanted) in by_file {
+            let path = &definitions.read[file];
+
+            for instrument in definitions
+                .loader
+                .read_definition_records(path, false, None)
+                .with_context(|| format!("reading {}", path.display()))?
+            {
+                if let InstrumentAny::OptionContract(contract) =
+                    instrument.with_context(|| format!("decoding {}", path.display()))?
+                    && wanted.remove(&(contract.id, contract.ts_init))
+                {
+                    batch.push(InstrumentAny::OptionContract(contract));
+                }
+            }
+            anyhow::ensure!(
+                wanted.is_empty(),
+                "{} no longer holds the definitions read from it: {wanted:?}",
+                path.display()
+            );
+
+            if batch.len() >= WRITE_BATCH {
+                catalog
+                    .write_instruments(std::mem::take(&mut batch))
+                    .context("writing the option definitions")?;
+            }
+        }
+
+        if !batch.is_empty() {
             catalog
-                .write_instruments(
-                    chunk
-                        .iter()
-                        .cloned()
-                        .map(InstrumentAny::OptionContract)
-                        .collect(),
-                )
+                .write_instruments(batch)
                 .context("writing the option definitions")?;
         }
         Ok(())
@@ -524,15 +550,79 @@ impl DefinitionFiles {
 }
 
 /// What a fill reads of the option definitions: the definition files, the loader decoding them,
-/// and each contract's listings read so far.
+/// the files read that define option contracts, and each contract's listings read from them.
 struct Definitions<'a> {
     files: &'a DefinitionFiles,
     loader: DatabentoDataLoader,
+    read: Vec<PathBuf>,
     listings: Listings,
 }
 
+/// The option definitions a fill writes at once (`ParquetDataCatalog::write_instruments`).
+const WRITE_BATCH: usize = 10_000;
+
+/// The contracts the catalog queries for their stored definitions at once.
+const STORED_QUERY: usize = 5_000;
+
+/// Returns the terms and `ts_init` of the earliest stored definition of each of `contracts` the
+/// catalog holds, asking the catalog for a few thousand contracts at a time.
+///
+/// # Errors
+///
+/// Returns an error if the catalog cannot be read.
+fn stored_terms(
+    catalog: &mut ParquetDataCatalog,
+    contracts: impl Iterator<Item = InstrumentId>,
+) -> anyhow::Result<BTreeMap<InstrumentId, (Terms, UnixNanos)>> {
+    let contracts: Vec<String> = contracts.map(|id| id.to_string()).collect();
+    let mut stored: BTreeMap<InstrumentId, (Terms, UnixNanos)> = BTreeMap::new();
+
+    for chunk in contracts.chunks(STORED_QUERY) {
+        for instrument in CatalogReader::instruments(
+            catalog,
+            &CatalogInstrumentQuery::new()
+                .with_instrument_type(Some(NautilusInstrumentType::OptionContract))
+                .with_instrument_ids(Some(chunk.to_vec())),
+        )
+        .context("reading the option definitions of the catalog")?
+        {
+            if let InstrumentAny::OptionContract(contract) = instrument
+                && stored
+                    .get(&contract.id)
+                    .is_none_or(|&(_, at)| contract.ts_init < at)
+            {
+                stored.insert(contract.id, (Terms::of(&contract), contract.ts_init));
+            }
+        }
+    }
+    Ok(stored)
+}
+
+/// A contract's terms: equal for two definitions alike but for their times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Terms(u64);
+
+impl Terms {
+    fn of(contract: &OptionContract) -> Self {
+        let mut untimed = contract.clone();
+        untimed.ts_event = UnixNanos::default();
+        untimed.ts_init = UnixNanos::default();
+        let mut hasher = std::hash::DefaultHasher::new();
+        format!("{untimed:?}").hash(&mut hasher);
+        Self(hasher.finish())
+    }
+}
+
+/// A definition read: its terms, its `ts_init`, and the file it was read from, by index.
+#[derive(Debug, Clone, Copy)]
+struct Defined {
+    terms: Terms,
+    at: UnixNanos,
+    file: usize,
+}
+
 /// The listings of each option contract a fill reads, in order of time (`README.md`, "Relisted
-/// contracts").
+/// contracts"), each kept as its definitions' terms and times alone.
 ///
 /// Nautilus names a contract by its raw symbol, so a listing the exchange ends early and the
 /// relisting of its symbol as a new instrument, under other terms, are one contract. Databento ends
@@ -540,21 +630,27 @@ struct Definitions<'a> {
 /// definition of its latest listing: a definition alike but for its times defines it again, and
 /// one with other terms while its listing is not ended changes nothing.
 #[derive(Debug, Default)]
-pub(crate) struct Listings(BTreeMap<InstrumentId, Listing>);
+struct Listings(BTreeMap<InstrumentId, Listing>);
 
 #[derive(Debug)]
 struct Listing {
     /// The first definition of the latest listing.
-    first: OptionContract,
+    first: Defined,
     /// When Databento ended that listing, if it did.
     ended_at: Option<UnixNanos>,
-    /// The first definition of a listing ended before the latest one, if any.
-    ended: Option<OptionContract>,
+    /// The terms of a listing ended before the latest one, if any.
+    ended: Option<Terms>,
 }
 
 impl Listings {
-    /// Reads `contract`'s definition, later than every one read of it before.
-    pub(crate) fn read(&mut self, contract: OptionContract) {
+    /// Reads `contract`'s definition from the file read at index `file`, later than every one
+    /// read of it before.
+    fn read(&mut self, contract: &OptionContract, file: usize) {
+        let defined = Defined {
+            terms: Terms::of(contract),
+            at: contract.ts_init,
+            file,
+        };
         let ended = contract.expiration_ns <= contract.ts_init;
 
         match self.0.get_mut(&contract.id) {
@@ -563,7 +659,7 @@ impl Listings {
                 self.0.insert(
                     contract.id,
                     Listing {
-                        first: contract,
+                        first: defined,
                         ended_at: None,
                         ended: None,
                     },
@@ -572,79 +668,68 @@ impl Listings {
             Some(listing) if ended => {
                 listing.ended_at.get_or_insert(contract.ts_init);
             }
-            Some(listing) if alike(&listing.first, &contract) => {}
+            Some(listing) if listing.first.terms == defined.terms => {}
             Some(listing) if listing.ended_at.is_some() => {
-                let ended = std::mem::replace(&mut listing.first, contract);
-                listing.ended = Some(ended);
+                listing.ended = Some(listing.first.terms);
+                listing.first = defined;
                 listing.ended_at = None;
             }
             Some(listing) => {
                 log::warn!(
                     "{}: kept as first defined at {}, though defined at {} with other terms",
                     contract.id,
-                    listing.first.ts_init,
+                    listing.first.at,
                     contract.ts_init
                 );
             }
         }
     }
 
-    /// Returns the definitions to write beside `stored`, each contract's earliest stored
-    /// definition: the first definition of each contract read, unless one stored is alike as
-    /// early, or stored is a relisting later than the listing read ended.
+    /// The contracts read.
+    fn contracts(&self) -> impl Iterator<Item = InstrumentId> + '_ {
+        self.0.keys().copied()
+    }
+
+    /// Returns the definitions to write beside `stored`, the terms and `ts_init` of each
+    /// contract's earliest stored definition: the first definition of each contract read, unless
+    /// one stored is alike as early, or stored is a relisting later than the listing read ended.
     ///
     /// # Errors
     ///
     /// Returns an error if a contract stored as a listing that the definitions read show ended and
     /// relisted, as Nautilus' catalog cannot delete a definition.
-    pub(crate) fn first_definitions(
+    fn first_definitions(
         self,
-        stored: &BTreeMap<InstrumentId, OptionContract>,
-    ) -> anyhow::Result<Vec<OptionContract>> {
+        stored: &BTreeMap<InstrumentId, (Terms, UnixNanos)>,
+    ) -> anyhow::Result<Vec<(InstrumentId, Defined)>> {
         let mut first = Vec::new();
 
         for (id, listing) in self.0 {
-            let Some(known) = stored.get(&id) else {
-                first.push(listing.first);
+            let Some(&(terms, at)) = stored.get(&id) else {
+                first.push((id, listing.first));
                 continue;
             };
 
-            if alike(known, &listing.first) {
-                if listing.first.ts_init < known.ts_init {
-                    first.push(listing.first);
+            if terms == listing.first.terms {
+                if listing.first.at < at {
+                    first.push((id, listing.first));
                 }
-            } else if listing
-                .ended
-                .as_ref()
-                .is_some_and(|ended| alike(known, ended))
-            {
+            } else if listing.ended == Some(terms) {
                 anyhow::bail!(
                     "{id} is stored as a listing CME ended and relisted at {}: Nautilus' catalog \
                      cannot delete its definition, so remove the contract's directory under the \
                      catalog's option_contract/ and fill again",
-                    listing.first.ts_init
+                    listing.first.at
                 );
-            } else if listing
-                .ended_at
-                .is_none_or(|ended_at| known.ts_init < ended_at)
-            {
+            } else if listing.ended_at.is_none_or(|ended_at| at < ended_at) {
                 log::warn!(
-                    "{id}: kept as stored at {}, though defined at {} with other terms",
-                    known.ts_init,
-                    listing.first.ts_init
+                    "{id}: kept as stored at {at}, though defined at {} with other terms",
+                    listing.first.at
                 );
             }
         }
         Ok(first)
     }
-}
-
-/// Whether `a` and `b` define a contract alike but for their times.
-fn alike(a: &OptionContract, b: &OptionContract) -> bool {
-    let mut b = b.clone();
-    b.ts_event = a.ts_event;
-    b.ts_init = a.ts_init;
-    format!("{a:?}") == format!("{b:?}")
 }
 
 const DAY: SignedDuration = SignedDuration::from_hours(24);
@@ -1067,18 +1152,23 @@ mod tests {
         read: impl IntoIterator<Item = OptionContract>,
         stored: &[OptionContract],
     ) -> anyhow::Result<Vec<(String, Timestamp)>> {
+        let read: Vec<OptionContract> = read.into_iter().collect();
         let mut listings = Listings::default();
-        for contract in read {
-            listings.read(contract);
+        for contract in &read {
+            listings.read(contract, 0);
         }
         let stored = stored
             .iter()
-            .map(|contract| (contract.id, contract.clone()))
+            .map(|contract| (contract.id, (Terms::of(contract), contract.ts_init)))
             .collect();
         Ok(listings
             .first_definitions(&stored)?
             .into_iter()
-            .map(|contract| {
+            .map(|(id, defined)| {
+                let contract = read
+                    .iter()
+                    .find(|contract| contract.id == id && contract.ts_init == defined.at)
+                    .unwrap();
                 (
                     contract.underlying.to_string(),
                     Timestamp::from(contract.ts_init),
