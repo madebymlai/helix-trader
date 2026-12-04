@@ -25,11 +25,11 @@ Backtest and live IDs must be chosen deliberately: Databento's default venue dif
 
 ## Option definitions
 
-An option series' products are defined before the node runs (`DatabentoHistory::write_option_definitions`). Each product is asked of Databento's historical API by its parent symbol (`OG.OPT` of `GLBX.MDP3`, `SPXW.OPT` of `OPRA.PILLAR`, Nautilus' `DatabentoHistoricalClient::get_range_instruments`), a UTC day at a time, from the last weekday before the window on which Databento defines contracts (`definitions_from`) to the end of the window's last day, within the dataset's end. Nautilus decodes each contract of the answer under its own ID (`OG3Z26 C3700.GLBX`).
+An option series' products are defined before the node runs (`DatabentoHistory::write_option_definitions`). Nautilus' Databento client cannot answer an instrument request of a parent symbol with its contracts: `request_instrument` keeps only the instrument whose ID is the one asked (nautilus_trader's `crates/adapters/databento/src/data.rs`, `requested_instrument`), and `request_instruments` asks every symbol of the dataset. So the fill loads them as Nautilus' Databento guide loads history ("Loading DBN data"): Databento's client writes each answer into a DBN file, and Nautilus' `DatabentoDataLoader` decodes it.
+
+Each product is asked by its parent symbol (`OG.OPT` of `GLBX.MDP3`, `SPXW.OPT` of `OPRA.PILLAR`), a UTC day at a time, from the last weekday before the window on which Databento defines contracts (`definitions_from`) to the end of the window's last day, within the dataset's end. Nautilus decodes each contract of the answer under its own ID (`OG3Z26 C3700.GLBX`).
 
 The catalog gets each option contract's first definition in that span, with user-defined spreads left out, unless it already holds one as early. An earlier definition is written beside the stored ones, because Nautilus' catalog keys a contract's definitions by `ts_init` and the set counts the contract from its earliest ([option series](../../option_series/README.md#replay)). The node fill then answers each contract's definition from the catalog.
-
-Temporary, helix-trader#93: Nautilus' Databento client asks Databento by a parent symbol in `request_instrument`, then keeps only the instruments whose ID is the one asked, none of a parent's, failing the request with `Instrument not found` (nautilus_trader's `crates/adapters/databento/src/data.rs`, `requested_instrument`).
 
 ### Session-day lookback
 
@@ -41,14 +41,14 @@ The window's own days would define a contract listed before the window too late:
 - A venue's products are judged together, since one product may have nothing listed on a session's day.
 - The lookback is at most `WEEKDAYS_BEFORE` weekdays, a week, longer than the four weekdays US exchanges once stayed closed in a row. With no definition on any of them, no product of the venue had a contract listed that the window could miss. The fill goes on to the window's days, and the set holds none until one is defined.
 
-### Refill record
+### Definition files
 
-The catalog's definitions are the record of the days asked, so a refill asks only the days not asked before.
+Each product's answer for a day is kept in `databento/<dataset>/<parent symbol>/<date>.definition.dbn.zst` under the catalog's directory (`DefinitionFiles`), as Nautilus' tutorials keep a downloaded DBN file and read it again. The files are the record of the days asked, so a refill asks only the days it has no file of.
 
-- A product is not asked again for a whole UTC day the catalog holds a definition of its contracts stamped in.
-- A day Databento defines contracts on, none earlier than stored, gets one more definition, the first of its answer, stamped that day. It changes no set, which counts a contract from its earliest, and Nautilus' own parent request would store every day's alike.
-- A day the dataset ends within is not asked, so it leaves no record and is asked once complete. A contract first defined in it counts from the next midnight's refresh anyway, whose definitions define it again.
-- A day Databento defines nothing on writes nothing and is asked again, at no cost, since Databento charges per record.
+- A day's file is read on every fill whose span holds the day, and asked of Databento only when absent. Delete it to ask the day again.
+- A day Databento defines nothing on, such as a Saturday, is kept as a file with no record, so it is not asked again.
+- A day the dataset ends within is not asked, so it has no file and is asked once complete. A contract first defined in it counts from the next midnight's refresh anyway, whose definitions define it again.
+- A download is written beside its file and renamed once complete, so an interrupted fill leaves no file to read as asked.
 
 ## Tests
 

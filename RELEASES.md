@@ -10,6 +10,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed option fills asking Databento again for days with no definitions: each product's day is kept as a DBN file in the catalog's `databento/`
 - Fixed Ridge meta exploding expected R when an out-of-fold primary draws a tiny slope, and dropped rounding-noise-only columns in Ridge and calibration
 
 ### Documentation Updates
