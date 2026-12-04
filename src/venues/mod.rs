@@ -58,7 +58,11 @@ use nautilus_model::{
 use nautilus_okx::factories::OKXDataClientFactory;
 use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 
-use self::{databento::DatabentoHistory, ib::IbHistory, okx::OkxHistory};
+use self::{
+    databento::{DatabentoHistory, DefinitionFiles},
+    ib::IbHistory,
+    okx::OkxHistory,
+};
 use crate::{
     catalog::{NodeClient, NodeFill, missing},
     live::node::{Clients, ExecClient},
@@ -928,8 +932,16 @@ pub async fn fill_history(
     // series contract by contract over its slices in the set.
     let mut slices = requirements.slices(start, end);
     if !requirements.options.is_empty() {
-        slices
-            .extend(option_slices(&mut catalog, requirements, (start, end), &databento()?).await?);
+        slices.extend(
+            option_slices(
+                &mut catalog,
+                &DefinitionFiles::of_catalog(catalog_dir),
+                requirements,
+                (start, end),
+                &databento()?,
+            )
+            .await?,
+        );
     }
     let ib_slices = of_source(&slices, HistorySource::Ib);
     ib::check_held(
@@ -1147,8 +1159,8 @@ impl LiveRoutes {
 }
 
 /// Returns the slices of the contracts of each option series of `requirements` over `[start,
-/// end]`, after writing their products' definitions into `catalog`, from the last session before
-/// the window (`DatabentoHistory::write_option_definitions`).
+/// end]`, after writing their products' definitions into `catalog` from Databento's DBN files of
+/// `files`, from the last session before the window (`DatabentoHistory::write_option_definitions`).
 ///
 /// # Errors
 ///
@@ -1157,12 +1169,13 @@ impl LiveRoutes {
 /// (`DataRequirements::option_slices`).
 pub(crate) async fn option_slices(
     catalog: &mut ParquetDataCatalog,
+    files: &DefinitionFiles,
     requirements: &DataRequirements,
     (start, end): (Timestamp, Timestamp),
     databento: &DatabentoHistory,
 ) -> anyhow::Result<Vec<SeriesSlice>> {
     databento
-        .write_option_definitions(catalog, &requirements.options, start, end)
+        .write_option_definitions(catalog, files, &requirements.options, start, end)
         .await?;
     requirements.option_slices(catalog, start, end)
 }

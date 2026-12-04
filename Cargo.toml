@@ -313,6 +313,11 @@ bon.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 # The cTrader Open API adapter, which the IC Markets and Pepperstone venues wire in.
 ctrader.workspace = true
+# Databento's client, which writes an option product's definitions into the DBN
+# files Nautilus' loader reads, the version Nautilus' Databento adapter takes.
+databento = { version = "0.65.0", default-features = false, features = [
+  "historical",
+] }
 dotenvy = "0.15"
 ibapi = "=5.0.0"
 jiff.workspace = true

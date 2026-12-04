@@ -8,29 +8,33 @@
 //!
 //! This module does what Nautilus' client does not: it asks each definition only up to the end of
 //! its dataset, because Databento refuses a request past that end, and it writes the definitions of
-//! an option product, which Nautilus' client does not answer
-//! (`DatabentoHistory::write_option_definitions`). See `README.md`.
+//! an option product, which Nautilus' client does not answer, from the DBN files Databento's client
+//! writes, as Nautilus' Databento guide loads history (`DatabentoHistory::write_option_definitions`).
+//! See `README.md`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
 };
 
 use anyhow::Context;
+use databento::{HistoricalClient, dbn::Schema, historical::timeseries::GetRangeToFileParams};
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_databento::{
-    common::Credential,
+    common::{Credential, get_date_time_range},
     data::DatabentoDataClientConfig,
     factories::DatabentoDataClientFactory,
-    historical::{DatabentoHistoricalClient, DatasetRange, RangeQueryParams},
+    historical::{DatabentoHistoricalClient, DatasetRange},
     loader::DatabentoDataLoader,
+    symbology::infer_symbology_type,
     types::Dataset,
 };
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol, Venue},
     instruments::{Instrument, InstrumentAny, NautilusInstrumentType},
 };
+use nautilus_network::retry::{RetryConfig, RetryManager};
 use nautilus_persistence::{
     backend::parquet::catalog::ParquetDataCatalog,
     catalog::{traits::CatalogReader, types::CatalogInstrumentQuery},
@@ -55,6 +59,9 @@ const PUBLISHERS: &str = concat!(
 #[derive(Debug)]
 pub struct DatabentoHistory {
     metadata: DatabentoHistoricalClient,
+    /// Databento's own client, which writes an option product's definitions into DBN files
+    /// (`DefinitionFiles`), as Nautilus' Databento guide downloads history.
+    downloads: HistoricalClient,
     datasets: DatabentoDataLoader,
     config: DatabentoDataClientConfig,
 }
@@ -74,8 +81,13 @@ impl DatabentoHistory {
             false,
         )
         .context("building Databento's client")?;
+        let downloads = HistoricalClient::builder()
+            .key(api_key)
+            .and_then(|builder| builder.build())
+            .context("building Databento's client")?;
         Ok(Self {
             metadata,
+            downloads,
             datasets: datasets()?,
             config: config(api_key),
         })
@@ -90,10 +102,15 @@ impl DatabentoHistory {
             false,
             base_url,
         )?;
+        let downloads = HistoricalClient::builder()
+            .base_url(base_url.parse()?)
+            .key(api_key)?
+            .build()?;
         let mut config = config(api_key);
         config.historical_base_url = Some(base_url.to_owned());
         Ok(Self {
             metadata,
+            downloads,
             datasets: datasets()?,
             config,
         })
@@ -173,21 +190,19 @@ impl DatabentoHistory {
     /// catalog holds one as early. A product's other instruments, such as its user-defined spreads,
     /// are not written.
     ///
-    /// Each product is asked by its parent symbol (`OG.OPT`, `SPXW.OPT`) a UTC day at a time,
-    /// within its dataset's end (`within`). A day is asked once, and not again while the catalog
-    /// holds a definition of the product stamped in it, so a day that defines contracts but none
-    /// earlier than stored writes its first as that record. `README.md` says why.
-    ///
-    /// Temporary until Nautilus' Databento client answers an instrument request of a parent
-    /// symbol with its contracts, helix-trader#93: it keeps only the instrument whose id is asked
-    /// (`requested_instrument`).
+    /// Each product is asked by its parent symbol (`OG.OPT`, `SPXW.OPT`) a UTC day at a time, within
+    /// its dataset's end (`within`), as Nautilus' Databento guide loads history: Databento's client
+    /// writes each day's answer into a DBN file of `files`, and Nautilus' `DatabentoDataLoader`
+    /// decodes it. A day whose file exists is not asked again. `README.md` says why.
     ///
     /// # Errors
     ///
-    /// Returns an error if a request fails, or the catalog cannot be read or written.
+    /// Returns an error if a request fails, a file cannot be written or decoded, or the catalog
+    /// cannot be read or written.
     pub async fn write_option_definitions(
         &self,
         catalog: &mut ParquetDataCatalog,
+        files: &DefinitionFiles,
         options: &[OptionSeries],
         start: Timestamp,
         end: Timestamp,
@@ -203,7 +218,6 @@ impl DatabentoHistory {
             }
         }
         let mut earliest: BTreeMap<InstrumentId, UnixNanos> = BTreeMap::new();
-        let mut stamped = BTreeSet::new();
 
         for stored in CatalogReader::instruments(
             catalog,
@@ -214,20 +228,12 @@ impl DatabentoHistory {
         {
             let known = earliest.entry(stored.id()).or_insert(stored.ts_init());
             *known = (*known).min(stored.ts_init());
-            if let InstrumentAny::OptionContract(contract) = &stored
-                && let Some(product) = super::option_product(contract)
-            {
-                stamped.insert((
-                    parent_of(product, contract.id.venue),
-                    day_of(stored.ts_init()),
-                ));
-            }
         }
         let mut definitions = Definitions {
             catalog,
+            files,
+            loader: datasets()?,
             earliest,
-            stamped,
-            asked: Vec::new(),
         };
 
         for (venue, products) in venues {
@@ -240,32 +246,18 @@ impl DatabentoHistory {
                 let mut defined = false;
 
                 for &parent in &parents {
-                    let to = day + SignedDuration::from_hours(24) - SignedDuration::from_nanos(1);
-                    let request = within(
-                        FillRequest {
-                            data: FillData::Instrument(parent),
-                            from: day,
-                            to,
-                        },
-                        available_end,
-                    );
                     defined |= self
-                        .write_defined(&mut definitions, dataset, request)
+                        .write_defined(&mut definitions, dataset, parent, day, available_end)
                         .await?;
                 }
                 Ok(defined)
             })
             .await?;
-            let after = last_weekday_before(start) + SignedDuration::from_hours(24);
+            let after = last_weekday_before(start) + DAY;
 
             for &parent in &parents {
-                for (from, to) in days(after, day_of(end.into()) + DAY - NANO) {
-                    let request = FillRequest {
-                        data: FillData::Instrument(parent),
-                        from,
-                        to,
-                    };
-                    self.write_defined(&mut definitions, dataset, within(request, available_end))
+                for (day, _) in days(after, day_of(end.into()) + DAY - NANO) {
+                    self.write_defined(&mut definitions, dataset, parent, day, available_end)
                         .await?;
                 }
             }
@@ -273,51 +265,50 @@ impl DatabentoHistory {
         Ok(())
     }
 
-    /// Writes the option contracts Databento defines in `dataset` over `request`, a parent
-    /// symbol's, that are defined earlier than every one the catalog holds of them, and returns
-    /// whether it defined any option contract. A request asked before is answered as it was, and
-    /// one short of a whole UTC day, cut by the dataset's end, is not asked, as if it defined none.
+    /// Writes the option contracts `parent` defines in `dataset` over the UTC day from `day`, a
+    /// midnight, that are defined earlier than every one the catalog holds of them, and returns
+    /// whether it defines any option contract. The day is read from its file, asked of Databento
+    /// first if there is none. A day cut short by `available_end` is not asked, as if it defined
+    /// none.
     async fn write_defined(
         &self,
         definitions: &mut Definitions<'_>,
         dataset: Dataset,
-        request: FillRequest,
+        parent: InstrumentId,
+        day: Timestamp,
+        available_end: Timestamp,
     ) -> anyhow::Result<bool> {
-        if let Some(&(_, defined)) = definitions.asked.iter().find(|(of, _)| *of == request) {
-            return Ok(defined);
-        }
-        let parent = request.data.instrument_id();
+        let request = within(
+            FillRequest {
+                data: FillData::Instrument(parent),
+                from: day,
+                to: day + DAY - NANO,
+            },
+            available_end,
+        );
 
-        // A day cut short by the dataset's end is asked once whole: written now, its definitions
-        // would mark it, and a contract first defined in it counts from the next midnight anyway.
+        // A day cut short by the dataset's end is asked once whole: its file would hold it cut, and
+        // a contract first defined in it counts from the next midnight anyway.
         if request.to.duration_since(request.from) != DAY - NANO {
-            definitions.asked.push((request, false));
             return Ok(false);
         }
+        let path = definitions.files.of(dataset, parent, day);
 
-        if definitions.stamped.contains(&(parent, request.from)) {
-            definitions.asked.push((request, true));
-            return Ok(true);
+        if !path.exists() {
+            self.download(dataset, &request, &path).await?;
         }
-        let answered = self
-            .metadata
-            .get_range_instruments(RangeQueryParams {
-                dataset: dataset.to_string(),
-                symbols: vec![parent.symbol.to_string()],
-                start: request.from.into(),
-                // Databento's end is exclusive
-                end: Some((request.to + SignedDuration::from_nanos(1)).into()),
-                limit: None,
-                price_precision: None,
-            })
-            .await
-            .with_context(|| format!("requesting {request} of {dataset}"))?;
-        let mut first = None;
+        let mut defined = false;
         let mut earlier: BTreeMap<InstrumentId, InstrumentAny> = BTreeMap::new();
 
-        for instrument in answered {
+        for instrument in definitions
+            .loader
+            .read_definition_records(&path, false, None)
+            .with_context(|| format!("reading {}", path.display()))?
+        {
+            let instrument = instrument.with_context(|| format!("decoding {}", path.display()))?;
+
             if let InstrumentAny::OptionContract(_) = instrument {
-                first.get_or_insert_with(|| instrument.clone());
+                defined = true;
 
                 if definitions
                     .earliest
@@ -331,24 +322,75 @@ impl DatabentoHistory {
                 }
             }
         }
-        let defined = first.is_some();
-
-        // A day defining nothing new is marked by one of its definitions, read as asked
-        if earlier.is_empty()
-            && let Some(first) = first
-        {
-            earlier.insert(first.id(), first);
-        }
         log::info!(
             "{request}: {} contracts defined earlier than stored before",
             earlier.len()
         );
-        definitions
-            .catalog
-            .write_instruments(earlier.into_values().collect())
-            .with_context(|| format!("writing the contracts of {request}"))?;
-        definitions.asked.push((request, defined));
+
+        if !earlier.is_empty() {
+            definitions
+                .catalog
+                .write_instruments(earlier.into_values().collect())
+                .with_context(|| format!("writing the contracts of {request}"))?;
+        }
         Ok(defined)
+    }
+
+    /// Writes Databento's answer to `request`, a parent symbol's definitions over a whole UTC day,
+    /// into `path`, through a partial file renamed once complete, so that an interrupted download
+    /// leaves no file to read as asked. A `transient` failure is asked again, as Nautilus' adapters
+    /// retry (`RetryManager`).
+    async fn download(
+        &self,
+        dataset: Dataset,
+        request: &FillRequest,
+        path: &Path,
+    ) -> anyhow::Result<()> {
+        let directory = path
+            .parent()
+            .expect("a definition file sits in its product's directory");
+        std::fs::create_dir_all(directory)
+            .with_context(|| format!("creating {}", directory.display()))?;
+        let partial = path.with_extension("zst.partial");
+        let symbol = request.data.instrument_id().symbol;
+        let params = GetRangeToFileParams::builder()
+            .dataset(dataset)
+            .symbols(vec![symbol.as_str()])
+            .stype_in(infer_symbology_type(symbol.as_str()))
+            .schema(Schema::Definition)
+            // Databento's end is exclusive
+            .date_time_range(get_date_time_range(
+                request.from.into(),
+                (request.to + NANO).into(),
+            )?)
+            .path(partial.clone())
+            .build();
+        let params = &params;
+        RetryManager::new(RetryConfig {
+            // Databento's gateway ends a request at its own minute
+            operation_timeout_ms: None,
+            ..RetryConfig::default()
+        })
+        .invocation(
+            "timeseries.get_range_to_file",
+            || {
+                let mut downloads = self.downloads.clone();
+                async move {
+                    downloads
+                        .timeseries()
+                        .get_range_to_file(params)
+                        .await
+                        .map(|_| ())
+                }
+            },
+            transient,
+            |retry| databento::Error::Internal(retry.to_string()),
+        )
+        .execute()
+        .await
+        .with_context(|| format!("requesting {request} of {dataset}"))?;
+        std::fs::rename(&partial, path)
+            .with_context(|| format!("moving {} to {}", partial.display(), path.display()))
     }
 
     /// Returns the node's data client.
@@ -430,14 +472,50 @@ fn weekday_before(day: Timestamp) -> Timestamp {
     }
 }
 
-/// What a fill has written of the option definitions: the catalog, the earliest `ts_init` each
-/// contract is defined at in it, and each request asked with whether it defined any contract.
+/// Whether Databento's client may succeed asking again after `error`: a server's refusal (5xx), such
+/// as its gateway's timeout (504), or a request that timed out or found no connection. A request
+/// is no order, so asking it again sends nothing twice.
+fn transient(error: &databento::Error) -> bool {
+    match error {
+        databento::Error::Api(refusal) => refusal.status_code.is_server_error(),
+        databento::Error::Http(failure) => failure.is_timeout() || failure.is_connect(),
+        _ => false,
+    }
+}
+
+/// The DBN files of option products' definitions, one per product and UTC day, that Databento's
+/// client writes and Nautilus' `DatabentoDataLoader` reads, under `databento/` in a catalog's
+/// directory. A day's file is the record that the day was asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionFiles(PathBuf);
+
+impl DefinitionFiles {
+    /// The definition files of the catalog in `catalog_dir`.
+    #[must_use]
+    pub fn of_catalog(catalog_dir: &Path) -> Self {
+        Self(catalog_dir.join("databento"))
+    }
+
+    /// The file of `parent`'s definitions in `dataset` over the UTC day from `day`, a midnight:
+    /// `<dataset>/<parent symbol>/<date>.definition.dbn.zst`.
+    fn of(&self, dataset: Dataset, parent: InstrumentId, day: Timestamp) -> PathBuf {
+        self.0
+            .join(dataset.as_str())
+            .join(parent.symbol.as_str())
+            .join(format!(
+                "{}.definition.dbn.zst",
+                day.to_zoned(TimeZone::UTC).date()
+            ))
+    }
+}
+
+/// What a fill reads and writes of the option definitions: the catalog, the definition files, the
+/// loader decoding them, and the earliest `ts_init` each contract is defined at in the catalog.
 struct Definitions<'a> {
     catalog: &'a mut ParquetDataCatalog,
+    files: &'a DefinitionFiles,
+    loader: DatabentoDataLoader,
     earliest: BTreeMap<InstrumentId, UnixNanos>,
-    /// Each product's parent and UTC day the catalog holds a definition stamped in.
-    stamped: BTreeSet<(InstrumentId, Timestamp)>,
-    asked: Vec<(FillRequest, bool)>,
 }
 
 const DAY: SignedDuration = SignedDuration::from_hours(24);
