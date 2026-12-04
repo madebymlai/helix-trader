@@ -32,7 +32,7 @@ use nautilus_databento::{
 };
 use nautilus_model::{
     identifiers::{InstrumentId, Symbol, Venue},
-    instruments::{Instrument, InstrumentAny, NautilusInstrumentType},
+    instruments::{InstrumentAny, NautilusInstrumentType, OptionContract},
 };
 use nautilus_network::retry::{RetryConfig, RetryManager};
 use nautilus_persistence::{
@@ -217,23 +217,27 @@ impl DatabentoHistory {
                 }
             }
         }
-        let mut earliest: BTreeMap<InstrumentId, UnixNanos> = BTreeMap::new();
+        let mut stored: BTreeMap<InstrumentId, OptionContract> = BTreeMap::new();
 
-        for stored in CatalogReader::instruments(
+        for instrument in CatalogReader::instruments(
             catalog,
             &CatalogInstrumentQuery::new()
                 .with_instrument_type(Some(NautilusInstrumentType::OptionContract)),
         )
         .context("reading the option definitions of the catalog")?
         {
-            let known = earliest.entry(stored.id()).or_insert(stored.ts_init());
-            *known = (*known).min(stored.ts_init());
+            if let InstrumentAny::OptionContract(contract) = instrument
+                && stored
+                    .get(&contract.id)
+                    .is_none_or(|known| contract.ts_init < known.ts_init)
+            {
+                stored.insert(contract.id, contract);
+            }
         }
         let mut definitions = Definitions {
-            catalog,
             files,
             loader: datasets()?,
-            earliest,
+            listings: Listings::default(),
         };
 
         for (venue, products) in venues {
@@ -242,42 +246,74 @@ impl DatabentoHistory {
                 .iter()
                 .map(|&product| parent_of(product, venue))
                 .collect();
+            let mut asked = Vec::new();
             definitions_from(start, venue, &products, async |day| {
+                asked.push(day);
                 let mut defined = false;
 
                 for &parent in &parents {
-                    defined |= self
-                        .write_defined(&mut definitions, dataset, parent, day, available_end)
-                        .await?;
+                    defined |= !self
+                        .read_defined(&mut definitions, dataset, parent, day, available_end)
+                        .await?
+                        .is_empty();
                 }
                 Ok(defined)
             })
             .await?;
+
+            // Each contract's definitions are read in order of time: a product's days the lookback
+            // asked, from the earliest, then the window's
+            asked.reverse();
             let after = last_weekday_before(start) + DAY;
+            let window = days(after, day_of(end.into()) + DAY - NANO);
 
             for &parent in &parents {
-                for (day, _) in days(after, day_of(end.into()) + DAY - NANO) {
-                    self.write_defined(&mut definitions, dataset, parent, day, available_end)
-                        .await?;
+                for day in asked
+                    .iter()
+                    .copied()
+                    .chain(window.iter().map(|&(day, _)| day))
+                {
+                    for contract in self
+                        .read_defined(&mut definitions, dataset, parent, day, available_end)
+                        .await?
+                    {
+                        definitions.listings.read(contract);
+                    }
                 }
             }
+        }
+        let first = definitions.listings.first_definitions(&stored)?;
+        log::info!(
+            "{} option contracts defined earlier than stored before",
+            first.len()
+        );
+
+        for chunk in first.chunks(10_000) {
+            catalog
+                .write_instruments(
+                    chunk
+                        .iter()
+                        .cloned()
+                        .map(InstrumentAny::OptionContract)
+                        .collect(),
+                )
+                .context("writing the option definitions")?;
         }
         Ok(())
     }
 
-    /// Writes the option contracts `parent` defines in `dataset` over the UTC day from `day`, a
-    /// midnight, that are defined earlier than every one the catalog holds of them, and returns
-    /// whether it defines any option contract. The day is read from its file, asked of Databento
-    /// first if there is none. A day cut short by `available_end` is not asked, as if it defined
-    /// none.
-    async fn write_defined(
+    /// Returns the option contracts `parent` defines in `dataset` over the UTC day from `day`, a
+    /// midnight, in the order Databento sent them. The day is read from its file, asked of
+    /// Databento first if there is none. A day cut short by `available_end` is not asked, as if
+    /// it defined none.
+    async fn read_defined(
         &self,
         definitions: &mut Definitions<'_>,
         dataset: Dataset,
         parent: InstrumentId,
         day: Timestamp,
         available_end: Timestamp,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Vec<OptionContract>> {
         let request = within(
             FillRequest {
                 data: FillData::Instrument(parent),
@@ -290,50 +326,28 @@ impl DatabentoHistory {
         // A day cut short by the dataset's end is asked once whole: its file would hold it cut, and
         // a contract first defined in it counts from the next midnight anyway.
         if request.to.duration_since(request.from) != DAY - NANO {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         let path = definitions.files.of(dataset, parent, day);
 
         if !path.exists() {
             self.download(dataset, &request, &path).await?;
         }
-        let mut defined = false;
-        let mut earlier: BTreeMap<InstrumentId, InstrumentAny> = BTreeMap::new();
+        let mut contracts = Vec::new();
 
         for instrument in definitions
             .loader
             .read_definition_records(&path, false, None)
             .with_context(|| format!("reading {}", path.display()))?
         {
-            let instrument = instrument.with_context(|| format!("decoding {}", path.display()))?;
-
-            if let InstrumentAny::OptionContract(_) = instrument {
-                defined = true;
-
-                if definitions
-                    .earliest
-                    .get(&instrument.id())
-                    .is_none_or(|&known| instrument.ts_init() < known)
-                {
-                    definitions
-                        .earliest
-                        .insert(instrument.id(), instrument.ts_init());
-                    earlier.insert(instrument.id(), instrument);
-                }
+            if let InstrumentAny::OptionContract(contract) =
+                instrument.with_context(|| format!("decoding {}", path.display()))?
+            {
+                contracts.push(contract);
             }
         }
-        log::info!(
-            "{request}: {} contracts defined earlier than stored before",
-            earlier.len()
-        );
-
-        if !earlier.is_empty() {
-            definitions
-                .catalog
-                .write_instruments(earlier.into_values().collect())
-                .with_context(|| format!("writing the contracts of {request}"))?;
-        }
-        Ok(defined)
+        log::info!("{request}: {} option definitions", contracts.len());
+        Ok(contracts)
     }
 
     /// Writes Databento's answer to `request`, a parent symbol's definitions over a whole UTC day,
@@ -509,13 +523,128 @@ impl DefinitionFiles {
     }
 }
 
-/// What a fill reads and writes of the option definitions: the catalog, the definition files, the
-/// loader decoding them, and the earliest `ts_init` each contract is defined at in the catalog.
+/// What a fill reads of the option definitions: the definition files, the loader decoding them,
+/// and each contract's listings read so far.
 struct Definitions<'a> {
-    catalog: &'a mut ParquetDataCatalog,
     files: &'a DefinitionFiles,
     loader: DatabentoDataLoader,
-    earliest: BTreeMap<InstrumentId, UnixNanos>,
+    listings: Listings,
+}
+
+/// The listings of each option contract a fill reads, in order of time (`README.md`, "Relisted
+/// contracts").
+///
+/// Nautilus names a contract by its raw symbol, so a listing the exchange ends early and the
+/// relisting of its symbol as a new instrument, under other terms, are one contract. Databento ends
+/// a listing with a definition expiring before it was sent. A contract is kept as the first
+/// definition of its latest listing: a definition alike but for its times defines it again, and
+/// one with other terms while its listing is not ended changes nothing.
+#[derive(Debug, Default)]
+pub(crate) struct Listings(BTreeMap<InstrumentId, Listing>);
+
+#[derive(Debug)]
+struct Listing {
+    /// The first definition of the latest listing.
+    first: OptionContract,
+    /// When Databento ended that listing, if it did.
+    ended_at: Option<UnixNanos>,
+    /// The first definition of a listing ended before the latest one, if any.
+    ended: Option<OptionContract>,
+}
+
+impl Listings {
+    /// Reads `contract`'s definition, later than every one read of it before.
+    pub(crate) fn read(&mut self, contract: OptionContract) {
+        let ended = contract.expiration_ns <= contract.ts_init;
+
+        match self.0.get_mut(&contract.id) {
+            None if ended => {}
+            None => {
+                self.0.insert(
+                    contract.id,
+                    Listing {
+                        first: contract,
+                        ended_at: None,
+                        ended: None,
+                    },
+                );
+            }
+            Some(listing) if ended => {
+                listing.ended_at.get_or_insert(contract.ts_init);
+            }
+            Some(listing) if alike(&listing.first, &contract) => {}
+            Some(listing) if listing.ended_at.is_some() => {
+                let ended = std::mem::replace(&mut listing.first, contract);
+                listing.ended = Some(ended);
+                listing.ended_at = None;
+            }
+            Some(listing) => {
+                log::warn!(
+                    "{}: kept as first defined at {}, though defined at {} with other terms",
+                    contract.id,
+                    listing.first.ts_init,
+                    contract.ts_init
+                );
+            }
+        }
+    }
+
+    /// Returns the definitions to write beside `stored`, each contract's earliest stored
+    /// definition: the first definition of each contract read, unless one stored is alike as
+    /// early, or stored is a relisting later than the listing read ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a contract stored as a listing that the definitions read show ended and
+    /// relisted, as Nautilus' catalog cannot delete a definition.
+    pub(crate) fn first_definitions(
+        self,
+        stored: &BTreeMap<InstrumentId, OptionContract>,
+    ) -> anyhow::Result<Vec<OptionContract>> {
+        let mut first = Vec::new();
+
+        for (id, listing) in self.0 {
+            let Some(known) = stored.get(&id) else {
+                first.push(listing.first);
+                continue;
+            };
+
+            if alike(known, &listing.first) {
+                if listing.first.ts_init < known.ts_init {
+                    first.push(listing.first);
+                }
+            } else if listing
+                .ended
+                .as_ref()
+                .is_some_and(|ended| alike(known, ended))
+            {
+                anyhow::bail!(
+                    "{id} is stored as a listing CME ended and relisted at {}: Nautilus' catalog \
+                     cannot delete its definition, so remove the contract's directory under the \
+                     catalog's option_contract/ and fill again",
+                    listing.first.ts_init
+                );
+            } else if listing
+                .ended_at
+                .is_none_or(|ended_at| known.ts_init < ended_at)
+            {
+                log::warn!(
+                    "{id}: kept as stored at {}, though defined at {} with other terms",
+                    known.ts_init,
+                    listing.first.ts_init
+                );
+            }
+        }
+        Ok(first)
+    }
+}
+
+/// Whether `a` and `b` define a contract alike but for their times.
+fn alike(a: &OptionContract, b: &OptionContract) -> bool {
+    let mut b = b.clone();
+    b.ts_event = a.ts_event;
+    b.ts_init = a.ts_init;
+    format!("{a:?}") == format!("{b:?}")
 }
 
 const DAY: SignedDuration = SignedDuration::from_hours(24);
@@ -904,6 +1033,124 @@ mod tests {
         .collect();
         assert_eq!(asked, days);
         assert_eq!(from, ts("2026-11-23T00:00:00Z"));
+    }
+
+    /// Databento's definitions of `OGF7 C2725` from 25 February to 2 March 2025, as Nautilus'
+    /// decoder gives them: CME listed it on GCM7 at 23:35 on the 25th, ended that listing at 21:10
+    /// on the 26th by moving its expiration to 20:30 that day, which the next snapshots repeat, and
+    /// relisted it on GCG7 as another instrument, defined first at 12:02 on 2 March.
+    fn relisted() -> Vec<OptionContract> {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        datasets()
+            .unwrap()
+            .load_instruments(
+                std::path::Path::new(&format!(
+                    "{manifest}/src/venues/databento/test_data/definition_ogf7_c2725_relisted.dbn.zst"
+                )),
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|instrument| match instrument {
+                InstrumentAny::OptionContract(contract) => contract,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    const ENDED_LISTING: &str = "2025-02-25T23:35:27.34758185Z";
+    const RELISTING: &str = "2025-03-02T12:02:21.903562592Z";
+
+    fn first_definitions(
+        read: impl IntoIterator<Item = OptionContract>,
+        stored: &[OptionContract],
+    ) -> anyhow::Result<Vec<(String, Timestamp)>> {
+        let mut listings = Listings::default();
+        for contract in read {
+            listings.read(contract);
+        }
+        let stored = stored
+            .iter()
+            .map(|contract| (contract.id, contract.clone()))
+            .collect();
+        Ok(listings
+            .first_definitions(&stored)?
+            .into_iter()
+            .map(|contract| {
+                (
+                    contract.underlying.to_string(),
+                    Timestamp::from(contract.ts_init),
+                )
+            })
+            .collect())
+    }
+
+    fn defined_at(contracts: &[OptionContract], at: &str) -> OptionContract {
+        contracts
+            .iter()
+            .find(|contract| Timestamp::from(contract.ts_init) == ts(at))
+            .unwrap()
+            .clone()
+    }
+
+    /// A listing CME ended gives way to its relisting, which the contract counts from.
+    #[rstest]
+    fn a_relisting_replaces_the_listing_cme_ended() {
+        let written = first_definitions(relisted(), &[]).unwrap();
+
+        assert_eq!(written, [("GCG27".to_string(), ts(RELISTING))]);
+    }
+
+    /// Before CME ends it, a listing is the contract's first definition, as it was then.
+    #[rstest]
+    fn a_listing_read_before_its_end_is_the_contract_s_first_definition() {
+        let before_its_end = relisted()
+            .into_iter()
+            .filter(|contract| Timestamp::from(contract.ts_init) < ts("2025-02-26T21:00:00Z"));
+
+        let written = first_definitions(before_its_end, &[]).unwrap();
+
+        assert_eq!(written, [("GCM27".to_string(), ts(ENDED_LISTING))]);
+    }
+
+    /// Nautilus' catalog cannot delete a definition, so a stored listing that CME ended and
+    /// relisted fails the fill, naming the contract.
+    #[rstest]
+    fn a_stored_listing_cme_ended_and_relisted_fails_the_fill_naming_it() {
+        let contracts = relisted();
+        let stored = defined_at(&contracts, ENDED_LISTING);
+
+        let err = first_definitions(contracts, &[stored]).unwrap_err();
+
+        assert!(err.to_string().contains("OGF27 C2725.GLBX"), "{err}");
+    }
+
+    /// A fill of the days before a stored relisting reads the listing CME ended, and stores none
+    /// of it.
+    #[rstest]
+    fn a_stored_relisting_is_kept_over_the_ended_listing_read_before_it() {
+        let contracts = relisted();
+        let stored = defined_at(&contracts, RELISTING);
+        let before_the_relisting = contracts
+            .into_iter()
+            .filter(|contract| Timestamp::from(contract.ts_init) < ts("2025-03-01T00:00:00Z"));
+
+        let written = first_definitions(before_the_relisting, &[stored]).unwrap();
+
+        assert_eq!(written, []);
+    }
+
+    /// A definition alike but for its times and earlier than the stored one is written beside it.
+    #[rstest]
+    fn an_earlier_definition_of_a_stored_listing_is_written_beside_it() {
+        let contracts = relisted();
+        let stored = defined_at(&contracts, "2025-02-26T00:00:00Z");
+
+        let written = first_definitions(contracts.into_iter().take(1), &[stored]).unwrap();
+
+        assert_eq!(written, [("GCM27".to_string(), ts(ENDED_LISTING))]);
     }
 
     const OPRA_SPX: (&str, &str, &str, &str) = (

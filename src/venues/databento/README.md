@@ -31,6 +31,17 @@ Each product is asked by its parent symbol (`OG.OPT` of `GLBX.MDP3`, `SPXW.OPT` 
 
 The catalog gets each option contract's first definition in that span, with user-defined spreads left out, unless it already holds one as early. An earlier definition is written beside the stored ones, because Nautilus' catalog keys a contract's definitions by `ts_init` and the set counts the contract from its earliest ([option series](../../option_series/README.md#replay)). The node fill then answers each contract's definition from the catalog.
 
+### Relisted contracts
+
+CME can end a listing early and list its symbol again as a new instrument with other terms: in February 2025 it listed 234 `OGF27` strikes on `GCM7`, ended them the next day by moving their expiration to that day, and relisted them on `GCG7` days later. Databento sends the end as a definition expiring before it was sent, and its snapshots repeat it. Nautilus names both listings by their raw symbol, so they are one contract (`OGF27 C2725.GLBX`).
+
+The fill reads each contract's definitions in order of time (`Listings`) and keeps the first definition of its latest listing:
+
+- A definition expiring before it was sent ends the contract's listing and is not written.
+- A definition with other terms after the end is the relisting, which replaces the ended listing. One with other terms while the listing is not ended changes nothing, with a warning.
+- A fill whose span ends before the end keeps the listing, as it was then defined. A later fill finding it ended and relisted fails, naming the contract: Nautilus' catalog cannot delete a definition, so remove the contract's directory under `option_contract/` and fill again.
+- A stored relisting stays when a fill of earlier days reads the ended listing.
+
 ### Session-day lookback
 
 A contract counts from the first refresh at or after its definition, midnight UTC ([option series](../../option_series/README.md#the-set)). Databento defines every listed contract each day its venue holds a session: `GLBX.MDP3` in its snapshot at midnight UTC and `OPRA.PILLAR` as OPRA's session opens.
