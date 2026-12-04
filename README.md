@@ -84,7 +84,7 @@ NAUTILUS_CTRADER_RUN=ic cargo test --test live ctrader_demo:: -- --nocapture
 
 - [Architecture](docs/architecture.md): Design rules, Nautilus integration, and process constraints.
 - [Testing](docs/testing.md): Test layers, fixtures, and live test isolation.
-- [Documenting code](docs/documenting-code.md): Comments, doc comments, and Rustdoc sections.
+- [Documentation](docs/documentation.md): README writing, comments, doc comments, and Rustdoc conventions.
 - [Releases](docs/releases.md): Release notes and publishing workflow.
 
 ### Modules
