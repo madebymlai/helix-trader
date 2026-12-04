@@ -4,16 +4,12 @@ Standards for Helix Trader's prose documentation (READMEs and guides) and code d
 
 ## READMEs and guides
 
-### Ownership and single source of truth
+### Ownership and maintenance
 
 - **Document what cannot be looked up**: Keep current workflows, hard constraints, refusal conditions, verification limits, and non-obvious rationale in the owning module's README. Link to `--help`, `Cargo.toml`, config files, or Rust doc comments for discoverable details instead of copying them.
-- **One authoritative home**: State each rule or constraint in one owning README and link to it elsewhere with a short pointer saying what the target covers. Never duplicate paragraphs across sibling READMEs.
-- **Keep transient notes out of READMEs**: Put audit findings, probe measurements, and work-in-progress notes in issues rather than READMEs.
-
-### Preventing PR bloat
-
-- **Replace, do not append**: When a PR changes behavior, edit or replace the existing explanation in place instead of appending a new bullet or caveat paragraph.
-- **Prune sediment in the same PR**: Delete obsolete caveats, superseded rules, and retired workaround notes whenever the underlying code changes.
+- **One authoritative home**: State each rule or constraint in one owning README and link to it elsewhere with a short pointer saying what the target covers, without duplicating paragraphs across sibling READMEs.
+- **Replace and prune in place**: When a PR changes behavior, edit or replace the existing explanation in place and delete obsolete caveats, superseded rules, and retired workaround notes in the same PR rather than appending new paragraphs.
+- **Keep transient notes in issues**: Put audit findings, probe measurements, and work-in-progress notes in issues rather than READMEs.
 - **Keep the root README timeless**: Describe enduring capabilities and link to module and venue guides for specific lists (learners, counts, venue quirks) that change frequently.
 
 ### Voice and structure
