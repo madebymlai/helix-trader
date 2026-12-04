@@ -14,6 +14,10 @@ Released on TBD (UTC).
 - Fixed option fills asking Databento again for empty days and stopping at a gateway 504: each day is kept as a DBN file in the catalog's `databento/`
 - Fixed Ridge meta exploding expected R when an out-of-fold primary draws a tiny slope, and dropped rounding-noise-only columns in Ridge and calibration
 
+### Internal Improvements
+
+- Improved option fills to hold each contract's terms and times alone, reading its definition files twice, and to ask the catalog for the contracts read alone
+
 ### Documentation Updates
 
 - Removed the backtest guide's advice to seed strategy randomness, which no option of helix acts on
