@@ -1,7 +1,8 @@
 //! An export over any span.
 //!
-//! One export asks for one UTC day, or for a book or orders one UTC hour
-//! (`ExportQuery::longest_span`).
+//! LSE limits an export by its rows alone, refusing one that reads too many as too wide
+//! (`export-too-wide`). So a window is asked in one export, halved while LSE refuses it, and a book
+//! or orders one UTC hour an export (`ExportQuery::longest_span`).
 //!
 //! LSE loads a UTC day the morning after it ends (LSE's API docs, "The newest date"). It answers
 //! an unloaded day as if the day had no rows (`data-unavailable`, `test_data/`). So:
@@ -9,8 +10,10 @@
 //! - The day before is loaded once LSE answers with rows for it.
 //! - An earlier day with no rows at LSE had none.
 //!
-//! Other sources follow the same rule (`loaded`, see `rows`). On 13 November 2026, the catalogue
-//! held the bond yields for the 12th as of 01:34 UTC on the 13th.
+//! From the day before on, each UTC day is asked in exports of its own, so that LSE's rows of the
+//! day before alone say whether it is loaded. Other sources follow the same rule (`loaded`, see
+//! `rows`). On 13 November 2026, the catalogue held the bond yields for the 12th as of 01:34 UTC
+//! on the 13th.
 
 use std::cmp::Ordering;
 
@@ -34,9 +37,11 @@ pub struct Exported {
     pub unloaded_from: Option<Timestamp>,
 }
 
-/// Returns the files of the export `query`.
+/// Returns the files of the export `query` as of `now`.
 ///
-/// Halves an export LSE refuses as too wide (`export-too-wide`), down to a second.
+/// The span before the day before `now`'s UTC day is one part, and each UTC day from there one
+/// part of its own. A part is one export, or for a book or orders one a UTC hour. Halves an export
+/// LSE refuses as too wide (`export-too-wide`), down to a second.
 ///
 /// # Errors
 ///
@@ -48,23 +53,36 @@ pub async fn fetch(
 ) -> anyhow::Result<Exported> {
     let mut files = Vec::new();
     let mut unloaded_from = None;
+    let day_before = midnight(now) - DAY;
 
-    for day in pieces(query, DAY) {
-        let mut day_files = Vec::new();
-        for export in pieces(&day, day.longest_span()) {
-            day_files.extend(fetch_halving(http, export).await?);
+    let parts = pieces(query, |from| {
+        if from < day_before {
+            day_before
+        } else {
+            midnight(from) + DAY
         }
-        let (from, to) = day.window();
+    });
+
+    for part in parts {
+        let exports = match part.longest_span() {
+            Some(span) => pieces(&part, |from| floor(from, span) + span),
+            None => vec![part.clone()],
+        };
+        let mut part_files = Vec::new();
+        for export in exports {
+            part_files.extend(fetch_halving(http, export).await?);
+        }
+        let (from, to) = part.window();
         let last = to - INSTANT;
 
         if unloaded_from.is_none() {
-            if !loaded(from, !day_files.is_empty(), now) {
+            if !loaded(from, !part_files.is_empty(), now) {
                 unloaded_from = Some(from);
             } else if midnight(last) != midnight(from) && !loaded(last, false, now) {
                 unloaded_from = Some(last);
             }
         }
-        files.extend(day_files);
+        files.extend(part_files);
     }
     Ok(Exported {
         files,
@@ -98,15 +116,16 @@ async fn fetch_halving(
     Ok(files)
 }
 
-// A span that ends 1 ns past a boundary keeps that instant in the previous export, because LSE
-// serves exports across midnight, as with a closed window ending at midnight that Nautilus'
-// Databento client asks as `[start, end + 1 ns)`.
-fn pieces(query: &ExportQuery, unit: SignedDuration) -> Vec<ExportQuery> {
+// Splits `query` at the boundary `next` gives after each piece's start. A span that ends 1 ns past
+// a boundary keeps that instant in the previous export, because LSE serves exports across
+// midnight, as with a closed window ending at midnight that Nautilus' Databento client asks as
+// `[start, end + 1 ns)`.
+fn pieces(query: &ExportQuery, next: impl Fn(Timestamp) -> Timestamp) -> Vec<ExportQuery> {
     let (start, end) = query.window();
     let mut pieces = Vec::new();
     let mut from = start;
     while from < end {
-        let next = floor(from, unit) + unit;
+        let next = next(from);
         let to = if end.duration_since(next) <= INSTANT {
             end
         } else {

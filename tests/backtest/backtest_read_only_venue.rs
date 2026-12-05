@@ -70,7 +70,7 @@ fn fill_gold(dir: &Path) {
             config: Box::new(config),
         },
         &requests,
-        |_| SignedDuration::from_hours(24),
+        |_| Some(SignedDuration::from_hours(24)),
     );
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

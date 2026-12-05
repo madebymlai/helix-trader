@@ -13,10 +13,12 @@ Released on TBD (UTC).
 - Fixed option fills keeping a listing CME ended and relisted under the same symbol, such as 234 `OGF27` strikes in February 2025
 - Fixed option fills asking Databento again for empty days and stopping at a gateway 504: each day is kept as a DBN file in the catalog's `databento/`
 - Fixed Ridge meta exploding expected R when an out-of-fold primary draws a tiny slope, and dropped rounding-noise-only columns in Ridge and calibration
+- Fixed option fills asking LSE once a day for a strike that never traded on every refill: a slice is one request, the last two UTC days apart
 
 ### Internal Improvements
 
 - Improved option fills to hold each contract's terms and times alone, reading its definition files twice, and to ask the catalog for the contracts read alone
+- Changed LSE's exports to ask a window in one export, halved when LSE refuses it as too wide, the last two UTC days and book or orders hours apart
 
 ### Documentation Updates
 

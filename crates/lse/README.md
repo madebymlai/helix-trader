@@ -76,7 +76,7 @@ LSE issues separate API keys per product; pass them via `LseDataClientConfig` ([
 | Non-index `LSEDGE` or `OPRA` quotes | Forwarded to LSE -> `400 data-unavailable`                           |
 | `LSEDGE` index trades               | Rejected locally (use quotes or bars)                                |
 
-Exports request unadjusted Parquet (`adjusted=0`) in 1-day UTC slices over half-open `[start, end + 1 ns)`. Windows ending at midnight include that boundary instant in the final day's export. Exports returning `413 export-too-wide` (> 2.5M rows or > 10 s count timeout) recursively halve down to 1 second before failing.
+Exports request unadjusted Parquet (`adjusted=0`) over half-open `[start, end + 1 ns)`, a window in one export, since LSE limits an export by its rows alone. Books and orders go in 1-hour exports ([Book and orders](#book-and-orders)), and the day before the current UTC day and the current day in 1-day exports, so that LSE's rows of the day before alone say whether it is loaded ([Partial coverage](#partial-coverage)). A window ending 1 ns past a split (a midnight, or an hour for books and orders) keeps that instant in the export before it. Exports returning `413 export-too-wide` (> 2.5M rows or > 10 s count timeout) recursively halve down to 1 second before failing.
 
 ### Integrity, rate limits, and retries
 

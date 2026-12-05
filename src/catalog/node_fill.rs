@@ -11,8 +11,9 @@
 //! `run` builds a live node with the data client of each source, and an actor that asks one
 //! request at a time. Each request names the client the actor was added with, and the data engine
 //! sends the request to that client before any venue route (`DataEngine::get_client`). Each series
-//! goes through Nautilus' time-range pipeline (`time_range_generator`), one window of the period
-//! at a time. A custom data request is asked whole, because the pipeline windows none.
+//! with a period goes through Nautilus' time-range pipeline (`time_range_generator`), one window of
+//! the period at a time. A series with none is asked whole, in one request, as a custom data
+//! request is, because the pipeline windows none.
 //!
 //! The actor waits for each answer (`on_data_response`) with no deadline, as Nautilus' requests
 //! have none. Each client answers every request, and a failed request answers in its response
@@ -282,7 +283,8 @@ pub struct NodeFill {
 
 /// A request of the fill, with its client and the period of its windows.
 ///
-/// The period is none for a definition or custom data.
+/// The period is none for a request asked whole, in one request: a definition, custom data, or a
+/// series whose period is none.
 #[derive(Debug, Clone)]
 struct Asked {
     request: Request,
@@ -320,13 +322,14 @@ impl NodeFill {
 
     /// Adds `requests` (see `missing`), asked of `client`.
     ///
-    /// Each series is asked in windows of `period(data)`, the most one answer holds. A definition
-    /// is asked whole. With no request, the client stays out of the node and never connects.
+    /// Each series is asked in windows of `period(data)`, the most one answer holds, or whole, in
+    /// one request, where it is none. A definition is asked whole. With no request, the client
+    /// stays out of the node and never connects.
     pub fn add(
         &mut self,
         client: NodeClient,
         requests: &[FillRequest],
-        period: impl Fn(FillData) -> SignedDuration,
+        period: impl Fn(FillData) -> Option<SignedDuration>,
     ) {
         self.add_with_custom(client, requests, &[], period);
     }
@@ -340,7 +343,7 @@ impl NodeFill {
         client: NodeClient,
         requests: &[FillRequest],
         custom: &[CustomFillRequest],
-        period: impl Fn(FillData) -> SignedDuration,
+        period: impl Fn(FillData) -> Option<SignedDuration>,
     ) {
         if requests.is_empty() && custom.is_empty() {
             return;
@@ -352,7 +355,7 @@ impl NodeFill {
             client: id,
             period: match request.data {
                 FillData::Instrument(_) => None,
-                data => Some(period(data)),
+                data => period(data),
             },
         }));
         self.requests.extend(custom.iter().map(|request| Asked {

@@ -16,9 +16,10 @@
 //! spread and no sizes, as its socket streams them. An index's trades are refused, because it has
 //! none.
 //!
-//! Each export is asked for one UTC day, except a book or orders, which are asked for one UTC hour.
-//! Downloads run one at a time on each key. If LSE refuses an export as too wide, it is asked again
-//! in halves (see `http::export`).
+//! A request's window is one export, but for a book or orders, asked one UTC hour an export, and for
+//! the day before the current one and the current day, asked a UTC day an export. Downloads run one
+//! at a time on each key. If LSE refuses an export as too wide, it is asked again in halves (see
+//! `http::export`).
 //!
 //! Custom data is the rows of LSE's reference collections (`LseRow`), with the LSE key: macro
 //! releases and yields, and an instrument's splits and dividends. The data type's metadata names

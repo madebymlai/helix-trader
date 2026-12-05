@@ -55,10 +55,10 @@ LSE's `greeks`, `options_chain`, and `options_flow` endpoints are not filled: Gr
 
 ## Fill windows and quotas
 
-Series fill in 1-day windows (1-hour exports for L2/L3 books/orders), one download at a time per key within plan rate limits, automatically halving exports that trigger `413 export-too-wide` ([LSE exports](../../../crates/lse/README.md#exports)):
+Series fill in 1-day windows, except option trades (`GLBX` options and `OPRA` contracts), asked whole over each slice in one request, the last two UTC days apart (`lse::period`): an option trades sparsely, so a slice's trades fit one answer, and a strike that never traded costs one export rather than one a day. The adapter asks a window in one export, one download at a time per key within plan rate limits, splitting and halving as [LSE exports](../../../crates/lse/README.md#exports) describes:
 
 - **Refusals and quotas**: Errors like `symbol-unknown`, `plan-required`, `rows-exhausted`, and `allowance-exhausted` abort the fill immediately with LSE's message while preserving prior completed windows for resume.
-- **Incomplete days**: LSE loads each UTC day the next morning. Windows touching today UTC (or yesterday with zero rows) return uncertified and unwritten so subsequent fills retry them. End fills at `23:59:59.999999999Z` rather than midnight `00:00:00Z` to avoid touching the next day.
+- **Incomplete days**: LSE loads each UTC day the next morning. Windows touching today UTC (or yesterday with zero rows) return uncertified and unwritten so subsequent fills retry them. An option's slice is therefore asked in two requests split at yesterday's midnight UTC (`lse::apart_from_the_day_before`): the part before is written back, and only the part from yesterday is retried. End fills at `23:59:59.999999999Z` rather than midnight `00:00:00Z` to avoid touching the next day.
 - **Reference lag**: Reference collections and economic/macro releases follow the same uncertified rule past each collection's latest published date or when past releases lack `actual` values.
 
 ## Reference series

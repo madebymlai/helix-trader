@@ -841,7 +841,7 @@ fn add_ctrader_fill(
         node.add(
             ctrader_node_client(connection()?, instrument_ids),
             &requests,
-            |_| ctrader::TICK_REQUEST_SPAN,
+            |_| Some(ctrader::TICK_REQUEST_SPAN),
         );
     }
     Ok(())
@@ -981,7 +981,9 @@ pub async fn fill_history(
         let slices = of_source(&slices, HistorySource::Okx);
         let requests = okx::requests(&catalog, &slices)?;
         if !requests.is_empty() {
-            node.add(okx::node_client(&okx_ids)?, &requests, okx::period);
+            node.add(okx::node_client(&okx_ids)?, &requests, |data| {
+                Some(okx::period(data))
+            });
         }
     }
     let custom = requirements.custom_slices(start, end);
@@ -995,6 +997,7 @@ pub async fn fill_history(
             &lse_custom,
             LseDataClientConfig::default(),
             databento,
+            Timestamp::from(get_atomic_clock_realtime().get_time_ns()),
         )
         .await?;
     }

@@ -61,11 +61,11 @@ When multiple definitions exist for the same contract, the contract counts from 
 `fill-catalog` populates option series in two phases (`venues::fill_history`):
 
 1. **Definitions**: Fetches each product's definitions from Databento first so contracts listed prior to the fill window count from their earliest definition regardless of fill order (see [Databento option definitions](../venues/databento/README.md#option-definitions)).
-2. **Trades**: Computes active contract and backing-future slices from the catalog (`DataRequirements::option_slices`) and fills each contract's trades over its active slices through the node fill (LSE for `GLBX` and `OPRA`).
+2. **Trades**: Computes active contract and backing-future slices from the catalog (`DataRequirements::option_slices`) and fills each contract's trades over its active slices through the node fill (LSE for `GLBX` and `OPRA`), a slice in one request, the last two UTC days apart ([LSE fill windows](../venues/lse/README.md#fill-windows-and-quotas)).
 
 Products with no definitions or wrong underlyings fail before the node starts. Standard resume and quota rules apply ([Catalog](../catalog/README.md#fill-paths)), with three option-specific behaviors:
 
-- Nautilus records empty coverage only adjacent to existing files (`record_empty_coverage`), so contracts with zero trades in a window are re-requested on every refill.
+- Nautilus records empty coverage only adjacent to existing files (`record_empty_coverage`), so contracts with zero trades in a slice are re-requested on every refill.
 - Strikes unlisted by LSE remain in the set with no trades; LSE warns once per fill and continues (backtests warn on the empty slice; live runs warn once and stream nothing for that strike).
 - Because LSE returns "no rows" for dates prior to its option history start ([LSE exports](../../crates/lse/README.md#exports)), refills cannot distinguish missing history from zero-trade days and retry those contracts each run.
 
