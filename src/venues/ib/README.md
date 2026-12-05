@@ -21,7 +21,7 @@ Unsupported requests fail preflight during `fill-catalog` and receive no live wa
 
 History fills always run against the Docker paper gateway, even for live accounts (see [Account and gateway](#account-and-gateway)).
 
-Temporary: IB fills through the direct `IbHistory::fill` writer because Nautilus' IB data client replies without the `DataResponseEnvelope` required for node catalog writeback (nautilus_trader#5472; helix-trader#4 removes `fill`, `data`, and `walk_back` once fixed upstream).
+Temporary: IB fills through the direct `IbHistory::fill` writer because Nautilus' IB data client answers even a complete window as a payload-only response (`history_event`), which the data engine's `update_catalog` does not write back. nautilus_trader#5472 is closed, but Nautilus has yet to send IB's answers as completed envelopes; helix-trader#4 removes `fill`, `data`, and `walk_back` once it does.
 
 ### Bars
 
@@ -44,7 +44,7 @@ Expired futures resolve via explicit contracts with `includeExpired`. Historical
 
 ## Instrument IDs
 
-IB's simplified instrument IDs use the exchange as venue. Configure explicit MIC mappings when aligning with external data sources, because automatic exchange-to-MIC mapping is non-deterministic for multi-MIC exchanges ([Instrument identity](../../catalog/README.md#instrument-identity)).
+IB's simplified instrument IDs use the exchange as venue. Configure explicit MIC mappings when aligning with external data sources: automatic exchange-to-MIC mapping gives CME Group exchanges their operating MICs (`XCME`, `XCBT`, `XNYM`, `XCEC`) rather than Databento's `GLBX`, and picks NYBOT's, EBS', and TASE's MIC in no set order ([Instrument identity](../../catalog/README.md#instrument-identity)).
 
 ## Account and gateway
 

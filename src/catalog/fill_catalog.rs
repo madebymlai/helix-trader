@@ -11,10 +11,11 @@
 //!
 //! Nautilus does not persist requested data on its own.
 //!
-//! Temporary, together with IB's fill that uses it: IB's data client answers without a
-//! `DataResponseEnvelope`, so Nautilus writes none of its answers back. Once
-//! `nautilus_trader#5472` is fixed, IB fills through the node (see `node_fill`), and this file
-//! goes: helix-trader issue #4 (<https://github.com/madebymlai/helix-trader/issues/4>).
+//! Temporary, together with IB's fill that uses it: IB's data client answers even a complete
+//! window as a payload-only response, which Nautilus' `update_catalog` does not write back.
+//! `nautilus_trader#5472` is closed, but Nautilus has yet to send IB's answers as completed
+//! envelopes; once it does, IB fills through the node (see `node_fill`), and this file goes:
+//! helix-trader issue #4 (<https://github.com/madebymlai/helix-trader/issues/4>).
 
 use std::collections::HashSet;
 
@@ -167,8 +168,8 @@ pub(crate) fn resumed(
 
 /// Fills `catalog` with `slices` (`DataRequirements::slices`), one `fill_catalog` per slice.
 ///
-/// Temporary: this is IB's fill until `nautilus_trader#5472` is fixed. Then IB fills through the
-/// node.
+/// Temporary: this is IB's fill until Nautilus sends IB's answers as completed envelopes
+/// (helix-trader#4). Then IB fills through the node.
 ///
 /// # Errors
 ///

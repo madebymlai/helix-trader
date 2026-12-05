@@ -878,8 +878,8 @@ fn of_definitions_source(slices: &[SeriesSlice], source: DefinitionsSource) -> V
 /// come from the row of their type (`CustomRow::of`).
 ///
 /// The cTrader brokers, OKX and LSE fill through a Nautilus node (`catalog::NodeFill`). IB fills
-/// the others without one, until its client answers with response envelopes, and connects only if
-/// it has instruments.
+/// the others without one, until its client answers with completed response envelopes, and
+/// connects only if it has instruments.
 ///
 /// Definitions come from the definitions source of each row. The GLBX, XNAS and OPRA definitions
 /// are asked of Databento's data client in LSE's fill, each within the end of its dataset.
@@ -1004,7 +1004,8 @@ pub async fn fill_history(
     node.run(catalog_dir, || Rc::new(RefCell::new(LiveClock::default())))
         .await?;
 
-    // Temporary until nautilus_trader#5472 is fixed: IB then fills through the node
+    // Temporary until Nautilus sends IB's answers as completed envelopes (helix-trader#4): IB
+    // then fills through the node
     if !ib_ids.is_empty() {
         let ib = IbHistory::connect(
             venues.ib.client_id,

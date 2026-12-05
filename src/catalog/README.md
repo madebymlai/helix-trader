@@ -54,7 +54,7 @@ Custom series have no definitions and are requested whole per slice (the fill wi
 
 ### IB's direct writer
 
-Temporary: IB uses the direct `fill_catalog` writer because Nautilus' IB client returns payloads without the completed response envelope required for node writeback (nautilus_trader#5472; helix-trader#4 removes this writer once upstream fixes it). See [`fill_catalog.rs`](fill_catalog.rs) for internals.
+Temporary: IB uses the direct `fill_catalog` writer because Nautilus' IB client answers even a complete window as a payload-only response, which node writeback does not persist (nautilus_trader#5472 is closed, but IB still sends no completed envelope; helix-trader#4 removes this writer once it does). See [`fill_catalog.rs`](fill_catalog.rs) for internals.
 
 User-facing rules:
 

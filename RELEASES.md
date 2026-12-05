@@ -28,6 +28,7 @@ Released on TBD (UTC).
 ### Documentation Updates
 
 - Changed the README banner to the emerald and cyan helix, keeping the previous one as `docs/assets/banner-backup.svg`
+- Changed the documented reasons IB keeps its own catalog writer and leaves `convert_exchange_to_mic_venue` unset, after Nautilus' changes in `c09af0cc`
 - Changed LSE's documentation snapshot to LSE's docs of 5 December 2026 and documented the free plan's ten-year history window
 - Renamed `docs/documenting-code.md` to `docs/documentation.md` and added README writing and maintenance rules
 - Changed all module, venue, and adapter READMEs to match Nautilus' concise documentation style while preserving technical constraints and references
