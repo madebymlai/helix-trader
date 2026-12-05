@@ -667,23 +667,23 @@ fn reported(mut meter: Meter, at: Timestamp, trained: &Trained) -> anyhow::Resul
     Ok(())
 }
 
-/// Prints the report of each of `trains` as it comes. A failed train does not stop the next.
+/// Prints the report of each train `run` emits as it comes. A failed train does not stop the next.
 ///
 /// # Errors
 ///
-/// Returns an error if a train failed.
+/// Returns an error if `run` fails or any train failed.
 fn reported_over(
     mut meter: Meter,
-    trains: impl Iterator<Item = (Timestamp, Trained)>,
+    run: impl FnOnce(&mut dyn FnMut(Timestamp, Trained)) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let (mut count, mut failed) = (0, vec![]);
-    for (at, trained) in trains {
+    run(&mut |at, trained| {
         count += 1;
         print_report(&mut meter, at, &trained);
         if !trained.succeeded() {
             failed.push(format!("  {at}: {}", trained.outcome));
         }
-    }
+    })?;
     anyhow::ensure!(
         failed.is_empty(),
         "the trains at {} of the span's {count} retrain times failed:\n{}",
@@ -741,15 +741,12 @@ fn train<S: ModelStrategy>(
     match trains {
         Trains::At(at) => reported(meter, at, &training.train_at(at, replay)),
         Trains::Over { from, to } => {
-            let times = training
+            training
                 .retrain_times(from, to)
                 .context("training over --from to --to; train it --at its one time")?;
-            reported_over(
-                meter,
-                times
-                    .into_iter()
-                    .map(|at| (at, training.train_at(at, replay))),
-            )
+            reported_over(meter, |on_trained| {
+                training.train_over(from, to, replay, on_trained)
+            })
         }
     }
 }

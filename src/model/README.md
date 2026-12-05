@@ -197,7 +197,7 @@ Each `DatasetRow` ([`dataset.rs`](dataset.rs)) is self-contained:
 
 Datasets store by day keyed by strategy and fingerprint. Builds replay from `first_missing_day - warmup` through `last_day + limit (+ latency + 1m)` using existing catalog data (without fetching missing history).
 
-- **Warmup sizing**: Recursive features (EMA, Wilder ATR) need roughly 5x to 10x their longest period to make start-state dependence negligible. Warmup is calendar time, so size it to cover required trading bars across the longest market closure (weekends/holidays). Longer warmups increase build replay time and live history requests (one 23-hour request per series).
+- **Warmup sizing**: Declare `FeatureSetBuilder::warmup` to cover the full causal dependency depth of every feature and event filter so replaying from `t - warmup` and from `t - warmup - Δ` agree at `t` (start-time invariance). Calendar-anchored or chained periodic refits must include the full anchor-plus-lookback depth, not just the inner lookback window. Recursive features (EMA, Wilder ATR) need roughly 5x to 10x their longest period to make start-state dependence negligible. Warmup is calendar time, so size it to cover required trading bars across the longest market closure (weekends/holidays). Longer warmups increase live history requests (one 23-hour request per series) and single-timestamp `train --at` replay time.
 - **Maintenance**: Rebuilding deletes existing covered day files before rewriting. Never consolidate the dataset directory (consolidation destroys per-day intervals). Incomplete days at `train --at t` replay up to `t` without caching as complete. Never run concurrent writers (such as a backtest and live retraining) against the same catalog and store.
 
 ## Training
@@ -310,7 +310,7 @@ Primary margins and the meta margin filter sequentially. Set primary margins to 
 Training runs exclusively via `helix-trader train` before backtesting (backtests never train):
 
 - `train --at t` builds and publishes the model set valid from `t`.
-- `train --from a --to b` (periodic strategies only) walks every grid timestamp in `[a, b)` matching a backtest over the same range (starting from the last grid time `<= a`). A failed timestamp logs and continues; the command exits non-zero at the end listing all failures.
+- `train --from a --to b` (periodic strategies only) walks every grid timestamp in `[a, b)` matching a backtest over the same range (starting from the last grid time `<= a`). It pre-plans against the store, replays the missing dataset span once up to the latest unpublished retrain time (never past `b` and keeping unsettled tail days in memory), and streams each timestamp's fit. An upfront dataset replay error fails fast without publishing; a per-timestamp fitting failure logs and continues, exiting non-zero at the end listing all failures.
 - Because training is deterministic, existing published model sets for the same fingerprint and model set key are skipped as already published.
 - Model sets are fully self-contained and atomic: any primary, out-of-fold pair, or meta failure publishes nothing and preserves earlier model sets. Incomplete directories lacking `model_set.json` are ignored and retrained.
 - **Periodic vs. never-retrained**: Omit `[model].retrain` for never-retrained strategies (`train --at` only; live nodes run no retrain actor and pick up externally published models at the next decision). Periodic live nodes spawn `train --at t` automatically via the retrain actor ([Live retraining](../live/README.md#retraining)).
