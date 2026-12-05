@@ -524,8 +524,8 @@ async fn a_day_of_a_cme_option_s_trades_fills_from_lse_its_definition_from_datab
 
 /// OG3 lists one expiry on 25 November 2026, 18 December, so the set is its 94 calls and puts,
 /// each filled over the day. Each is defined from the 24th, the last weekday before the window,
-/// and the 25th, defining none earlier, adds one definition stamped that day, the record that it
-/// was asked (`src/venues/databento/README.md`). LSE stores three trades of its 3700 call,
+/// and the 25th, defining none earlier, adds none: its definition file is the record that it was
+/// asked (`src/venues/databento/README.md`). LSE stores three trades of its 3700 call,
 /// captured on 27 November.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento_by_product() {
@@ -579,14 +579,11 @@ async fn a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento
         earliest.values().all(|&defined| defined == the_24th),
         "a contract not defined from the 24th"
     );
-    let the_25th = UnixNanos::from(start);
-    assert_eq!(
-        contracts
-            .iter()
-            .filter(|contract| contract.ts_init == the_25th)
-            .count(),
-        1,
-        "the 25th's record"
+    assert!(
+        dir.path()
+            .join("databento/GLBX.MDP3/OG3.OPT/2026-11-25.definition.dbn.zst")
+            .is_file(),
+        "the 25th's definition file"
     );
     assert!(
         contracts.iter().all(

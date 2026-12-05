@@ -1,6 +1,6 @@
 //! Tests exports against the mock LSE peer.
 //!
-//! They cover the days and hours asked, halving, checksums and the span not loaded.
+//! They cover the spans asked, halving, checksums and the span not loaded.
 
 use std::num::NonZeroU32;
 
@@ -77,15 +77,12 @@ fn file_spans(exported: &Exported) -> Vec<(Timestamp, Timestamp)> {
 
 const LONG_AFTER: &str = "2026-11-13T16:00:00Z";
 
-/// LSE's docs ask for a busy contract's book or orders an hour or less at a time ("The market:
-/// cme").
+/// LSE limits an export by its rows alone, so a window of any span is one export. LSE's docs ask
+/// for a busy contract's book or orders an hour or less at a time ("The market: cme").
 #[rstest]
-#[case::trades(
-    gold("2026-10-20T23:00:00Z", "2026-10-21T01:00:00Z"),
-    &[
-        ("2026-10-20T23:00:00Z", "2026-10-21T00:00:00Z"),
-        ("2026-10-21T00:00:00Z", "2026-10-21T01:00:00Z"),
-    ],
+#[case::trades_over_days(
+    gold("2026-10-17T23:00:00Z", "2026-10-21T01:00:00Z"),
+    &[("2026-10-17T23:00:00Z", "2026-10-21T01:00:00Z")],
 )]
 #[case::book(
     gcz6(Rows::Book, "2026-10-21T10:30:00Z", "2026-10-21T12:15:00Z"),
@@ -104,7 +101,7 @@ const LONG_AFTER: &str = "2026-11-13T16:00:00Z";
     ],
 )]
 #[tokio::test]
-async fn an_export_is_asked_a_utc_day_and_a_book_or_orders_a_utc_hour_at_a_time(
+async fn a_window_is_one_export_and_a_book_or_orders_one_a_utc_hour(
     #[case] query: ExportQuery,
     #[case] spans: &[(&str, &str)],
 ) {
@@ -179,6 +176,36 @@ async fn an_export_lse_refuses_as_too_wide_is_asked_again_in_halves_until_each_i
     assert_eq!(exported.unloaded_from, None);
 }
 
+/// LSE refuses the four days, and serves each half.
+#[tokio::test]
+async fn a_window_of_days_lse_refuses_as_too_wide_is_asked_in_halves_rather_than_by_the_day() {
+    let lse = MockLse::start(vec![
+        Reply::refusal(413, EXPORT_TOO_WIDE),
+        Reply::file(GOLD_TRADES),
+        Reply::file(GOLD_TRADES),
+    ]);
+    let query = gold("2026-10-17T00:00:00Z", "2026-10-21T00:00:00Z");
+
+    let exported = fetch(&client(&lse), &query, at(LONG_AFTER)).await.unwrap();
+
+    assert_eq!(
+        asked(&lse),
+        [
+            span("2026-10-17T00:00:00Z", "2026-10-21T00:00:00Z"),
+            span("2026-10-17T00:00:00Z", "2026-10-19T00:00:00Z"),
+            span("2026-10-19T00:00:00Z", "2026-10-21T00:00:00Z"),
+        ]
+    );
+    assert_eq!(
+        file_spans(&exported),
+        [
+            (at("2026-10-17T00:00:00Z"), at("2026-10-19T00:00:00Z")),
+            (at("2026-10-19T00:00:00Z"), at("2026-10-21T00:00:00Z")),
+        ]
+    );
+    assert_eq!(exported.unloaded_from, None);
+}
+
 #[tokio::test]
 async fn a_second_lse_still_refuses_as_too_wide_fails_with_its_refusal_naming_it() {
     let lse = MockLse::start(vec![Reply::refusal(413, EXPORT_TOO_WIDE)]);
@@ -248,6 +275,14 @@ const ON_THE_22ND: &str = "2026-10-22T16:00:00Z";
     ON_THE_22ND,
     (1, 1, Some("2026-10-22T00:00:00Z")),
 )]
+// The export of the days before the day before takes its first instant, which is not loaded
+// without rows of the day before
+#[case::days_whose_export_takes_the_day_before_s_first_instant(
+    vec![Reply::file(GOLD_TRADES)],
+    gold("2026-10-18T00:00:00Z", "2026-10-21T00:00:00.000000001Z"),
+    ON_THE_22ND,
+    (1, 1, Some("2026-10-21T00:00:00Z")),
+)]
 #[case::the_day_before_while_lse_answers_no_rows_of_it(
     vec![Reply::refusal(404, DATA_UNAVAILABLE_TODAY)],
     gold("2026-10-21T10:00:00Z", "2026-10-22T00:00:00Z"),
@@ -292,4 +327,34 @@ async fn the_span_lse_has_not_loaded_is_the_current_day_and_the_day_before_until
         ),
         (calls, files, unloaded_from.map(at))
     );
+}
+
+/// The days before the day before are one export. The day before and the current day are an
+/// export each, so LSE's rows of the day before alone say whether it is loaded.
+#[rstest]
+#[case::the_day_before_with_rows(Reply::file(GOLD_TRADES), "2026-10-22T00:00:00Z")]
+#[case::the_day_before_without(Reply::refusal(404, DATA_UNAVAILABLE_TODAY), "2026-10-21T00:00:00Z")]
+#[tokio::test]
+async fn a_window_reaching_the_day_before_is_one_export_up_to_it_then_one_a_utc_day(
+    #[case] the_day_before: Reply,
+    #[case] unloaded_from: &str,
+) {
+    let lse = MockLse::start(vec![
+        Reply::file(GOLD_TRADES),
+        the_day_before,
+        Reply::file(GOLD_TRADES),
+    ]);
+    let query = gold("2026-10-18T10:00:00Z", "2026-10-22T01:00:00Z");
+
+    let exported = fetch(&client(&lse), &query, at(ON_THE_22ND)).await.unwrap();
+
+    assert_eq!(
+        asked(&lse),
+        [
+            span("2026-10-18T10:00:00Z", "2026-10-21T00:00:00Z"),
+            span("2026-10-21T00:00:00Z", "2026-10-22T00:00:00Z"),
+            span("2026-10-22T00:00:00Z", "2026-10-22T01:00:00Z"),
+        ]
+    );
+    assert_eq!(exported.unloaded_from, Some(at(unloaded_from)));
 }

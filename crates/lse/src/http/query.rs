@@ -264,19 +264,17 @@ impl ExportQuery {
         (self.from, self.to)
     }
 
-    /// Returns the longest span that one export is asked over.
+    /// Returns the longest span that one export is asked over, or none if one export may span any
+    /// window.
     ///
-    /// The span is:
-    /// - One UTC hour for a book or for orders.
-    /// - One UTC day for every other kind of rows.
-    ///
-    /// A span starts on a multiple of its length counted from 1970. LSE's docs ask for an hour on a
-    /// busy contract ("The market: cme"). ESZ6's book for the minute from 14:30 on 5 November 2026
-    /// held 99,104 rows, 33 MB as CSV. Its book for that whole day was 10.8 GB.
-    pub fn longest_span(&self) -> SignedDuration {
+    /// A book or orders are asked one UTC hour an export, each hour starting on a multiple of an
+    /// hour counted from 1970. LSE's docs ask for an hour on a busy contract ("The market: cme").
+    /// ESZ6's book for the minute from 14:30 on 5 November 2026 held 99,104 rows, 33 MB as CSV. Its
+    /// book for that whole day was 10.8 GB. LSE limits any other export by its rows alone.
+    pub fn longest_span(&self) -> Option<SignedDuration> {
         match self.rows {
-            Rows::Book | Rows::Orders => SignedDuration::from_hours(1),
-            _ => SignedDuration::from_hours(24),
+            Rows::Book | Rows::Orders => Some(SignedDuration::from_hours(1)),
+            _ => None,
         }
     }
 
