@@ -74,7 +74,7 @@ mod tests {
         [data]
         series = [
             { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
-            { data = "trades", option_underlying = "GC.GLBX", products = ["OG"], expiries = 1 },
+            { data = "trades", option_underlying = "GC.XCEC", products = ["OG"], expiries = 1 },
         ]
         warmup = "6h"
 
@@ -99,7 +99,7 @@ mod tests {
     "#;
 
     const GOLD_OPTIONS: &str =
-        r#"{ data = "trades", option_underlying = "GC.GLBX", products = ["OG"], expiries = 1 },"#;
+        r#"{ data = "trades", option_underlying = "GC.XCEC", products = ["OG"], expiries = 1 },"#;
 
     // Built without the load's check of the series against what the features read
     fn built(toml: &str) -> anyhow::Result<Rc<FeatureSet>> {

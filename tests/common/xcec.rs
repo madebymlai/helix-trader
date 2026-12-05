@@ -1,6 +1,6 @@
 //! Fills the catalog with CME gold's book, as Databento's MBP-10 does.
 //!
-//! The instrument is GC.v.0.GLBX, the continuous front contract (a `FuturesContract`). The catalog
+//! The instrument is GC.v.0.XCEC, the continuous front contract (a `FuturesContract`). The catalog
 //! holds its trades and depth snapshots of 10 levels a side, keyed by its id, with no quotes, on
 //! Wednesday 21 October 2026, the day of `common::ic`. The module also provides:
 //! - its book deltas, as Databento's MBO fills the catalog;
@@ -35,10 +35,10 @@ use ustr::Ustr;
 
 use super::ic::at;
 
-pub(crate) const INSTRUMENT_ID: &str = "GC.v.0.GLBX";
+pub(crate) const INSTRUMENT_ID: &str = "GC.v.0.XCEC";
 
 /// Names bars of gold with no source in the catalog, which a backtest leaves out.
-pub(crate) const MINUTE_BARS: &str = "GC.v.0.GLBX-1-MINUTE-MID-INTERNAL";
+pub(crate) const MINUTE_BARS: &str = "GC.v.0.XCEC-1-MINUTE-MID-INTERNAL";
 
 pub(crate) fn instrument() -> InstrumentAny {
     let mut gold = futures_contract_es(

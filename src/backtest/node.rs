@@ -588,7 +588,7 @@ mod tests {
         let backtest = Backtest {
             bar_types: vec![
                 BarType::from("XAUUSD.ICMARKETS-1-MINUTE-MID-INTERNAL"),
-                BarType::from("GC.v.0.GLBX-1-MINUTE-MID-INTERNAL"),
+                BarType::from("GC.v.0.XCEC-1-MINUTE-MID-INTERNAL"),
             ],
             latency: latency.map(|latency| Latency::try_from(latency).unwrap()),
             ..backtest(dir.path())
@@ -842,14 +842,14 @@ mod tests {
     #[case::dataset(dataset_run_config, OmsType::Hedging, Decimal::MAX)]
     fn the_run_sets_each_simulated_venues_position_mode(
         #[case] configure: fn(&Backtest) -> anyhow::Result<BacktestRunConfig>,
-        #[case] glbx_mode: OmsType,
+        #[case] xcec_mode: OmsType,
         #[case] leverage: Decimal,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let backtest = Backtest {
             bar_types: vec![
                 BarType::from("XAUUSD.ICMARKETS-1-MINUTE-MID-INTERNAL"),
-                BarType::from("GC.v.0.GLBX-1-MINUTE-MID-INTERNAL"),
+                BarType::from("GC.v.0.XCEC-1-MINUTE-MID-INTERNAL"),
             ],
             ..backtest(dir.path())
         };
@@ -864,8 +864,8 @@ mod tests {
         assert_eq!(
             venues,
             [
-                ("GLBX".to_string(), glbx_mode),
                 ("ICMARKETS".to_string(), OmsType::Hedging),
+                ("XCEC".to_string(), xcec_mode),
             ]
         );
 

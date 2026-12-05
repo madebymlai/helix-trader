@@ -1,5 +1,5 @@
 //! Tests custom data written into the catalog from outside helix, of a type no row in the routing
-//! table routes. The data is gold's `Imbalance`s (`common::glbx`), stored by hand under
+//! table routes. The data is gold's `Imbalance`s (`common::xcec`), stored by hand under
 //! `GOLD-IMBALANCE`, which keys no instrument, beside IC's gold (`common::ic`). The backtest
 //! replays the series by data type, each point at its time. It replays them to a strategy
 //! subscribed through `strategy::subscriptions`, and through it to a feature of the last value of
@@ -30,7 +30,7 @@ use rstest::rstest;
 use serde::Deserialize;
 use tempfile::TempDir;
 
-use crate::common::{glbx, ic};
+use crate::common::{ic, xcec};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,7 +56,7 @@ impl Part for Reader {
 /// `Imbalance`, as the process does at its start.
 fn declared() -> CustomSeries {
     venues::register_custom_data();
-    nautilus_serialization::ensure_custom_data_registered::<glbx::Imbalance>();
+    nautilus_serialization::ensure_custom_data_registered::<xcec::Imbalance>();
     let config: StandardConfig<Reader> = StandardConfig::load(&format!(
         r#"
         [data]
@@ -79,7 +79,7 @@ fn declared() -> CustomSeries {
 
 fn catalog() -> TempDir {
     let catalog = ic::catalog();
-    glbx::store_imbalances_as(catalog.path(), declared().data_type());
+    xcec::store_imbalances_as(catalog.path(), declared().data_type());
     catalog
 }
 
@@ -93,7 +93,7 @@ fn backtest(catalog: &TempDir) -> Backtest {
 fn value(data: &CustomData) -> f64 {
     data.data
         .as_any()
-        .downcast_ref::<glbx::Imbalance>()
+        .downcast_ref::<xcec::Imbalance>()
         .expect("an imbalance")
         .value
 }
@@ -207,7 +207,7 @@ fn a_feature_of_the_last_value_of_a_custom_series_of_the_catalog_s_reads_each_re
 
     let read = std::thread::spawn(move || {
         let series = declared();
-        let features = glbx::last_imbalance(&series);
+        let features = xcec::last_imbalance(&series);
         let read = Rc::new(RefCell::new(Vec::new()));
         let featured = Featured {
             core: core(),

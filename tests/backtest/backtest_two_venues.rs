@@ -1,6 +1,6 @@
 //! Tests a backtest on two venues.
 //!
-//! CME gold's book on GLBX (`common::glbx`) is the data. IC's gold (`common::ic`) is what trades.
+//! CME gold's book on XCEC (`common::xcec`) is the data. IC's gold (`common::ic`) is what trades.
 //! A strategy reading gold's book buys 10 oz of XAUUSD on IC's first hour bar. Each venue is
 //! simulated with the backtest's balance and keeps positions as the real one does
 //! (`venues::oms_type`). The report shows each venue's account.
@@ -22,7 +22,7 @@ use nautilus_trading::{
 };
 use rstest::rstest;
 
-use crate::common::{glbx, ic};
+use crate::common::{ic, xcec};
 
 #[derive(Debug, Default)]
 struct Record {
@@ -41,7 +41,7 @@ nautilus_strategy!(BookReader);
 impl DataActor for BookReader {
     fn on_start(&mut self) -> anyhow::Result<()> {
         self.subscribe_book_depth(
-            InstrumentId::from(glbx::INSTRUMENT_ID),
+            InstrumentId::from(xcec::INSTRUMENT_ID),
             BookType::L2_MBP,
             NonZeroUsize::new(10),
             None,
@@ -78,11 +78,11 @@ impl DataActor for BookReader {
 }
 
 #[rstest]
-fn golds_book_from_glbx_and_a_trade_on_ic_each_venue_with_its_account() {
+fn golds_book_from_xcec_and_a_trade_on_ic_each_venue_with_its_account() {
     let catalog = ic::catalog();
-    glbx::store(catalog.path());
+    xcec::store(catalog.path());
     let mut backtest = ic::backtest(&catalog);
-    backtest.bar_types.push(BarType::from(glbx::MINUTE_BARS));
+    backtest.bar_types.push(BarType::from(xcec::MINUTE_BARS));
     let record = Rc::new(RefCell::new(Record::default()));
     let reader = BookReader {
         core: StrategyCore::new(StrategyConfig {
@@ -113,10 +113,10 @@ fn golds_book_from_glbx_and_a_trade_on_ic_each_venue_with_its_account() {
         summary["account.ICMARKETS.balance.USD.total"],
         "1999998.80 USD"
     );
-    assert_eq!(summary["account.GLBX.balance.USD.total"], "2000000.00 USD");
+    assert_eq!(summary["account.XCEC.balance.USD.total"], "2000000.00 USD");
     let printed = report(&outcome);
     for line in [
-        "account.GLBX.balance.USD.total: 2000000.00 USD",
+        "account.XCEC.balance.USD.total: 2000000.00 USD",
         "account.ICMARKETS.balance.USD.total: 1999998.80 USD",
     ] {
         assert!(printed.contains(line), "{printed}");

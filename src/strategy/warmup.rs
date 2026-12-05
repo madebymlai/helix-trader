@@ -76,7 +76,7 @@
 //! (backtest) or `live_data_engine_config` (live). Both turn `time_bars_build_with_no_updates` off
 //! and build time bars `bar_build_delay` after their close.
 //!
-//! Bars on a futures root (`GC.GLBX`) are Nautilus' continuous bars. They are built from the trades
+//! Bars on a futures root (`GC.XCEC`) are Nautilus' continuous bars. They are built from the trades
 //! of the contract standing for the root and adjusted across its rolls (see
 //! `rolls::ContinuousBars`). The warmup requests them as `request_bars` of the bar type itself,
 //! with the root's `continuous_future_*` params. Nautilus builds such a request's bars into the
@@ -1480,7 +1480,7 @@ mod tests {
 
     #[rstest]
     fn a_live_warmup_requests_deltas_at_the_book_type_of_their_venue() {
-        let deltas = tick(NautilusDataType::OrderBookDelta, "GCZ26.GLBX");
+        let deltas = tick(NautilusDataType::OrderBookDelta, "GCZ26.XCEC");
         let warmup = Warmup::live(&reading_ticks(&[], vec![deltas.clone()]));
         let (mut probe, commands) = registered();
 
@@ -1507,11 +1507,11 @@ mod tests {
         let warmup = Warmup::live(&reading_ticks(
             &["XAUUSD.ICMARKETS-1-HOUR-MID-INTERNAL"],
             vec![
-                tick(NautilusDataType::TradeTick, "GC.GLBX"),
-                tick(NautilusDataType::OrderBookDepth, "GC.GLBX"),
+                tick(NautilusDataType::TradeTick, "GC.XCEC"),
+                tick(NautilusDataType::OrderBookDepth, "GC.XCEC"),
                 tick(NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS"),
-                tick(NautilusDataType::TradeTick, "GCZ26.GLBX"),
-                tick(NautilusDataType::OrderBookDelta, "GC.GLBX"),
+                tick(NautilusDataType::TradeTick, "GCZ26.XCEC"),
+                tick(NautilusDataType::OrderBookDelta, "GC.XCEC"),
             ],
         ));
         let (mut probe, commands) = registered();
@@ -1526,15 +1526,15 @@ mod tests {
                     vec![bars],
                 ),
                 (
-                    CatalogSeries::Ticks(tick(NautilusDataType::TradeTick, "GCZ26.GLBX")),
+                    CatalogSeries::Ticks(tick(NautilusDataType::TradeTick, "GCZ26.XCEC")),
                     vec![],
                 ),
                 (
-                    CatalogSeries::Ticks(tick(NautilusDataType::OrderBookDepth, "GCZ26.GLBX")),
+                    CatalogSeries::Ticks(tick(NautilusDataType::OrderBookDepth, "GCZ26.XCEC")),
                     vec![],
                 ),
                 (
-                    CatalogSeries::Ticks(tick(NautilusDataType::OrderBookDelta, "GCZ26.GLBX")),
+                    CatalogSeries::Ticks(tick(NautilusDataType::OrderBookDelta, "GCZ26.XCEC")),
                     vec![],
                 ),
             ]
@@ -1642,7 +1642,7 @@ mod tests {
     #[rstest]
     fn a_live_warmup_asks_no_definition_for_a_custom_series_under_an_instruments_id() {
         let warmup = Warmup::live(&DataRequirements {
-            custom: vec![imbalances("NVDA.XNAS"), imbalances("GC.GLBX")],
+            custom: vec![imbalances("NVDA.XNAS"), imbalances("GC.XCEC")],
             ..reading(&[])
         });
         let (mut probe, commands) = registered();
@@ -1657,7 +1657,7 @@ mod tests {
     #[rstest]
     fn a_live_warmup_requests_a_roots_custom_series_of_the_catalog_on_its_front_contract() {
         let warmup = Warmup::live(&DataRequirements {
-            custom: vec![imbalances("GC.GLBX")],
+            custom: vec![imbalances("GC.XCEC")],
             ..reading(&[])
         });
         let (mut probe, commands) = registered();
@@ -1678,7 +1678,7 @@ mod tests {
                 request.params.is_none(),
             ),
             (
-                &DataType::new("Imbalance", None, Some("GCZ26.GLBX".to_string())),
+                &DataType::new("Imbalance", None, Some("GCZ26.XCEC".to_string())),
                 ClientId::from("CATALOG"),
                 Some(at("2026-08-09T14:30:00Z")),
                 Some(at("2026-08-10T14:30:00Z")),
@@ -1776,8 +1776,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::the_root_alone(&["GC.GLBX"])]
-    #[case::the_root_and_its_contract(&["GC.GLBX", "GCZ26.GLBX"])]
+    #[case::the_root_alone(&["GC.XCEC"])]
+    #[case::the_root_and_its_contract(&["GC.XCEC", "GCZ26.XCEC"])]
     fn a_live_warmup_requests_a_roots_custom_series_once_on_the_contract_standing_for_it(
         #[case] identifiers: &[&str],
     ) {
@@ -1785,7 +1785,7 @@ mod tests {
 
         assert_eq!(
             requested_custom(custom),
-            [us10y_under("GCZ26.GLBX").data_type().clone()]
+            [us10y_under("GCZ26.XCEC").data_type().clone()]
         );
     }
 
@@ -1924,7 +1924,7 @@ mod tests {
 
     fn delta(sequence: u64, flags: u8) -> OrderBookDelta {
         OrderBookDelta::new(
-            InstrumentId::from("GCZ26.GLBX"),
+            InstrumentId::from("GCZ26.XCEC"),
             BookAction::Add,
             BookOrder::new(
                 OrderSide::Buy,
@@ -1970,7 +1970,7 @@ mod tests {
 
     fn deltas_at(at: u64) -> OrderBookDeltas {
         OrderBookDeltas::new(
-            InstrumentId::from("GCZ26.GLBX"),
+            InstrumentId::from("GCZ26.XCEC"),
             vec![delta(at, RecordFlag::F_LAST as u8)],
         )
     }
@@ -2148,9 +2148,9 @@ mod tests {
                 "ESM24.CME-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL",
             ],
             vec![
-                tick(NautilusDataType::TradeTick, "GCZ26.GLBX"),
-                tick(NautilusDataType::OrderBookDepth, "GCZ26.GLBX"),
-                tick(NautilusDataType::OrderBookDelta, "GCZ26.GLBX"),
+                tick(NautilusDataType::TradeTick, "GCZ26.XCEC"),
+                tick(NautilusDataType::OrderBookDepth, "GCZ26.XCEC"),
+                tick(NautilusDataType::OrderBookDelta, "GCZ26.XCEC"),
             ],
         ));
         let (mut probe, commands) = registered();
@@ -2247,7 +2247,7 @@ mod tests {
         }
     }
 
-    const XAU: &str = "GCZ26.GLBX";
+    const XAU: &str = "GCZ26.XCEC";
     const EUR: &str = "EURUSD.ICMARKETS";
 
     /// `time` on 2026-08-10, UTC, the day `registered` starts on.
@@ -2898,7 +2898,7 @@ mod tests {
         let after = warmup.on_historical_trades(&[trade("12:30:00", "12:30:00")]);
 
         let err = format!("{err:#}");
-        for part in ["incomplete", "quotes of GCZ26.GLBX"] {
+        for part in ["incomplete", "quotes of GCZ26.XCEC"] {
             assert!(err.contains(part), "{err}");
         }
         assert!(!warmup.is_warming());
@@ -2934,7 +2934,7 @@ mod tests {
         let (last, earlier) = answered.split_last().unwrap();
         assert!(earlier.iter().all(Result::is_ok), "{earlier:?}");
         let err = format!("{:#}", last.as_ref().expect_err("out of time order"));
-        for part in ["incomplete", "quotes of GCZ26.GLBX"] {
+        for part in ["incomplete", "quotes of GCZ26.XCEC"] {
             assert!(err.contains(part), "{err}");
         }
         assert!(!warmup.is_warming());
@@ -2943,8 +2943,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::deltas("deltas of GCZ26.GLBX")]
-    #[case::depth("depth of GCZ26.GLBX")]
+    #[case::deltas("deltas of GCZ26.XCEC")]
+    #[case::depth("depth of GCZ26.XCEC")]
     #[case::custom("custom data")]
     fn the_merge_counts_what_a_tick_keeps_on_the_heap_against_its_bound(#[case] series: &str) {
         let log = Rc::new(Log::default());
@@ -2958,8 +2958,8 @@ mod tests {
             .collect();
         let row = us10y_row("10", 4.5);
         let heap = match series {
-            "deltas of GCZ26.GLBX" => 10 * size_of::<OrderBookDelta>(),
-            "depth of GCZ26.GLBX" => size_of::<OrderBookDepth>(),
+            "deltas of GCZ26.XCEC" => 10 * size_of::<OrderBookDelta>(),
+            "depth of GCZ26.XCEC" => size_of::<OrderBookDepth>(),
             _ => size_of_val(&*row.data),
         };
         let bound = size_of::<Tick>() + heap - 1;
@@ -2970,8 +2970,8 @@ mod tests {
         );
 
         let err = match series {
-            "deltas of GCZ26.GLBX" => warmup.on_historical_book_deltas(&deltas),
-            "depth of GCZ26.GLBX" => warmup.on_historical_book_depth(&[depth_made(midnight)]),
+            "deltas of GCZ26.XCEC" => warmup.on_historical_book_deltas(&deltas),
+            "depth of GCZ26.XCEC" => warmup.on_historical_book_depth(&[depth_made(midnight)]),
             _ => warmup.on_historical_data(&probe, &vec![row]),
         }
         .expect_err("past the bound");
@@ -3012,7 +3012,7 @@ mod tests {
         );
     }
 
-    const XAU_HOURS: &str = "GCZ26.GLBX-1-HOUR-MID-INTERNAL";
+    const XAU_HOURS: &str = "GCZ26.XCEC-1-HOUR-MID-INTERNAL";
 
     fn bars_and_trades() -> DataRequirements {
         reading_ticks(&[XAU_HOURS], vec![tick(NautilusDataType::TradeTick, XAU)])
@@ -3371,7 +3371,7 @@ mod tests {
             .register_message_bus();
         nautilus_serialization::ensure_custom_data_registered::<Imbalance>();
         let at = |time: &str| -> Timestamp { format!("2026-08-10T{time}Z").parse().unwrap() };
-        let data_type = DataType::new("Imbalance", None, Some("GCZ26.GLBX".to_string()));
+        let data_type = DataType::new("Imbalance", None, Some("GCZ26.XCEC".to_string()));
         let points: Vec<CustomData> = [("13:00:00", 0.5), ("13:45:00", -0.25), ("14:15:00", 0.75)]
             .map(|(time, value)| {
                 let ts = UnixNanos::from(at(time));

@@ -36,7 +36,7 @@ pub mod pepperstone;
 
 use std::{cell::RefCell, collections::HashMap, num::NonZeroUsize, path::Path, rc::Rc};
 
-use ::lse::{LseDataClientConfig, LseDataClientFactory, LseRow};
+use ::lse::{CmeGroupVenue, LseDataClientConfig, LseDataClientFactory, LseRow};
 use anyhow::Context;
 use clap::Args;
 use ctrader::{
@@ -127,7 +127,8 @@ pub(crate) enum DefinitionsSource {
     /// Definitions are written before the node starts (`OkxHistory::write_definitions`).
     Okx,
     CTrader(CTraderBroker),
-    /// Datasets: `GLBX.MDP3` for `GLBX`, `XNAS.ITCH` for `XNAS`, `OPRA.PILLAR` for `OPRA`.
+    /// Datasets: `GLBX.MDP3` for the CME Group venues, `XNAS.ITCH` for `XNAS`, `OPRA.PILLAR` for
+    /// `OPRA`.
     Databento,
     Ib,
 }
@@ -276,10 +277,12 @@ impl Row {
 
     /// Returns the row of `venue`.
     ///
-    /// GLBX, XNAS and OPRA, as Databento names them, take their sources as follows:
+    /// The CME Group venues (`CmeGroupVenue`: `XCME`, `XCBT`, `XNYM`, `XCEC`), XNAS and OPRA, as
+    /// Databento names them, take their sources as follows:
     /// - Definitions come from Databento, as LSE publishes none.
     /// - History and live data come from LSE.
-    /// - Orders go through IB, whose adapter maps XNAS to NASDAQ.
+    /// - Orders go through IB, whose adapter maps XNAS to NASDAQ and each CME Group MIC to its
+    ///   exchange.
     ///
     /// LSEDGE, LSE's own series, has no broker. A venue without a row takes everything from IB.
     #[rustfmt::skip]
@@ -295,7 +298,8 @@ impl Row {
         match venue.as_str() {
             //                    definitions   history       live data  broker
             "OKX"    => Self::new(D::Okx,       H::Okx,       L::Okx,    Some(B::Okx)),
-            "GLBX"   => Self::new(D::Databento, H::Lse,       L::Lse,    Some(B::Ib)),
+            _ if CmeGroupVenue::of(venue).is_some()
+                     => Self::new(D::Databento, H::Lse,       L::Lse,    Some(B::Ib)),
             "XNAS"   => Self::new(D::Databento, H::Lse,       L::Lse,    Some(B::Ib)),
             "OPRA"   => Self::new(D::Databento, H::Lse,       L::Lse,    Some(B::Ib)),
             "LSEDGE" => Self::new(D::Catalog,   H::Lse,       L::Lse,    None),
@@ -304,30 +308,25 @@ impl Row {
     }
 }
 
-/// The options column of the routing table: the venues whose rows serve options, each with the
-/// form its contracts are named in and the data kinds of them its history serves and its live data
-/// streams.
-///
-/// Both copy LSE, the history and live data source of either venue: it serves CME options as
-/// trades and as candles of 1 minute or longer, refusing their quotes, and US options as trades,
-/// with no side (`lse::serves`, `lse::streams`, which take any GLBX or OPRA instrument alike). An
-/// option series reads no candles. Every other venue's row serves none.
-const OPTION_ROWS: [(&str, OptionsRow); 2] = [
-    (
-        "GLBX",
-        OptionsRow {
-            symbology: OptionSymbology::Cme,
-            kinds: &[NautilusDataType::TradeTick],
-        },
-    ),
-    (
-        "OPRA",
-        OptionsRow {
-            symbology: OptionSymbology::Osi,
-            kinds: &[NautilusDataType::TradeTick],
-        },
-    ),
-];
+/// The options column of the routing table's CME Group venues: each names its contracts in CME's
+/// form and serves them as `OPTION_KINDS`.
+const CME_GROUP_OPTIONS: OptionsRow = OptionsRow {
+    symbology: OptionSymbology::Cme,
+    kinds: OPTION_KINDS,
+};
+
+/// The options column of OPRA's row: it names its contracts in OCC's form and serves them as
+/// `OPTION_KINDS`.
+const OPRA_OPTIONS: OptionsRow = OptionsRow {
+    symbology: OptionSymbology::Osi,
+    kinds: OPTION_KINDS,
+};
+
+/// The data kinds of options that the history and live data of a row serving them give, copying
+/// LSE, the source of each: it serves CME options as trades and as candles of 1 minute or longer,
+/// refusing their quotes, and US options as trades, with no side (`lse::serves`, `lse::streams`,
+/// which take any CME Group or OPRA instrument alike). An option series reads no candles.
+const OPTION_KINDS: &[NautilusDataType] = &[NautilusDataType::TradeTick];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OptionsRow {
@@ -347,10 +346,22 @@ enum OptionSymbology {
 }
 
 impl OptionsRow {
+    /// Returns the options column of `venue`'s row, if its row serves options: a CME Group
+    /// venue's or OPRA's. Every other venue's row serves none.
     fn of(venue: Venue) -> Option<Self> {
-        OPTION_ROWS
-            .iter()
-            .find_map(|&(name, row)| (name == venue.as_str()).then_some(row))
+        if CmeGroupVenue::of(venue).is_some() {
+            Some(CME_GROUP_OPTIONS)
+        } else if venue.as_str() == "OPRA" {
+            Some(OPRA_OPTIONS)
+        } else {
+            None
+        }
+    }
+
+    /// The venues whose rows serve options, as an error names them.
+    fn venues() -> String {
+        let [cme, cbot, nymex, comex] = CmeGroupVenue::all();
+        format!("{cme}, {cbot}, {nymex}, {comex} and OPRA")
     }
 }
 
@@ -384,11 +395,10 @@ pub(crate) fn option_product(contract: &OptionContract) -> Option<OptionProduct>
 pub(crate) fn serves_options(series: &OptionSeries) -> anyhow::Result<()> {
     let venue = series.underlying().venue;
     let Some(row) = OptionsRow::of(venue) else {
-        let serving: Vec<&str> = OPTION_ROWS.iter().map(|&(name, _)| name).collect();
         anyhow::bail!(
             "{venue}'s routing row serves no options, so {series} cannot be read: the rows of {} \
              do",
-            serving.join(" and ")
+            OptionsRow::venues()
         );
     };
 
@@ -673,11 +683,12 @@ pub fn live_definitions_client(venue: Venue) -> ClientId {
         .map_or_else(|| row.live_data.client(), Broker::data_client)
 }
 
-/// How many contracts a live data source streams of a venue at once, in some data kinds: LSE's
-/// CME stream, at Level 1, as many as the CME key's plan holds.
+/// How many contracts a live data source streams of some venues at once, together, in some data
+/// kinds: LSE's CME stream, at Level 1, as many of the CME Group venues' as the CME key's plan
+/// holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamLimit {
-    venue: Venue,
+    venues: Vec<Venue>,
     kinds: Vec<NautilusDataType>,
     contracts: usize,
     /// What sets the limit, as an error names it.
@@ -685,16 +696,16 @@ pub struct StreamLimit {
 }
 
 impl StreamLimit {
-    /// Returns the limit of `contracts` at once of `venue` in `kinds`, set by `source`.
+    /// Returns the limit of `contracts` at once of `venues` together in `kinds`, set by `source`.
     #[must_use]
     pub fn new(
-        venue: Venue,
+        venues: Vec<Venue>,
         kinds: Vec<NautilusDataType>,
         contracts: usize,
         source: impl Into<String>,
     ) -> Self {
         Self {
-            venue,
+            venues,
             kinds,
             contracts,
             source: source.into(),
@@ -722,8 +733,12 @@ impl StreamLimits {
     pub fn refuse_past(&self, streamed: &[(NautilusDataType, InstrumentId)]) -> anyhow::Result<()> {
         for limit in &self.0 {
             let mut counted: Vec<InstrumentId> = Vec::new();
+
             for (kind, id) in streamed {
-                if id.venue == limit.venue && limit.kinds.contains(kind) && !counted.contains(id) {
+                if limit.venues.contains(&id.venue)
+                    && limit.kinds.contains(kind)
+                    && !counted.contains(id)
+                {
                     counted.push(*id);
                 }
             }
@@ -733,7 +748,12 @@ impl StreamLimits {
                  refuses one more by closing the stream, the other contracts' data with it: read \
                  fewer expiries or products, or a plan holding more",
                 counted.len(),
-                limit.venue,
+                limit
+                    .venues
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 limit.contracts,
                 limit.source
             );
@@ -743,9 +763,9 @@ impl StreamLimits {
 }
 
 /// Returns the limits of the contracts a live run reading `requirements` streams at once, read
-/// before anything connects: for an option series on `GLBX`, whose live data is LSE's CME stream,
-/// the Level 1 contracts the CME key's plan holds (`lse::stream_limit`), its sets' size known only
-/// once the definitions client answers at the start.
+/// before anything connects: for an option series on a CME Group venue, whose live data is LSE's
+/// CME stream, the Level 1 contracts the CME key's plan holds (`lse::stream_limit`), its sets'
+/// size known only once the definitions client answers at the start.
 ///
 /// # Errors
 ///
@@ -755,7 +775,7 @@ pub async fn stream_limits(requirements: &DataRequirements) -> anyhow::Result<St
     let lse_cme = requirements
         .options
         .iter()
-        .any(|series| series.underlying().venue == Venue::GLBX());
+        .any(|series| CmeGroupVenue::of(series.underlying().venue).is_some());
     let mut limits = Vec::new();
 
     if lse_cme {
@@ -766,8 +786,8 @@ pub async fn stream_limits(requirements: &DataRequirements) -> anyhow::Result<St
 
 /// Returns the client a live run asks the definitions of `series`' contracts expiring within
 /// `window` of, and the params of its request (`request_instruments`), as
-/// `live_definitions_client` names it for the series' venue: IB's for `GLBX` and `OPRA`, the
-/// brokers of the rows serving options (`ib::option_definitions`).
+/// `live_definitions_client` names it for the series' venue: IB's for the CME Group venues and
+/// `OPRA`, the brokers of the rows serving options (`ib::option_definitions`).
 ///
 /// # Errors
 ///
@@ -874,31 +894,32 @@ fn of_definitions_source(slices: &[SeriesSlice], source: DefinitionsSource) -> V
 /// Fills the catalog in `catalog_dir` with the instruments and series `requirements` reads over
 /// `[start, end]`.
 ///
-/// Each contract is filled over its slice, from the history source of its row. Custom series
-/// come from the row of their type (`CustomRow::of`).
+/// Each contract is filled over its slice, from the history source of its row. Custom series come
+/// from the row of their type (`CustomRow::of`).
 ///
 /// The cTrader brokers, OKX and LSE fill through a Nautilus node (`catalog::NodeFill`). IB fills
-/// the others without one, until its client answers with response envelopes, and connects only if
-/// it has instruments.
+/// the others without one, until its client answers with completed response envelopes, and
+/// connects only if it has instruments.
 ///
-/// Definitions come from the definitions source of each row. The GLBX, XNAS and OPRA definitions
-/// are asked of Databento's data client in LSE's fill, each within the end of its dataset.
+/// Definitions come from the definitions source of each row. The CME Group, XNAS and OPRA
+/// definitions are asked of Databento's data client in LSE's fill, each within the end of its
+/// dataset.
 ///
 /// An option series is filled contract by contract over the slices each is in the set
-/// (`option_slices`): its products' definitions are written first, the set computed from them,
-/// and its contracts' series filled from their row's history as any series.
+/// (`option_slices`): its products' definitions are written first, the set computed from them, and
+/// its contracts' series filled from their row's history as any series.
 ///
-/// Every series is checked against its history (`serves`, `serves_custom`, `ib::check_held`)
-/// before anything connects. A source with nothing missing reads no credential, apart from IB's
-/// connection and Databento's, which an option series always asks for its products' definitions.
+/// Every series is checked against its history (`serves`, `serves_custom`, `ib::check_held`) before
+/// anything connects. A source with nothing missing reads no credential, apart from IB's connection
+/// and Databento's, which an option series always asks for its products' definitions.
 ///
 /// # Errors
 ///
 /// Returns an error if:
 /// - A venue's history or a custom series' type's does not serve a series, before anything
 ///   connects.
-/// - `option_slices` fails, before the node runs: `DATABENTO_API_KEY` missing, Databento's
-///   refusal, or a product with no definition or on another underlying.
+/// - `option_slices` fails, before the node runs: `DATABENTO_API_KEY` missing, Databento's refusal,
+///   or a product with no definition or on another underlying.
 /// - IB holds no bars of a series as old as its slice, before anything connects.
 /// - The catalog cannot be read.
 /// - `DATABENTO_API_KEY` is missing while Databento has a definition to give.
@@ -1004,7 +1025,8 @@ pub async fn fill_history(
     node.run(catalog_dir, || Rc::new(RefCell::new(LiveClock::default())))
         .await?;
 
-    // Temporary until nautilus_trader#5472 is fixed: IB then fills through the node
+    // Temporary until Nautilus sends IB's answers as completed envelopes (helix-trader#4): IB
+    // then fills through the node
     if !ib_ids.is_empty() {
         let ib = IbHistory::connect(
             venues.ib.client_id,
@@ -1054,7 +1076,7 @@ impl LiveRoutes {
     ///
     /// - Each instrument goes to the clients of its live data source, and to IB's too if IB is
     ///   its broker. IB's execution client resolves the instruments of its orders from those its
-    ///   data client loads (`load_ids`), so GLBX, XNAS and OPRA go to both.
+    ///   data client loads (`load_ids`), so the CME Group venues, XNAS and OPRA go to both.
     /// - IB's data client is routed the venues whose live data is IB's, once each.
     /// - Each custom series goes to the live data source of its type, once, whether or not an
     ///   instrument routes to it.
@@ -1487,7 +1509,7 @@ mod tests {
 
     #[rstest]
     #[case::an_ib_instrument(ticks(&[]), "SXR8.IBIS")]
-    #[case::glbx(ticks(&[(NautilusDataType::QuoteTick, "GCZ26.GLBX")]), "GCZ26.GLBX")]
+    #[case::a_cme_group_contract(ticks(&[(NautilusDataType::QuoteTick, "GCZ26.XCEC")]), "GCZ26.XCEC")]
     #[case::an_option(
         ticks(&[(NautilusDataType::TradeTick, "AAPL  261120C00355000.OPRA")]),
         "AAPL  261120C00355000.OPRA"
@@ -1621,7 +1643,7 @@ mod tests {
         store_quotes(&catalog, &[quote("XAUUSD.ICMARKETS")]);
         store_quotes(&catalog, &[quote("XAUUSD.PEPPERSTONE")]);
         catalog
-            .write_to_parquet(&[trade("GCZ26.GLBX")], from, to, None)
+            .write_to_parquet(&[trade("GCZ26.XCEC")], from, to, None)
             .unwrap();
         catalog
             .write_to_parquet(&[trade(SWAP)], from, to, None)
@@ -1640,7 +1662,7 @@ mod tests {
         let requirements = ticks(&[
             (NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS"),
             (NautilusDataType::QuoteTick, "XAUUSD.PEPPERSTONE"),
-            (NautilusDataType::TradeTick, "GCZ26.GLBX"),
+            (NautilusDataType::TradeTick, "GCZ26.XCEC"),
             (NautilusDataType::TradeTick, SWAP),
         ]);
 
@@ -1657,7 +1679,7 @@ mod tests {
 
     /// A type that no row routes belongs to the catalog, so a fill hands it to no source.
     #[rstest]
-    #[case::an_instrument_s_custom_data(vec![imbalances("GCZ26.GLBX"), imbalances("GC.GLBX")])]
+    #[case::an_instrument_s_custom_data(vec![imbalances("GCZ26.XCEC"), imbalances("GC.XCEC")])]
     #[case::a_custom_series_of_no_instrument(vec![signal()])]
     #[tokio::test]
     async fn a_fill_hands_a_custom_series_of_a_type_with_no_row_to_no_source(
@@ -1667,11 +1689,11 @@ mod tests {
         let catalog = ParquetDataCatalog::new(dir.path(), None, None, None, None);
         let (from, to) = (Some(at(FILL_START).into()), Some(at(FILL_END).into()));
         catalog
-            .write_to_parquet(&[trade("GCZ26.GLBX")], from, to, None)
+            .write_to_parquet(&[trade("GCZ26.XCEC")], from, to, None)
             .unwrap();
         let requirements = DataRequirements {
             custom,
-            ..ticks(&[(NautilusDataType::TradeTick, "GCZ26.GLBX")])
+            ..ticks(&[(NautilusDataType::TradeTick, "GCZ26.XCEC")])
         };
 
         fill_history(
@@ -1688,7 +1710,7 @@ mod tests {
     fn gold_options() -> OptionSeries {
         OptionSeries::new(
             NautilusDataType::TradeTick,
-            InstrumentId::from("GC.GLBX"),
+            InstrumentId::from("GC.XCEC"),
             vec![OptionProduct::new("OG").unwrap()],
             NonZeroUsize::MIN,
         )
@@ -1716,41 +1738,6 @@ mod tests {
         );
     }
 
-    /// IB's adapter loads a future's option chain on the future's exchange, which a GLBX id does
-    /// not give (`ib::option_definitions`).
-    #[tokio::test]
-    async fn a_live_run_of_options_on_a_product_whose_ib_exchange_is_unknown_is_refused_naming_it()
-    {
-        let es = OptionSeries::new(
-            NautilusDataType::TradeTick,
-            InstrumentId::from("ESH27.GLBX"),
-            vec![OptionProduct::new("ES").unwrap()],
-            NonZeroUsize::MIN,
-        )
-        .unwrap();
-        let requirements = DataRequirements {
-            options: vec![es.clone()],
-            ..ticks(&[])
-        };
-
-        let Err(e) = live_clients(
-            &requirements,
-            &[InstrumentId::from("SXR8.IBIS")],
-            &live_args(),
-            Path::new("catalog"),
-        )
-        .await
-        else {
-            panic!("set up the clients of a run reading ES's options");
-        };
-
-        let err = e.to_string();
-        assert!(
-            err.contains(&es.to_string()) && err.contains("GC") && !err.contains("--account"),
-            "{err}"
-        );
-    }
-
     fn options_on(underlying: &str, product: &str) -> OptionSeries {
         OptionSeries::new(
             NautilusDataType::TradeTick,
@@ -1761,57 +1748,57 @@ mod tests {
         .unwrap()
     }
 
-    /// IB's adapter writes a contract under the venue of the first symbol of its config's map
-    /// that the contract's symbol starts with, in no set order (`symbol_mic_venue`), so two series
-    /// whose IB symbols start alike on different venues would put one's contracts on the other's
-    /// venue in some runs. The run is refused before anything connects, naming both; on one venue
-    /// they agree.
+    /// IB's adapter config maps an IB symbol to one venue (`symbol_to_mic_venue`), so two series
+    /// of one IB symbol on different venues, GC on XCEC and on OPRA, would put one's contracts on
+    /// the other's venue. The run is refused before anything connects, naming both. Series whose
+    /// IB symbols only start alike, G or GCI on OPRA beside GC on XCEC, are not: the adapter
+    /// writes a contract under the venue of the longest symbol its own starts with
+    /// (`symbol_mic_venue`), each series' own.
     #[tokio::test]
-    async fn a_live_run_of_option_series_whose_ib_symbols_overlap_across_venues_is_refused() {
+    async fn a_live_run_of_option_series_of_one_ib_symbol_on_two_venues_is_refused() {
         let gold = gold_options();
+        let other = options_on("GC.OPRA", "GC");
+        let requirements = DataRequirements {
+            options: vec![gold.clone(), other.clone()],
+            ..ticks(&[])
+        };
 
-        for other in [options_on("G.OPRA", "G"), options_on("GCI.OPRA", "GCI")] {
+        let Err(e) = live_clients(&requirements, &[], &live_args(), Path::new("catalog")).await
+        else {
+            panic!("set up the clients of a run reading {gold} and {other}");
+        };
+
+        let err = e.to_string();
+        assert!(
+            err.contains(&gold.to_string())
+                && err.contains(&other.to_string())
+                && !err.contains("--account"),
+            "{err}"
+        );
+
+        for alike in [options_on("G.OPRA", "G"), options_on("GCI.OPRA", "GCI")] {
             let requirements = DataRequirements {
-                options: vec![gold.clone(), other.clone()],
+                options: vec![gold.clone(), alike.clone()],
                 ..ticks(&[])
             };
 
             let Err(e) = live_clients(&requirements, &[], &live_args(), Path::new("catalog")).await
             else {
-                panic!("set up the clients of a run reading {gold} and {other}");
+                panic!("set up the clients of a run with no IB account");
             };
 
-            let err = e.to_string();
-            assert!(
-                err.contains(&gold.to_string())
-                    && err.contains(&other.to_string())
-                    && !err.contains("--account"),
-                "{err}"
-            );
+            assert!(e.to_string().contains("--account"), "{alike}: {e}");
         }
-        let one_venue = DataRequirements {
-            options: vec![
-                options_on("SPX.OPRA", "SPX"),
-                options_on("SPXW.OPRA", "SPXW"),
-            ],
-            ..ticks(&[])
-        };
-
-        let Err(e) = live_clients(&one_venue, &[], &live_args(), Path::new("catalog")).await else {
-            panic!("set up the clients of a run with no IB account");
-        };
-
-        assert!(e.to_string().contains("--account"), "{e}");
     }
 
     /// IB's data client loads every instrument the run trades or reads on IB under the venue its
-    /// config maps the first symbol it starts with to, so a stock whose IB symbol starts with an
-    /// option series' underlying's, GCI on NYSE beside GC.GLBX's options, would be written under
-    /// GLBX. The run is refused before anything connects, naming both; a stock that starts
+    /// config maps the longest symbol it starts with to, so a stock whose IB symbol starts with an
+    /// option series' underlying's, GCI on NYSE beside G.OPRA's options, would be written under
+    /// OPRA. The run is refused before anything connects, naming both; a stock that starts
     /// otherwise, SXR8, is not.
     #[tokio::test]
     async fn a_live_run_of_an_ib_instrument_whose_symbol_starts_as_an_option_series_is_refused() {
-        let gold = gold_options();
+        let gold = options_on("G.OPRA", "G");
         let requirements = DataRequirements {
             options: vec![gold.clone()],
             ..ticks(&[])
@@ -1863,12 +1850,12 @@ mod tests {
             .as_any()
             .downcast_ref::<LseDataClientConfig>()
             .unwrap();
-        assert_eq!(config.option_underlyings, [InstrumentId::from("GC.GLBX")]);
+        assert_eq!(config.option_underlyings, [InstrumentId::from("GC.XCEC")]);
         assert_eq!(
             lse.data_routing,
             RoutingConfig {
                 default: false,
-                venues: Some(vec!["GLBX".to_string()])
+                venues: Some(vec!["XCEC".to_string()])
             }
         );
     }
@@ -2081,11 +2068,11 @@ mod tests {
         assert_eq!(node.asked(), []);
     }
 
-    /// GC.GLBX rolls from GCQ26 to GCZ26 at 00:00 UTC on 29 July 2026.
+    /// GC.XCEC rolls from GCQ26 to GCZ26 at 00:00 UTC on 29 July 2026.
     #[rstest]
     fn each_history_source_takes_the_slices_of_its_own_contracts() {
         let requirements = ticks(&[
-            (NautilusDataType::TradeTick, "GC.GLBX"),
+            (NautilusDataType::TradeTick, "GC.XCEC"),
             (NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS"),
             (NautilusDataType::QuoteTick, "XAUUSD.PEPPERSTONE"),
             (NautilusDataType::TradeTick, "BTC-USDT-SWAP.OKX"),
@@ -2102,7 +2089,7 @@ mod tests {
 
         assert_eq!(
             contracts(HistorySource::Lse),
-            ["GCQ26.GLBX", "GCZ26.GLBX", "GOLD-FUTURES.LSEDGE"]
+            ["GCQ26.XCEC", "GCZ26.XCEC", "GOLD-FUTURES.LSEDGE"]
         );
         assert_eq!(
             contracts(HistorySource::CTrader(ic::BROKER)),
@@ -2119,7 +2106,7 @@ mod tests {
     #[rstest]
     #[case::icmarkets("ICMARKETS", true)]
     #[case::okx("OKX", true)]
-    #[case::glbx("GLBX", true)]
+    #[case::xcec("XCEC", true)]
     #[case::ibis("IBIS", true)]
     #[case::lsedge("LSEDGE", false)]
     fn every_venue_has_a_broker_but_lsedge(#[case] venue: &str, #[case] has: bool) {
@@ -2189,7 +2176,7 @@ mod tests {
     #[rstest]
     #[case::icmarkets("ICMARKETS", OmsType::Hedging)]
     #[case::pepperstone("PEPPERSTONE", OmsType::Hedging)]
-    #[case::glbx("GLBX", OmsType::Netting)]
+    #[case::xcec("XCEC", OmsType::Netting)]
     #[case::okx("OKX", OmsType::Netting)]
     #[case::ibis("IBIS", OmsType::Netting)]
     #[case::cme("CME", OmsType::Netting)]
@@ -2209,7 +2196,7 @@ mod tests {
     #[case::icmarkets("ICMARKETS", EquitySource::Portfolio)]
     #[case::pepperstone("PEPPERSTONE", EquitySource::Portfolio)]
     #[case::okx("OKX", EquitySource::Portfolio)]
-    #[case::glbx("GLBX", EquitySource::BalanceTotals)]
+    #[case::xcec("XCEC", EquitySource::BalanceTotals)]
     #[case::ibis("IBIS", EquitySource::BalanceTotals)]
     #[case::idealpro("IDEALPRO", EquitySource::BalanceTotals)]
     #[case::lsedge("LSEDGE", EquitySource::Portfolio)]
@@ -2224,7 +2211,7 @@ mod tests {
     #[case::icmarkets("ICMARKETS", true)]
     #[case::pepperstone("PEPPERSTONE", true)]
     #[case::okx("OKX", false)]
-    #[case::glbx("GLBX", false)]
+    #[case::xcec("XCEC", false)]
     #[case::ibis("IBIS", false)]
     #[case::idealpro("IDEALPRO", false)]
     #[case::lsedge("LSEDGE", false)]
@@ -2328,9 +2315,9 @@ mod tests {
         use NautilusDataType as D;
         assert_serves(
             &[
-                ticks_of(D::QuoteTick, "GCZ26.GLBX"),
-                ticks_of(D::TradeTick, "GCZ26.GLBX"),
-                ticks_of(D::OrderBookDepth, "GCZ26.GLBX"),
+                ticks_of(D::QuoteTick, "GCZ26.XCEC"),
+                ticks_of(D::TradeTick, "GCZ26.XCEC"),
+                ticks_of(D::OrderBookDepth, "GCZ26.XCEC"),
                 ticks_of(D::OrderBookDelta, "NVDA.XNAS"),
                 ticks_of(D::TradeTick, "GOLD-FUTURES.LSEDGE"),
                 ticks_of(D::QuoteTick, "SPX-INDICES.LSEDGE"),
@@ -2340,7 +2327,7 @@ mod tests {
             ],
             &[
                 ticks_of(D::TradeTick, "SPX-INDICES.LSEDGE"),
-                bars_of("GCZ26.GLBX-1-MINUTE-LAST-EXTERNAL"),
+                bars_of("GCZ26.XCEC-1-MINUTE-LAST-EXTERNAL"),
                 bars_of("NVDA.XNAS-1-MINUTE-LAST-EXTERNAL"),
                 bars_of("GOLD-FUTURES.LSEDGE-1-DAY-LAST-EXTERNAL"),
                 bars_of("GOLD-FUTURES.LSEDGE-1-MINUTE-MID-EXTERNAL"),
@@ -2471,7 +2458,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::glbx("GLBX", Some(lse_book()))]
+    #[case::xcme("XCME", Some(lse_book()))]
+    #[case::xcbt("XCBT", Some(lse_book()))]
+    #[case::xnym("XNYM", Some(lse_book()))]
+    #[case::xcec("XCEC", Some(lse_book()))]
+    #[case::glbx("GLBX", Some(ib_book()))]
     #[case::xnas("XNAS", Some(lse_book()))]
     #[case::opra("OPRA", Some(lse_book()))]
     #[case::lsedge("LSEDGE", Some(lse_book()))]
@@ -2702,7 +2693,7 @@ mod tests {
                 lse,
                 instrument_ids(&[
                     "GOLD-FUTURES.LSEDGE",
-                    "GCZ26.GLBX",
+                    "GCZ26.XCEC",
                     "NVDA.XNAS",
                     "AAPL  261120C00355000.OPRA",
                 ]),
@@ -2807,8 +2798,8 @@ mod tests {
     }
 
     /// A subscription that streams nothing answers `Ok` unconnected, as Nautilus' `DataClient`
-    /// defaults do after logging "Handler not implemented", or as IB's client does for `L3_MBO` book
-    /// deltas.
+    /// defaults do after logging "Handler not implemented", or as IB's client does for `L3_MBO`
+    /// book deltas.
     fn streams_none(client: &mut dyn DataClient, subscription: Option<SubscribeCommand>) -> bool {
         let Some(subscription) = subscription else {
             return true;
@@ -2839,7 +2830,7 @@ mod tests {
         };
         let lse_venues = ids(&[
             "GOLD-FUTURES.LSEDGE",
-            "GCZ26.GLBX",
+            "GCZ26.XCEC",
             "NVDA.XNAS",
             "AAPL  261120C00355000.OPRA",
         ]);
@@ -2880,7 +2871,7 @@ mod tests {
     #[case::icmarkets("ICMARKETS", true)]
     #[case::pepperstone("PEPPERSTONE", true)]
     #[case::okx("OKX", true)]
-    #[case::glbx("GLBX", false)]
+    #[case::xcec("XCEC", false)]
     #[case::ibis("IBIS", false)]
     #[case::idealpro("IDEALPRO", false)]
     #[case::lsedge("LSEDGE", false)]
@@ -2897,15 +2888,19 @@ mod tests {
     #[case::an_okx_swap("BTC-USDT-SWAP.OKX", okx_row())]
     #[case::ic_s_gold("XAUUSD.ICMARKETS", ctrader_row(ic::BROKER))]
     #[case::pepperstone_s_gold("XAUUSD.PEPPERSTONE", ctrader_row(pepperstone::BROKER))]
-    #[case::a_glbx_contract("GCZ26.GLBX", exchange_row())]
-    #[case::a_glbx_root("GC.GLBX", exchange_row())]
-    #[case::a_databento_continuous_symbol("GC.v.0.GLBX", exchange_row())]
+    #[case::a_cme_contract("ESZ26.XCME", exchange_row())]
+    #[case::a_cbot_contract("ZNH27.XCBT", exchange_row())]
+    #[case::a_nymex_contract("CLZ26.XNYM", exchange_row())]
+    #[case::a_comex_contract("GCZ26.XCEC", exchange_row())]
+    #[case::a_comex_root("GC.XCEC", exchange_row())]
+    #[case::a_databento_continuous_symbol("GC.v.0.XCEC", exchange_row())]
     #[case::an_xnas_stock("NVDA.XNAS", exchange_row())]
     #[case::an_xnas_stock_with_a_space("BRK B.XNAS", exchange_row())]
     #[case::an_opra_contract("AAPL  261120C00355000.OPRA", exchange_row())]
     #[case::an_ibis_etf("SXR8.IBIS", ib_row())]
-    #[case::a_cme_contract("ESZ26.CME", ib_row())]
-    #[case::a_comex_contract("GCZ26.XCEC", ib_row())]
+    #[case::an_ib_cme_contract("ESZ26.CME", ib_row())]
+    #[case::a_cme_globex_contract("GCZ26.GLBX", ib_row())]
+    #[case::a_databento_spread_venue_s_contract("ESU26-ESM27.CBCM", ib_row())]
     #[case::an_idealpro_pair("EUR/USD.IDEALPRO", ib_row())]
     #[case::a_venue_of_no_row("BTC-USDT-SWAP.BINANCE", ib_row())]
     fn each_instrument_routes_to_the_row_of_its_venue(#[case] id: &str, #[case] row: Row) {
@@ -2930,8 +2925,9 @@ mod tests {
         }
     }
 
-    /// A row belongs to the venue, so a GLBX root and a Databento continuous symbol take the GLBX
-    /// row too, though LSE's client refuses the latter, as it serves dated contracts alone.
+    /// The row of each CME Group venue. A row belongs to the venue, so a root and a Databento
+    /// continuous symbol take it too, though LSE's client refuses the latter, as it serves dated
+    /// contracts alone.
     fn exchange_row() -> Row {
         Row {
             definitions: DefinitionsSource::Databento,
@@ -2963,7 +2959,7 @@ mod tests {
     fn each_instrument_goes_to_the_clients_of_its_live_data_and_of_its_broker() {
         let routes = LiveRoutes::of(
             &[
-                InstrumentId::from("GCZ26.GLBX"),
+                InstrumentId::from("GCZ26.XCEC"),
                 InstrumentId::from("GOLD-FUTURES.LSEDGE"),
                 InstrumentId::from("SXR8.IBIS"),
                 InstrumentId::from("NVDA.XNAS"),
@@ -2981,13 +2977,13 @@ mod tests {
                 okx: vec![InstrumentId::from("BTC-USDT-SWAP.OKX")],
                 ctrader: vec![(ic::BROKER, InstrumentId::from("XAUUSD.ICMARKETS"))],
                 lse: vec![
-                    InstrumentId::from("GCZ26.GLBX"),
+                    InstrumentId::from("GCZ26.XCEC"),
                     InstrumentId::from("GOLD-FUTURES.LSEDGE"),
                     InstrumentId::from("NVDA.XNAS"),
                     InstrumentId::from("AAPL  261120C00355000.OPRA")
                 ],
                 ib: vec![
-                    InstrumentId::from("GCZ26.GLBX"),
+                    InstrumentId::from("GCZ26.XCEC"),
                     InstrumentId::from("SXR8.IBIS"),
                     InstrumentId::from("NVDA.XNAS"),
                     InstrumentId::from("AAPL  261120C00355000.OPRA")
@@ -3065,11 +3061,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::glbx(&["GCZ26.GLBX", "GCG27.GLBX"], "GLBX")]
-    #[case::opra(&["AAPL  261120C00355000.OPRA", "AAPL  261120P00355000.OPRA"], "OPRA")]
-    fn lse_s_client_streams_exchange_contracts_routed_their_venue_with_no_execution_client(
+    #[case::comex(&["GCZ26.XCEC", "GCG27.XCEC"], &["XCEC"])]
+    #[case::cme_and_comex(&["ESZ26.XCME", "GCZ26.XCEC"], &["XCME", "XCEC"])]
+    #[case::opra(&["AAPL  261120C00355000.OPRA", "AAPL  261120P00355000.OPRA"], &["OPRA"])]
+    fn lse_s_client_streams_exchange_contracts_routed_their_venues_with_no_execution_client(
         #[case] ids: &[&str],
-        #[case] venue: &str,
+        #[case] venues: &[&str],
     ) {
         let clients = lse::live_clients(&instrument_ids(ids), &[]);
 
@@ -3077,7 +3074,10 @@ mod tests {
         assert!(clients.exec.is_none());
         assert_eq!(
             (clients.data_routing.default, clients.data_routing.venues),
-            (false, Some(vec![venue.to_string()]))
+            (
+                false,
+                Some(venues.iter().map(ToString::to_string).collect())
+            )
         );
         let config = clients
             .data_config
@@ -3184,9 +3184,9 @@ mod tests {
 
     #[rstest]
     #[case::an_exchange_run(
-        &["GCZ26.GLBX", "GCG27.GLBX", "NVDA.XNAS", "AAPL  261120C00355000.OPRA"],
+        &["GCZ26.XCEC", "GCG27.XCEC", "NVDA.XNAS", "AAPL  261120C00355000.OPRA"],
         &[
-            ("GLBX", "GCZ26.GLBX", "LSE", "IB"),
+            ("XCEC", "GCZ26.XCEC", "LSE", "IB"),
             ("XNAS", "NVDA.XNAS", "LSE", "IB"),
             ("OPRA", "AAPL  261120C00355000.OPRA", "LSE", "IB"),
         ]
@@ -3210,7 +3210,7 @@ mod tests {
     fn the_table_s_venues_are_their_adapters() {
         assert_eq!(Row::of(*OKX_VENUE).history, HistorySource::Okx);
         assert_eq!(
-            Row::of(Venue::GLBX()).definitions,
+            Row::of(Venue::XCEC()).definitions,
             DefinitionsSource::Databento
         );
         assert_eq!(Row::of(*LSEDGE_VENUE).history, HistorySource::Lse);
@@ -3258,7 +3258,7 @@ mod tests {
     #[case::okx("BTC-USDT-SWAP.OKX", "OKX")]
     #[case::icmarkets("XAUUSD.ICMARKETS", "ICMARKETS")]
     #[case::pepperstone("XAUUSD.PEPPERSTONE", "PEPPERSTONE")]
-    #[case::glbx("GCZ26.GLBX", "IB")]
+    #[case::xcec("GCZ26.XCEC", "IB")]
     #[case::xnas("NVDA.XNAS", "IB")]
     #[case::opra("AAPL  261120C00355000.OPRA", "IB")]
     #[case::ibis("SXR8.IBIS", "IB")]
@@ -3278,9 +3278,9 @@ mod tests {
     /// LSE streams none of these series, so each is refused before anything connects, where OKX's
     /// clients would fail on their missing environment.
     #[rstest]
-    #[case::a_glbx_contract_s_external_bars(
-        reading(&["GCZ26.GLBX-1-MINUTE-LAST-EXTERNAL"]),
-        "GCZ26.GLBX-1-MINUTE-LAST-EXTERNAL"
+    #[case::a_cme_group_contract_s_external_bars(
+        reading(&["GCZ26.XCEC-1-MINUTE-LAST-EXTERNAL"]),
+        "GCZ26.XCEC-1-MINUTE-LAST-EXTERNAL"
     )]
     #[case::an_lsedge_series_trades(
         ticks(&[(NautilusDataType::TradeTick, "GOLD-FUTURES.LSEDGE")]),
@@ -3313,8 +3313,8 @@ mod tests {
         };
         let loaded = [
             InstrumentId::from(SWAP),
-            InstrumentId::from("GCZ26.GLBX"),
-            InstrumentId::from("GCG27.GLBX"),
+            InstrumentId::from("GCZ26.XCEC"),
+            InstrumentId::from("GCG27.XCEC"),
             InstrumentId::from("GOLD-FUTURES.LSEDGE"),
             InstrumentId::from("AAPL  261120C00355000.OPRA"),
         ];
@@ -3415,8 +3415,8 @@ mod tests {
 
     #[rstest]
     #[case::the_tests_signal(signal())]
-    #[case::a_root_s_imbalances(imbalances("GC.GLBX"))]
-    #[case::a_contract_s_imbalances(imbalances("GCZ26.GLBX"))]
+    #[case::a_root_s_imbalances(imbalances("GC.XCEC"))]
+    #[case::a_contract_s_imbalances(imbalances("GCZ26.XCEC"))]
     #[tokio::test]
     async fn a_run_reading_a_custom_series_of_a_type_with_no_row_is_refused_naming_it_before_anything_connects(
         #[case] series: CustomSeries,

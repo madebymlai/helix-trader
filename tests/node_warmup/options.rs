@@ -3,12 +3,12 @@
 //! A model strategy reads gold's OG options at their nearest expiry on a Nautilus node, through
 //! its `ModelHandle` in live mode: the series' definitions asked first, the rest once they are
 //! answered (`model::handle`). Two fake clients answer as the venues' Nautilus clients do:
-//! - One named as IB's data client, the definitions client of GLBX, answers the definitions
+//! - One named as IB's data client, the definitions client of XCEC, answers the definitions
 //!   request with OG's options, each stamped when it loads them, and the GC futures they sit on
 //!   only if a contract of the request builds the futures chain: Nautilus' IB client answers an
 //!   options chain with the options alone (`load_contract_spec`, which lists the futures it loads
 //!   for the chain's underlyings only with `build_futures_chain`).
-//! - One on GLBX's route, as LSE's, answers each trades request with no trade and records the
+//! - One on XCEC's route, as LSE's, answers each trades request with no trade and records the
 //!   subscriptions, refusing the request and the subscription of an instrument its cache does not
 //!   define, as LSE's client does, which reads its prices at the definition's precision.
 //!
@@ -400,7 +400,7 @@ const TRADES: Declared<TradesArgs> = Declared::new("trades");
 fn gold_options() -> OptionSeries {
     OptionSeries::new(
         NautilusDataType::TradeTick,
-        InstrumentId::from("GC.GLBX"),
+        InstrumentId::from("GC.XCEC"),
         vec![OptionProduct::new("OG").unwrap()],
         std::num::NonZeroUsize::new(1).unwrap(),
     )
@@ -542,7 +542,7 @@ fn run_answering(
                 Box::new(FakeConfig),
                 RoutingConfig {
                     default: false,
-                    venues: Some(vec!["GLBX".to_string()]),
+                    venues: Some(vec!["XCEC".to_string()]),
                 },
             )
             .unwrap()
@@ -589,18 +589,18 @@ fn ids(ids: &[&str]) -> Vec<InstrumentId> {
 fn a_live_series_reads_the_contracts_its_definitions_client_lists_and_rotates_at_the_expiry() {
     let ran = run(|front, next| {
         vec![
-            option("OGF27 C3700.GLBX", "GCG27", front),
-            option("OGF27 P3700.GLBX", "GCG27", front),
-            option("OGG27 C3700.GLBX", "GCJ27", next),
-            future("GCG27.GLBX", next),
-            future("GCJ27.GLBX", UnixNanos::from(next.as_u64() + DAY_NS)),
+            option("OGF27 C3700.XCEC", "GCG27", front),
+            option("OGF27 P3700.XCEC", "GCG27", front),
+            option("OGG27 C3700.XCEC", "GCJ27", next),
+            future("GCG27.XCEC", next),
+            future("GCJ27.XCEC", UnixNanos::from(next.as_u64() + DAY_NS)),
         ]
     });
 
     assert_eq!(ran.shutdowns, ["the front expiry rotated"]);
     assert_eq!(ran.asked.undefined, []);
     let [(venue, params)] = <[_; 1]>::try_from(ran.asked.definitions).unwrap();
-    assert_eq!(venue, Some(Venue::new("GLBX")));
+    assert_eq!(venue, Some(Venue::new("XCEC")));
     assert_eq!(params["ib_contracts"][0]["symbol"], "GC");
     let mut warmed = ran.asked.trades.clone();
     warmed.sort();
@@ -608,28 +608,28 @@ fn a_live_series_reads_the_contracts_its_definitions_client_lists_and_rotates_at
     assert_eq!(
         warmed,
         [
-            (InstrumentId::from("GCG27.GLBX"), hour),
-            (InstrumentId::from("OGF27 C3700.GLBX"), hour),
-            (InstrumentId::from("OGF27 P3700.GLBX"), hour),
+            (InstrumentId::from("GCG27.XCEC"), hour),
+            (InstrumentId::from("OGF27 C3700.XCEC"), hour),
+            (InstrumentId::from("OGF27 P3700.XCEC"), hour),
         ]
     );
     assert_eq!(
         ran.asked.subscribed,
         ids(&[
-            "OGF27 C3700.GLBX",
-            "OGF27 P3700.GLBX",
-            "GCG27.GLBX",
-            "OGG27 C3700.GLBX",
-            "GCJ27.GLBX",
+            "OGF27 C3700.XCEC",
+            "OGF27 P3700.XCEC",
+            "GCG27.XCEC",
+            "OGG27 C3700.XCEC",
+            "GCJ27.XCEC",
         ])
     );
 
     // The node's stop then drops the rest
     assert!(
         ran.asked.unsubscribed.starts_with(&ids(&[
-            "OGF27 C3700.GLBX",
-            "OGF27 P3700.GLBX",
-            "GCG27.GLBX"
+            "OGF27 C3700.XCEC",
+            "OGF27 P3700.XCEC",
+            "GCG27.XCEC"
         ])),
         "{:?}",
         ran.asked.unsubscribed
@@ -649,7 +649,7 @@ fn a_start_failing_on_the_definitions_answer_stops_the_node_unread(
     #[case] windows: &[u64],
 ) {
     let ran = run_answering(
-        |front, _| vec![option("OG1F27 C3700.GLBX", "GCG27", front)],
+        |front, _| vec![option("OG1F27 C3700.XCEC", "GCG27", front)],
         answer,
         StreamLimits::default(),
     );
@@ -674,13 +674,13 @@ fn a_start_failing_on_the_definitions_answer_stops_the_node_unread(
 }
 
 /// The front expiry's two options and GCG27, the future they sit on, are three contracts at
-/// Level 1 of GLBX's live data, past a plan holding two at once: the start fails once IB's answer
+/// Level 1 of XCEC's live data, past a plan holding two at once: the start fails once IB's answer
 /// sizes the set, naming the three and the two and what sets the limit, before anything is warmed
 /// or subscribed, rather than LSE closing Level 1, the futures' data with it.
 #[rstest]
 fn a_set_past_the_contracts_its_live_data_streams_at_once_stops_the_node_unread() {
     let limits = StreamLimits::new(vec![StreamLimit::new(
-        Venue::new("GLBX"),
+        vec![Venue::new("XCEC")],
         vec![NautilusDataType::QuoteTick, NautilusDataType::TradeTick],
         2,
         "a plan of two",
@@ -689,11 +689,11 @@ fn a_set_past_the_contracts_its_live_data_streams_at_once_stops_the_node_unread(
     let ran = run_answering(
         |front, next| {
             vec![
-                option("OGF27 C3700.GLBX", "GCG27", front),
-                option("OGF27 P3700.GLBX", "GCG27", front),
-                option("OGG27 C3700.GLBX", "GCJ27", next),
-                future("GCG27.GLBX", next),
-                future("GCJ27.GLBX", UnixNanos::from(next.as_u64() + DAY_NS)),
+                option("OGF27 C3700.XCEC", "GCG27", front),
+                option("OGF27 P3700.XCEC", "GCG27", front),
+                option("OGG27 C3700.XCEC", "GCJ27", next),
+                future("GCG27.XCEC", next),
+                future("GCJ27.XCEC", UnixNanos::from(next.as_u64() + DAY_NS)),
             ]
         },
         None,
@@ -719,7 +719,7 @@ fn a_set_past_the_contracts_its_live_data_streams_at_once_stops_the_node_unread(
 #[rstest]
 fn a_set_grown_past_the_contracts_its_live_data_streams_at_once_stops_the_node_at_the_rotation() {
     let limits = StreamLimits::new(vec![StreamLimit::new(
-        Venue::new("GLBX"),
+        vec![Venue::new("XCEC")],
         vec![NautilusDataType::QuoteTick, NautilusDataType::TradeTick],
         3,
         "a plan of three",
@@ -728,13 +728,13 @@ fn a_set_grown_past_the_contracts_its_live_data_streams_at_once_stops_the_node_a
     let ran = run_answering(
         |front, next| {
             vec![
-                option("OGF27 C3700.GLBX", "GCG27", front),
-                option("OGF27 P3700.GLBX", "GCG27", front),
-                option("OGG27 C3700.GLBX", "GCJ27", next),
-                option("OGG27 P3700.GLBX", "GCJ27", next),
-                option("OGG27 C3800.GLBX", "GCJ27", next),
-                future("GCG27.GLBX", next),
-                future("GCJ27.GLBX", UnixNanos::from(next.as_u64() + DAY_NS)),
+                option("OGF27 C3700.XCEC", "GCG27", front),
+                option("OGF27 P3700.XCEC", "GCG27", front),
+                option("OGG27 C3700.XCEC", "GCJ27", next),
+                option("OGG27 P3700.XCEC", "GCJ27", next),
+                option("OGG27 C3800.XCEC", "GCJ27", next),
+                future("GCG27.XCEC", next),
+                future("GCJ27.XCEC", UnixNanos::from(next.as_u64() + DAY_NS)),
             ]
         },
         None,
@@ -752,6 +752,6 @@ fn a_set_grown_past_the_contracts_its_live_data_streams_at_once_stops_the_node_a
     );
     assert_eq!(
         ran.asked.subscribed,
-        ids(&["OGF27 C3700.GLBX", "OGF27 P3700.GLBX", "GCG27.GLBX"])
+        ids(&["OGF27 C3700.XCEC", "OGF27 P3700.XCEC", "GCG27.XCEC"])
     );
 }

@@ -54,10 +54,10 @@ enum Loading {
     ///
     /// The roller requests each post contract when it sets the roll's alert. The request goes past
     /// the catalogs to the client that live definitions are asked of
-    /// (`venues::live_definitions_client`). That is the broker's client, or IB's for GLBX, whose
-    /// live data is LSE's, which publishes no definitions. The client loads the contract into its
-    /// instrument provider (IB subscribes only to what its provider holds), and the data engine
-    /// adds it to the cache.
+    /// (`venues::live_definitions_client`). That is the broker's client, or IB's for a CME Group
+    /// venue, whose live data is LSE's, which publishes no definitions. The client loads the
+    /// contract into its instrument provider (IB subscribes only to what its provider holds), and
+    /// the data engine adds it to the cache.
     Requested,
 }
 
@@ -362,26 +362,26 @@ mod tests {
         (sent(&commands), rolls)
     }
 
-    /// Each post contract is requested from IB's client, which resolves GLBX contracts, not from
-    /// LSE's, which publishes no definitions.
+    /// Each post contract is requested from IB's client, which resolves CME Group contracts, not
+    /// from LSE's, which publishes no definitions.
     #[rstest]
     #[case::live_requesting_each_post_contract_before_its_roll(
-        Roller::live(vec![id("GC.GLBX")]),
+        Roller::live(vec![id("GC.XCEC")]),
         gc_rolls(),
         gc_post_contracts()
     )]
-    #[case::replayed_requesting_nothing(Roller::replayed(vec![id("GC.GLBX")]), gc_rolls(), vec![])]
+    #[case::replayed_requesting_nothing(Roller::replayed(vec![id("GC.XCEC")]), gc_rolls(), vec![])]
     #[case::live_on_a_custom_series_root_requesting_no_contract(
-        Roller::live(vec![]).custom_roots([id("GC.GLBX")]),
+        Roller::live(vec![]).custom_roots([id("GC.XCEC")]),
         gc_rolls(),
         vec![]
     )]
     #[case::live_on_a_root_read_for_its_ticks_and_its_custom_series_once(
-        Roller::live(vec![id("GC.GLBX")]).custom_roots([id("GC.GLBX")]),
+        Roller::live(vec![id("GC.XCEC")]).custom_roots([id("GC.XCEC")]),
         gc_rolls(),
         gc_post_contracts()
     )]
-    #[case::live_on_a_plain_instrument_never(Roller::live(vec![id("GCZ26.GLBX")]), vec![], vec![])]
+    #[case::live_on_a_plain_instrument_never(Roller::live(vec![id("GCZ26.XCEC")]), vec![], vec![])]
     fn a_roller_rolls_a_root_and_requests_the_post_contracts_its_ticks_need(
         #[case] roller: Roller,
         #[case] expected_rolls: Vec<(InstrumentId, InstrumentId)>,
@@ -400,16 +400,16 @@ mod tests {
 
     fn gc_rolls() -> Vec<(InstrumentId, InstrumentId)> {
         vec![
-            (id("GCZ26.GLBX"), id("GCG27.GLBX")),
-            (id("GCG27.GLBX"), id("GCJ27.GLBX")),
+            (id("GCZ26.XCEC"), id("GCG27.XCEC")),
+            (id("GCG27.XCEC"), id("GCJ27.XCEC")),
         ]
     }
 
     fn gc_post_contracts() -> Vec<Sent> {
         vec![
-            Sent::Request(id("GCG27.GLBX"), true, Some(ClientId::from("IB"))),
-            Sent::Request(id("GCJ27.GLBX"), true, Some(ClientId::from("IB"))),
-            Sent::Request(id("GCM27.GLBX"), true, Some(ClientId::from("IB"))),
+            Sent::Request(id("GCG27.XCEC"), true, Some(ClientId::from("IB"))),
+            Sent::Request(id("GCJ27.XCEC"), true, Some(ClientId::from("IB"))),
+            Sent::Request(id("GCM27.XCEC"), true, Some(ClientId::from("IB"))),
         ]
     }
 
@@ -417,7 +417,7 @@ mod tests {
     /// the roller arms it, so Nautilus fires the alert at once (`validate_and_prepare_time_alert`).
     #[rstest]
     fn a_roll_armed_after_its_time_is_the_one_out_of_the_contract_standing_at_the_start() {
-        let roller = Roller::live(vec![id("GC.GLBX")]);
+        let roller = Roller::live(vec![id("GC.XCEC")]);
         let (mut probe, clock, _) = registered("2026-11-25T23:59:00Z");
         clock
             .borrow_mut()
@@ -435,6 +435,6 @@ mod tests {
             .map(|roll| (roll.pre, roll.post))
             .collect();
 
-        assert_eq!(rolls, [(id("GCZ26.GLBX"), id("GCG27.GLBX"))]);
+        assert_eq!(rolls, [(id("GCZ26.XCEC"), id("GCG27.XCEC"))]);
     }
 }

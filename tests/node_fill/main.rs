@@ -6,7 +6,7 @@
 //! The tests read the catalog, what each client was asked and by which name, and what the fill
 //! returns.
 //!
-//! The venue holds GCZ26 (`GCZ26.GLBX`) data over a weekend, from Friday 17 October 2025 to
+//! The venue holds GCZ26 (`GCZ26.XCEC`) data over a weekend, from Friday 17 October 2025 to
 //! Tuesday 21 October. Its book has a snapshot at 10:00 on Friday, Monday and Tuesday, and none on
 //! the weekend. It has one delta on Monday at 10:00, one minute bar closing on Friday at 10:00 and
 //! one funding rate on Friday at 08:00. A fill asks the definition first, then a window of one
@@ -66,7 +66,7 @@ use nautilus_model::{
 use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 use rstest::rstest;
 
-const GCZ26: &str = "GCZ26.GLBX";
+const GCZ26: &str = "GCZ26.XCEC";
 
 const FRI: &str = "2025-10-17T00:00:00Z";
 const SAT: &str = "2025-10-18T00:00:00Z";
@@ -418,7 +418,7 @@ impl DataClient for FakeClient {
         let (start, end) = window(request.start, request.end);
         let id = request.single_instrument_id()?;
         let of = if self.venue.borrow().answer == Answer::OtherContract {
-            InstrumentId::from("GCQ26.GLBX")
+            InstrumentId::from("GCQ26.XCEC")
         } else {
             id
         };
@@ -591,10 +591,10 @@ fn a_root_and_explicit_contract_ask_each_contract_once_over_its_required_window(
         0,
         TickSeries {
             data: NautilusDataType::TradeTick,
-            instrument_id: InstrumentId::from("GC.GLBX"),
+            instrument_id: InstrumentId::from("GC.XCEC"),
         },
     );
-    let august = InstrumentId::from("GCQ26.GLBX");
+    let august = InstrumentId::from("GCQ26.XCEC");
     let december = InstrumentId::from(GCZ26);
     let from = "2026-07-28T23:00:00Z";
     let roll = "2026-07-29T00:00:00Z";
@@ -904,7 +904,7 @@ fn a_failed_request_fails_the_fill_naming_it_and_writes_nothing(
     #[case] answer: Answer,
     #[case] failure: &str,
 ) {
-    let friday_on = "the book depths of GCZ26.GLBX over \
+    let friday_on = "the book depths of GCZ26.XCEC over \
                      [2025-10-17T00:00:00Z, 2025-10-18T23:59:59.999999999Z]";
     let dir = tempfile::tempdir().unwrap();
     let venue = FakeVenue::new(answer);
@@ -986,7 +986,7 @@ fn rows_the_engine_does_not_write_back_fail_the_fill_naming_the_request() {
     .to_string();
 
     assert!(
-        err.contains("the trades of GCZ26.GLBX over [2025-10-17T00:00:00Z"),
+        err.contains("the trades of GCZ26.XCEC over [2025-10-17T00:00:00Z"),
         "{err}"
     );
     assert!(err.contains("write-back failed"), "{err}");
@@ -1023,7 +1023,7 @@ fn book_deltas_are_asked_a_day_a_request_and_written_back() {
     assert_eq!(stored, [delta("2025-10-20T10:00:00Z")]);
 }
 
-const BARS: &str = "GCZ26.GLBX-1-MINUTE-LAST-EXTERNAL";
+const BARS: &str = "GCZ26.XCEC-1-MINUTE-LAST-EXTERNAL";
 
 /// Returns GCZ26's minute bar closing at `close`, stamped at its close as Databento's client stamps
 /// bars by default (`bars_timestamp_on_close`).

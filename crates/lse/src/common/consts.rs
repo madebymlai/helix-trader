@@ -57,12 +57,55 @@ pub const NASDAQ_STREAM_URL: &str = "wss://nasdaq.londonstrategicedge.com/v1/str
 /// Databento names them `XNAS.ITCH`, and Nautilus' IB adapter maps them to IB's NASDAQ.
 pub static XNAS_VENUE: LazyLock<Venue> = LazyLock::new(|| Venue::new("XNAS"));
 
+/// A CME Group exchange whose contracts CME Globex lists, by its MIC: CME (`XCME`), CBOT
+/// (`XCBT`), NYMEX (`XNYM`) or COMEX (`XCEC`).
+///
+/// Nautilus' adapters key a contract under its exchange's MIC: Databento's from its definition's
+/// exchange (`use_exchange_as_venue`), IB's from its IB exchange (`convert_exchange_to_mic_venue`,
+/// `exchange_to_mic_venue`), and LSE's client takes the id it is given. Databento's MICs of
+/// inter-exchange spreads (`CBCM`, `NYUM`, `XFXS`) are none, as IB writes none of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CmeGroupVenue(Venue);
+
+impl CmeGroupVenue {
+    /// Returns CME's, CBOT's, NYMEX's and COMEX's.
+    #[must_use]
+    pub fn all() -> [Self; 4] {
+        [Venue::XCME(), Venue::XCBT(), Venue::XNYM(), Venue::XCEC()].map(Self)
+    }
+
+    /// Returns the exchange `venue` is the MIC of, if it is a CME Group exchange's.
+    #[must_use]
+    pub fn of(venue: Venue) -> Option<Self> {
+        Self::all().into_iter().find(|of| of.0 == venue)
+    }
+
+    #[must_use]
+    pub const fn venue(self) -> Venue {
+        self.0
+    }
+
+    /// Returns the MICs, as an error lists them: `XCME, XCBT, XNYM, XCEC`.
+    #[must_use]
+    pub fn named() -> String {
+        let [cme, cbot, nymex, comex] = Self::all();
+        format!("{cme}, {cbot}, {nymex}, {comex}")
+    }
+}
+
+impl Display for CmeGroupVenue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(&self.0, f)
+    }
+}
+
 /// An exchange plan's market: CME Globex or Nasdaq TotalView.
 ///
 /// Its listings are under the venue Databento gives them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LseExchange {
-    /// CME Globex (`cme`). Its contracts are under `GLBX`.
+    /// CME Globex (`cme`). Its contracts are under their CME Group exchange's MIC
+    /// (`CmeGroupVenue`).
     Cme,
     /// Nasdaq TotalView (`nasdaq`). Its stocks are under `XNAS`.
     Nasdaq,
@@ -71,7 +114,7 @@ pub enum LseExchange {
 impl LseExchange {
     /// Returns the exchange whose listings are on `venue`, if one's are.
     pub fn of_venue(venue: Venue) -> Option<Self> {
-        if venue == Venue::GLBX() {
+        if CmeGroupVenue::of(venue).is_some() {
             Some(Self::Cme)
         } else if venue == *XNAS_VENUE {
             Some(Self::Nasdaq)

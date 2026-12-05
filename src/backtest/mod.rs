@@ -184,7 +184,7 @@ impl Backtest {
     ///
     /// It does when a broker trades the venue (`venues::has_broker`) and the strategy reads an
     /// instrument on it besides the untraded `pairs`. For example, IDEALPRO's EUR/USD for gold on
-    /// GLBX leaves IDEALPRO with nothing.
+    /// XCEC leaves IDEALPRO with nothing.
     /// The contracts of an option series are read instruments too.
     fn funds(&self, venue: Venue) -> bool {
         venues::has_broker(venue)
@@ -560,7 +560,7 @@ mod tests {
         assert_eq!(backtest.series().unwrap(), whole(&backtest, expected));
     }
 
-    const GOLD: &str = "GC.v.0.GLBX";
+    const GOLD: &str = "GC.v.0.XCEC";
 
     fn gold(dir: &std::path::Path, quoted: bool) -> Backtest {
         let catalog = ParquetDataCatalog::new(dir, None, None, None, None);
@@ -616,10 +616,10 @@ mod tests {
     fn the_trades_of_a_contract_read_beside_the_bars_of_its_root_are_replayed_once() {
         let dir = tempfile::tempdir().unwrap();
         let backtest = Backtest {
-            bar_types: vec![BarType::from("GC.GLBX-1-HOUR-LAST-INTERNAL")],
+            bar_types: vec![BarType::from("GC.XCEC-1-HOUR-LAST-INTERNAL")],
             ticks: vec![TickSeries {
                 data: NautilusDataType::TradeTick,
-                instrument_id: InstrumentId::from("GCQ26.GLBX"),
+                instrument_id: InstrumentId::from("GCQ26.XCEC"),
             }],
             start: "2026-07-20T00:00:00Z".parse().unwrap(),
             end: "2026-08-10T00:00:00Z".parse().unwrap(),
@@ -638,8 +638,8 @@ mod tests {
         assert_eq!(
             backtest.series().unwrap(),
             [
-                trades("GCQ26.GLBX", from, backtest.end),
-                trades("GCZ26.GLBX", roll, backtest.end),
+                trades("GCQ26.XCEC", from, backtest.end),
+                trades("GCZ26.XCEC", roll, backtest.end),
             ]
         );
     }
@@ -651,15 +651,15 @@ mod tests {
         let ts = UnixNanos::from(1_785_000_000_000_000_000);
         let mut depth = stub_depth10();
         (depth.instrument_id, depth.ts_event, depth.ts_init) =
-            (InstrumentId::from("GCQ26.GLBX"), ts, ts);
+            (InstrumentId::from("GCQ26.XCEC"), ts, ts);
         catalog
             .write_to_parquet(&[depth], None, None, None)
             .unwrap();
         let backtest = Backtest {
-            bar_types: vec![BarType::from("GC.GLBX-1-HOUR-LAST-INTERNAL")],
+            bar_types: vec![BarType::from("GC.XCEC-1-HOUR-LAST-INTERNAL")],
             ticks: vec![TickSeries {
                 data: NautilusDataType::OrderBookDepth,
-                instrument_id: InstrumentId::from("GCQ26.GLBX"),
+                instrument_id: InstrumentId::from("GCQ26.XCEC"),
             }],
             start: "2026-07-20T00:00:00Z".parse().unwrap(),
             end: "2026-08-10T00:00:00Z".parse().unwrap(),
@@ -671,7 +671,7 @@ mod tests {
             [SeriesSlice {
                 series: CatalogSeries::Ticks(TickSeries {
                     data: NautilusDataType::OrderBookDepth,
-                    instrument_id: InstrumentId::from("GCQ26.GLBX")
+                    instrument_id: InstrumentId::from("GCQ26.XCEC")
                 }),
                 from: backtest.start,
                 to: backtest.end,
@@ -704,7 +704,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::in_the_pnl_currency_of_glbx("100000 USD", future("GCZ6.GLBX"))]
+    #[case::in_the_pnl_currency_of_xcec("100000 USD", future("GCZ6.XCEC"))]
     #[case::in_the_pnl_currency_of_a_venue_of_no_row("100000 USD", future("GCZ6.IDEALPRO"))]
     #[case::on_ic("100000 EUR", cfd("XAUUSD.ICMARKETS"))]
     #[case::on_pepperstone("100000 EUR", cfd("XAUUSD.PEPPERSTONE"))]
@@ -717,20 +717,20 @@ mod tests {
 
     #[rstest]
     fn a_balance_is_refused_for_any_instrument_traded_it_is_not_the_pnl_currency_of() {
-        let traded = [cfd("XAUUSD.ICMARKETS"), future("GCZ6.GLBX")];
+        let traded = [cfd("XAUUSD.ICMARKETS"), future("GCZ6.XCEC")];
 
         let err = refuse_unheld_pnl_currency(Money::from("100000 EUR"), &traded).unwrap_err();
 
-        assert!(err.to_string().contains("GCZ6.GLBX"), "{err}");
+        assert!(err.to_string().contains("GCZ6.XCEC"), "{err}");
     }
 
-    /// The balance is in USD. An account without a base currency (GLBX's, through IB) books a
+    /// The balance is in USD. An account without a base currency (XCEC's, through IB) books a
     /// commission in USD or a zero one, and an account with one (IC's) books one that a pair on its
     /// venue converts into USD, a zero one included.
     #[rstest]
-    #[case::in_the_balances_currency_without_a_base(per_order("3 USD"), future("GCZ6.GLBX"), &[], false)]
-    #[case::free_in_another_currency_without_a_base(per_order("0 EUR"), future("GCZ6.GLBX"), &[], false)]
-    #[case::in_another_currency_without_a_base(per_order("3 EUR"), future("GCZ6.GLBX"), &[], true)]
+    #[case::in_the_balances_currency_without_a_base(per_order("3 USD"), future("GCZ6.XCEC"), &[], false)]
+    #[case::free_in_another_currency_without_a_base(per_order("0 EUR"), future("GCZ6.XCEC"), &[], false)]
+    #[case::in_another_currency_without_a_base(per_order("3 EUR"), future("GCZ6.XCEC"), &[], true)]
     #[case::converted_by_a_pair_of_its_venue(
         per_order("3 EUR"),
         cfd("XAUUSD.ICMARKETS"),

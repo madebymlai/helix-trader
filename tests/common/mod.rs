@@ -9,11 +9,11 @@
 pub(crate) mod cache;
 pub(crate) mod dataset;
 pub(crate) mod features;
-pub(crate) mod glbx;
 pub(crate) mod ic;
 pub(crate) mod idealpro;
 pub(crate) mod recorder;
 pub(crate) mod rolls;
+pub(crate) mod xcec;
 
 use std::{
     cell::RefCell,

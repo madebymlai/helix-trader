@@ -1850,7 +1850,7 @@ mod tests {
     #[rstest]
     fn the_hooks_of_model_data_hooks_hand_the_warmup_a_strategys_ticks() {
         let models = tempfile::tempdir().unwrap();
-        let gcz26 = InstrumentId::from("GCZ26.GLBX");
+        let gcz26 = InstrumentId::from("GCZ26.XCEC");
         let features = last_mid(InstrumentId::from(AUD))
             .feature(&[Series::trades(gcz26)], GC_2_TRADES, &tables())
             .build()
@@ -1904,7 +1904,7 @@ mod tests {
         ));
         hooked.handle_trades_response(&TradesResponse::new(
             UUID4::new(),
-            ClientId::from("GLBX"),
+            ClientId::from("XCEC"),
             gcz26,
             vec![
                 gcz6_trade("2026-08-10T14:00:00Z", "4000.0"),
@@ -1937,7 +1937,7 @@ mod tests {
     fn the_features_read_of_a_warmup_the_quotes_of_the_series_they_read_alone() {
         const GC_2_MIDS: Declared<EmaArgs> = Declared::new("gc_2_mids");
         let models = tempfile::tempdir().unwrap();
-        let gcz26 = InstrumentId::from("GCZ26.GLBX");
+        let gcz26 = InstrumentId::from("GCZ26.XCEC");
         let mids: IndicatorsConfig =
             toml::from_str(r#"gc_2_mids = { period = 2, price_type = "MID" }"#).unwrap();
         let features = FeatureSet::builder()
@@ -2092,7 +2092,7 @@ mod tests {
     #[rstest]
     fn the_hooks_of_model_data_hooks_hand_the_features_a_strategys_live_book() {
         let models = tempfile::tempdir().unwrap();
-        let gcz26 = InstrumentId::from("GCZ26.GLBX");
+        let gcz26 = InstrumentId::from("GCZ26.XCEC");
         let features = crate::model::features::testing::book_counts(gcz26)
             .build()
             .unwrap();
@@ -2755,7 +2755,7 @@ mod tests {
     fn gcz6_trade(time: &str, price: &str) -> TradeTick {
         let ts = UnixNanos::from(at(time));
         TradeTick::new(
-            InstrumentId::from("GCZ26.GLBX"),
+            InstrumentId::from("GCZ26.XCEC"),
             Price::from(price),
             Quantity::from(1),
             AggressorSide::Buy,
@@ -2786,7 +2786,7 @@ mod tests {
         let (mut probe, _clock) = registered(at("2026-08-10T14:30:00Z"));
         let features = FeatureSet::builder()
             .feature(
-                &[Series::trades(InstrumentId::from("GC.GLBX"))],
+                &[Series::trades(InstrumentId::from("GC.XCEC"))],
                 GC_2_TRADES,
                 &tables(),
             )
@@ -2797,7 +2797,7 @@ mod tests {
             ticks: vec![
                 TickSeries {
                     data: NautilusDataType::TradeTick,
-                    instrument_id: InstrumentId::from("GC.GLBX"),
+                    instrument_id: InstrumentId::from("GC.XCEC"),
                 },
                 aud_quotes(),
             ],
@@ -2817,8 +2817,8 @@ mod tests {
         let cold = features.initialized();
         probe.handle_trades_response(&TradesResponse::new(
             UUID4::new(),
-            ClientId::from("GLBX"),
-            InstrumentId::from("GCZ26.GLBX"),
+            ClientId::from("XCEC"),
+            InstrumentId::from("GCZ26.XCEC"),
             vec![
                 gcz6_trade("2026-08-10T14:00:00Z", "4000.0"),
                 gcz6_trade("2026-08-10T14:29:00Z", "4002.0"),
@@ -2834,15 +2834,15 @@ mod tests {
         assert_sent(
             &sent,
             &[
-                "request trades [GCZ26.GLBX] Some(2026-08-10T13:30:00Z)..Some(2026-08-10T14:30:00Z)",
-                "subscribe trades [GCZ26.GLBX] from Some(2026-08-10T14:30:00Z)",
-                "request instrument [GCG27.GLBX]",
+                "request trades [GCZ26.XCEC] Some(2026-08-10T13:30:00Z)..Some(2026-08-10T14:30:00Z)",
+                "subscribe trades [GCZ26.XCEC] from Some(2026-08-10T14:30:00Z)",
+                "request instrument [GCG27.XCEC]",
                 "request quotes [AUD/USD.SIM] Some(2026-08-10T13:30:00Z)..Some(2026-08-10T14:30:00Z)",
                 "subscribe quotes [AUD/USD.SIM] from Some(2026-08-10T14:30:00Z)",
             ],
         );
         assert!(
-            !sent.iter().any(|line| line.contains("[GC.GLBX]")),
+            !sent.iter().any(|line| line.contains("[GC.XCEC]")),
             "{sent:#?}"
         );
         assert!(!cold);
@@ -2867,7 +2867,7 @@ mod tests {
         .unwrap();
         last_mid(InstrumentId::from(AUD))
             .event_filter(
-                &[Series::trades(InstrumentId::from("GC.GLBX"))],
+                &[Series::trades(InstrumentId::from("GC.XCEC"))],
                 RISE,
                 &tables,
             )
@@ -2878,7 +2878,7 @@ mod tests {
     fn gc_trades() -> TickSeries {
         TickSeries {
             data: NautilusDataType::TradeTick,
-            instrument_id: InstrumentId::from("GC.GLBX"),
+            instrument_id: InstrumentId::from("GC.XCEC"),
         }
     }
 
@@ -2912,8 +2912,8 @@ mod tests {
         let cold = event_at(&features, "2026-08-10T14:15:00Z", "2026-08-10T14:30:00Z");
         probe.handle_trades_response(&TradesResponse::new(
             UUID4::new(),
-            ClientId::from("GLBX"),
-            InstrumentId::from("GCZ26.GLBX"),
+            ClientId::from("XCEC"),
+            InstrumentId::from("GCZ26.XCEC"),
             vec![
                 gcz6_trade("2026-08-10T14:00:00Z", "4000.0"),
                 gcz6_trade("2026-08-10T14:29:00Z", "4002.0"),
@@ -2926,7 +2926,7 @@ mod tests {
         handle.warmup().complete(&probe).unwrap();
 
         assert!(sent.take().iter().any(|line| line
-            == "request trades [GCZ26.GLBX] \
+            == "request trades [GCZ26.XCEC] \
                     Some(2026-08-10T13:30:00Z)..Some(2026-08-10T14:30:00Z)"),);
         assert_eq!(cold, Err(NoEvent::Cold));
         assert_eq!(
@@ -2962,13 +2962,13 @@ mod tests {
             DataActor::on_trade(probe, &gc_trade(contract, time, price)).unwrap();
         };
 
-        trade(&mut probe, "GCZ26.GLBX", "2026-11-25T23:10:00Z", "4000.0");
-        trade(&mut probe, "GCZ26.GLBX", "2026-11-25T23:20:00Z", "4002.0");
+        trade(&mut probe, "GCZ26.XCEC", "2026-11-25T23:10:00Z", "4000.0");
+        trade(&mut probe, "GCZ26.XCEC", "2026-11-25T23:20:00Z", "4002.0");
         let before_the_roll = event_at(&features, "2026-11-25T23:00:00Z", "2026-11-26T00:00:00Z");
         run_to(&handle, &mut probe, &clock, "2026-11-26T00:30:00Z");
         let rolled = event_at(&features, "2026-11-25T23:00:00Z", "2026-11-26T00:30:00Z");
-        trade(&mut probe, "GCG27.GLBX", "2026-11-26T00:40:00Z", "4100.0");
-        trade(&mut probe, "GCG27.GLBX", "2026-11-26T00:50:00Z", "4105.0");
+        trade(&mut probe, "GCG27.XCEC", "2026-11-26T00:40:00Z", "4100.0");
+        trade(&mut probe, "GCG27.XCEC", "2026-11-26T00:50:00Z", "4105.0");
 
         assert_eq!(before_the_roll, Ok(()));
         assert_eq!(rolled, Err(NoEvent::Cold));
@@ -3329,22 +3329,22 @@ mod tests {
     /// it (GC rolls into GCZ26 on 2026-07-29, `rolls/README.md`).
     #[rstest]
     fn a_live_start_warms_a_custom_feature_on_a_root_on_its_front_contract() {
-        let features = last_imbalance("GC.GLBX");
+        let features = last_imbalance("GC.XCEC");
         let (mut probe, _handle, sent, _models) = started_live_reading(
             &features,
             vec![aud_quotes()],
-            vec![imbalance_series("GC.GLBX")],
+            vec![imbalance_series("GC.XCEC")],
         );
 
         probe.handle_data_response(&catalog_answer(
-            "GCZ26.GLBX",
-            vec![imbalance("GCZ26.GLBX", "2026-08-10T14:10:00Z", 0.75)],
+            "GCZ26.XCEC",
+            vec![imbalance("GCZ26.XCEC", "2026-08-10T14:10:00Z", 0.75)],
         ));
 
         assert_sent(
             &sent,
             &[
-                "request data Imbalance of Some(\"GCZ26.GLBX\") from CATALOG \
+                "request data Imbalance of Some(\"GCZ26.XCEC\") from CATALOG \
                  Some(2026-08-10T13:30:00Z)..Some(2026-08-10T14:30:00Z)",
                 "subscribe quotes [AUD/USD.SIM] from Some(2026-08-10T14:30:00Z)",
             ],
@@ -3352,13 +3352,13 @@ mod tests {
         assert!(
             !sent
                 .iter()
-                .any(|line| line.contains("\"GC.GLBX\"") || line.starts_with("request instrument")),
+                .any(|line| line.contains("\"GC.XCEC\"") || line.starts_with("request instrument")),
             "{sent:#?}"
         );
         assert_eq!(
             (
-                imbalance_subscribers("GCZ26.GLBX"),
-                imbalance_subscribers("GC.GLBX")
+                imbalance_subscribers("GCZ26.XCEC"),
+                imbalance_subscribers("GC.XCEC")
             ),
             (1, 0)
         );
@@ -3371,7 +3371,7 @@ mod tests {
     fn a_feature_on_a_roots_custom_series_reads_each_contract_in_turn() {
         let models = tempfile::tempdir().unwrap();
         let (mut probe, clock) = registered(at("2026-11-25T23:00:00Z"));
-        let series = imbalance_series("GC.GLBX");
+        let series = imbalance_series("GC.XCEC");
         let requirements = DataRequirements {
             bar_types: vec![],
             ticks: vec![aud_quotes()],
@@ -3399,25 +3399,25 @@ mod tests {
 
         let pre = read(
             &mut probe,
-            imbalance("GCZ26.GLBX", "2026-11-25T23:10:00Z", 0.25),
+            imbalance("GCZ26.XCEC", "2026-11-25T23:10:00Z", 0.25),
         );
         let post_before_the_roll = read(
             &mut probe,
-            imbalance("GCG27.GLBX", "2026-11-25T23:20:00Z", 0.75),
+            imbalance("GCG27.XCEC", "2026-11-25T23:20:00Z", 0.75),
         );
         let subscribed = (
-            imbalance_subscribers("GCZ26.GLBX"),
-            imbalance_subscribers("GCG27.GLBX"),
+            imbalance_subscribers("GCZ26.XCEC"),
+            imbalance_subscribers("GCG27.XCEC"),
         );
         run_to(&handle, &mut probe, &clock, "2026-11-26T00:30:00Z");
         let rolled = features.values();
         let pre_after_the_roll = read(
             &mut probe,
-            imbalance("GCZ26.GLBX", "2026-11-26T00:40:00Z", -0.25),
+            imbalance("GCZ26.XCEC", "2026-11-26T00:40:00Z", -0.25),
         );
         let post = read(
             &mut probe,
-            imbalance("GCG27.GLBX", "2026-11-26T00:50:00Z", 0.9),
+            imbalance("GCG27.XCEC", "2026-11-26T00:50:00Z", 0.9),
         );
 
         assert_eq!(subscribed, (1, 0));
@@ -3428,8 +3428,8 @@ mod tests {
         assert_eq!(post, Some(vec![0.9]));
         assert_eq!(
             (
-                imbalance_subscribers("GCZ26.GLBX"),
-                imbalance_subscribers("GCG27.GLBX")
+                imbalance_subscribers("GCZ26.XCEC"),
+                imbalance_subscribers("GCG27.XCEC")
             ),
             (0, 1)
         );
@@ -3464,7 +3464,7 @@ mod tests {
     }
 
     /// A live handle of OG's options at their nearest expiry, OGF27's 3700 call and put on GCG27,
-    /// on a live data source holding three contracts at once at Level 1 of GLBX, started at noon
+    /// on a live data source holding three contracts at once at Level 1 of XCEC, started at noon
     /// on 14 December with OG's January and February options in the cache, as IB's client answers.
     /// The commands sent and the reasons of each shutdown asked are recorded.
     struct LiveOptions {
@@ -3514,9 +3514,9 @@ mod tests {
                 vec![],
                 3,
                 &[
-                    og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                    og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                    og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+                    og_option("OGF27 C3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
+                    og_option("OGF27 P3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
+                    og_option("OGG27 C3700.XCEC", "3700.0", "2027-01-26T18:30:00Z"),
                 ],
             )
         }
@@ -3550,7 +3550,7 @@ mod tests {
             );
             let gold = crate::option_series::OptionSeries::new(
                 NautilusDataType::TradeTick,
-                InstrumentId::from("GC.GLBX"),
+                InstrumentId::from("GC.XCEC"),
                 vec![crate::option_series::OptionProduct::new("OG").unwrap()],
                 std::num::NonZeroUsize::MIN,
             )
@@ -3562,7 +3562,7 @@ mod tests {
             requirements.ticks.extend(ticks);
             requirements.bar_types.extend(bar_types);
             let limits = crate::venues::StreamLimits::new(vec![crate::venues::StreamLimit::new(
-                Venue::new("GLBX"),
+                vec![Venue::new("XCEC")],
                 vec![NautilusDataType::QuoteTick, NautilusDataType::TradeTick],
                 cap,
                 format!("a plan of {cap}"),
@@ -3646,7 +3646,7 @@ mod tests {
         let started = options.subscribed();
         options.run_to("2026-12-14T23:50:00Z");
         options.answer(&[og_option(
-            "OGF27 C3800.GLBX",
+            "OGF27 C3800.XCEC",
             "3800.0",
             "2026-12-28T18:30:00Z",
         )]);
@@ -3656,9 +3656,9 @@ mod tests {
         assert_eq!(
             started,
             [
-                InstrumentId::from("OGF27 C3700.GLBX"),
-                InstrumentId::from("OGF27 P3700.GLBX"),
-                InstrumentId::from("GCG27.GLBX"),
+                InstrumentId::from("OGF27 C3700.XCEC"),
+                InstrumentId::from("OGF27 P3700.XCEC"),
+                InstrumentId::from("GCG27.XCEC"),
             ]
         );
         let [reason] = <[String; 1]>::try_from(options.shutdowns.take()).unwrap();
@@ -3687,12 +3687,12 @@ mod tests {
             2,
             &[
                 og_option_on(
-                    "OGZ26 C3700.GLBX",
+                    "OGZ26 C3700.XCEC",
                     "GCZ26",
                     "3700.0",
                     "2026-11-30T18:30:00Z",
                 ),
-                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGF27 C3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
             ],
         );
         let started = options.subscribed();
@@ -3700,8 +3700,8 @@ mod tests {
         options.run_to("2026-11-26T00:00:01Z");
 
         assert!(
-            started.contains(&InstrumentId::from("GCZ26.GLBX"))
-                && started.contains(&InstrumentId::from("OGZ26 C3700.GLBX")),
+            started.contains(&InstrumentId::from("GCZ26.XCEC"))
+                && started.contains(&InstrumentId::from("OGZ26 C3700.XCEC")),
             "{started:?}"
         );
         let reason = options
@@ -3721,7 +3721,7 @@ mod tests {
         assert!(
             !options
                 .subscribed()
-                .contains(&InstrumentId::from("GCG27.GLBX")),
+                .contains(&InstrumentId::from("GCG27.XCEC")),
             "{:?}",
             options.subscribed()
         );
@@ -3737,12 +3737,12 @@ mod tests {
         let options = LiveOptions::started_with(
             "2026-12-14T12:00:00Z",
             vec![],
-            vec![BarType::from("GCJ27.GLBX-1-MINUTE-LAST-INTERNAL")],
+            vec![BarType::from("GCJ27.XCEC-1-MINUTE-LAST-INTERNAL")],
             3,
             &[
-                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+                og_option("OGF27 C3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGF27 P3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGG27 C3700.XCEC", "3700.0", "2027-01-26T18:30:00Z"),
             ],
         );
 
@@ -3758,7 +3758,7 @@ mod tests {
         assert!(
             !options
                 .subscribed()
-                .contains(&InstrumentId::from("OGF27 C3700.GLBX")),
+                .contains(&InstrumentId::from("OGF27 C3700.XCEC")),
             "{:?}",
             options.subscribed()
         );
@@ -3773,13 +3773,13 @@ mod tests {
             "2026-12-14T12:00:00Z",
             vec![],
             vec![BarType::from(
-                "GCJ27.GLBX-1-HOUR-LAST-INTERNAL@1-MINUTE-INTERNAL",
+                "GCJ27.XCEC-1-HOUR-LAST-INTERNAL@1-MINUTE-INTERNAL",
             )],
             3,
             &[
-                og_option("OGF27 C3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                og_option("OGF27 P3700.GLBX", "3700.0", "2026-12-28T18:30:00Z"),
-                og_option("OGG27 C3700.GLBX", "3700.0", "2027-01-26T18:30:00Z"),
+                og_option("OGF27 C3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGF27 P3700.XCEC", "3700.0", "2026-12-28T18:30:00Z"),
+                og_option("OGG27 C3700.XCEC", "3700.0", "2027-01-26T18:30:00Z"),
             ],
         );
 
@@ -3787,7 +3787,7 @@ mod tests {
         assert!(
             options
                 .subscribed()
-                .contains(&InstrumentId::from("OGF27 C3700.GLBX")),
+                .contains(&InstrumentId::from("OGF27 C3700.XCEC")),
             "{:?}",
             options.subscribed()
         );

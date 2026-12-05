@@ -1,5 +1,5 @@
-//! CME gold rolled: the root GC.GLBX rolls from August's contract (GCQ26.GLBX) to December's
-//! (GCZ26.GLBX) at 00:00 UTC on Wednesday 29 July 2026. That is two weekdays before Friday 31
+//! CME gold rolled: the root GC.XCEC rolls from August's contract (GCQ26.XCEC) to December's
+//! (GCZ26.XCEC) at 00:00 UTC on Wednesday 29 July 2026. That is two weekdays before Friday 31
 //! July, the last weekday before August.
 //!
 //! The catalog stores both contracts as fill-catalog does, each under its own id and definition.
@@ -27,13 +27,13 @@ use ustr::Ustr;
 
 use super::ts;
 
-pub(crate) const ROOT: &str = "GC.GLBX";
+pub(crate) const ROOT: &str = "GC.XCEC";
 
 /// Front contract up to the roll.
-pub(crate) const PRE: &str = "GCQ26.GLBX";
+pub(crate) const PRE: &str = "GCQ26.XCEC";
 
 /// Front contract from the roll on.
-pub(crate) const POST: &str = "GCZ26.GLBX";
+pub(crate) const POST: &str = "GCZ26.XCEC";
 
 pub(crate) fn tuesday(time: &str) -> Timestamp {
     ts(&format!("2026-07-28T{time}Z"))

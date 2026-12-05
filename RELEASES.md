@@ -2,8 +2,17 @@
 
 Released on TBD (UTC).
 
+### Enhancements
+
+- Added live runs of option series whose IB symbols only start alike across venues, such as `GC.XCEC` beside `G.OPRA`
+- Added live option series on any CME Group product, IB's chain asked on the exchange of the underlying's MIC rather than a product table
+- Added `lse::CmeGroupVenue`, the MICs of CME, CBOT, NYMEX and COMEX, which helix's routing table and LSE's client take CME Globex contracts under
+
 ### Breaking Changes
 
+- Changed CME Group contracts' venue from `GLBX` to their exchange's MIC (`GC.XCEC`); rewrite or refill the catalog's CME data, rebuild datasets and models
+- Changed IB contracts loaded other than by id, such as an option chain's, to take their exchange's MIC (`NYSE` is `XNYS`); name such instruments by MIC
+- Changed `StreamLimit::new` to take the venues a limit counts together; pass `vec![venue]` for one
 - Changed calibration's Horseshoe prior global scale from 1 to 2; train again
 - Changed the store version to 19 and `PICKED_FEATURES` to `picked_side`, `signed_side_call_z` and `level_z`; train again
 - Changed `Line`, `CenteredSlope` and `Expected` to carry `center`, `scale`, `level_z` and `side_call_z`; update struct literals
@@ -14,6 +23,7 @@ Released on TBD (UTC).
 - Fixed option fills asking Databento again for empty days and stopping at a gateway 504: each day is kept as a DBN file in the catalog's `databento/`
 - Fixed Ridge meta exploding expected R when an out-of-fold primary draws a tiny slope, and dropped rounding-noise-only columns in Ridge and calibration
 - Fixed LSE fills asking an empty stretch, such as a strike that never traded, once a day on every refill: it is asked in windows doubling up to 32 days
+- Fixed live recording refusing rows that share the last `ts_init` before a daily promotion: they now reach the catalog together
 
 ### Internal Improvements
 
@@ -28,6 +38,7 @@ Released on TBD (UTC).
 
 - Changed the root README workflow snippet to fit within GitHub's code block width without horizontal scrolling
 - Changed the README banner to the emerald and cyan helix, keeping the previous one as `docs/assets/banner-backup.svg`
+- Changed the documented reasons IB keeps its own catalog writer, after Nautilus' changes in `c09af0cc`
 - Changed LSE's documentation snapshot to LSE's docs of 5 December 2026 and documented the free plan's ten-year history window
 - Renamed `docs/documenting-code.md` to `docs/documentation.md` and added README writing and maintenance rules
 - Changed all module, venue, and adapter READMEs to match Nautilus' concise documentation style while preserving technical constraints and references

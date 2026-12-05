@@ -4,8 +4,8 @@
 //! The instruments are:
 //! - An `LSEDGE` id, and the LSE market and symbol of a derived series (`LseSymbol`), with the
 //!   series' socket and name there.
-//! - A `GLBX` id, and the CME contract LSE lists (`CmeContract`), or the CME option it lists
-//!   (`CmeOption`).
+//! - A CME Group id, under its exchange's MIC (`CmeGroupVenue`), and the CME contract LSE lists
+//!   (`CmeContract`), or the CME option it lists (`CmeOption`).
 //! - An `XNAS` id, and the ticker LSE lists a Nasdaq TotalView stock under and streams it by
 //!   (`NasdaqStock`).
 //! - An `OPRA` id, and the OSI symbol LSE lists a US option under (`OpraContract`), with the
@@ -18,7 +18,10 @@
 //! `futures`. The id writes the market in capitals. LSE's folder name is in lower case.
 //!
 //! Listings of an exchange market take Databento's ids, so none is an `LSEDGE` instrument. The
-//! venues are `GLBX` for CME Globex, `XNAS` for Nasdaq stocks and `OPRA` for US options.
+//! venues are the CME Group exchanges' MICs for CME Globex (`XCME`, `XCBT`, `XNYM`, `XCEC`), as
+//! Nautilus' Databento and IB adapters key them, `XNAS` for Nasdaq stocks and `OPRA` for US
+//! options. LSE names no contract's exchange, so a CME contract keeps the MIC of the id it is
+//! asked by.
 use std::fmt::Display;
 
 use anyhow::Context;
@@ -26,7 +29,7 @@ use jiff::{Timestamp, ToSpan, civil::Date};
 use nautilus_model::{
     enums::OptionKind,
     identifiers::{
-        InstrumentId, Symbol, Venue,
+        InstrumentId, Symbol,
         futures::{
             format_futures_symbol, futures_month, parse_futures_symbol, resolve_futures_year,
         },
@@ -37,7 +40,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use super::{
-    consts::{EXCHANGE_MARKETS, LSEDGE_VENUE, LseSocket, OPRA_VENUE, XNAS_VENUE},
+    consts::{CmeGroupVenue, EXCHANGE_MARKETS, LSEDGE_VENUE, LseSocket, OPRA_VENUE, XNAS_VENUE},
     credential::LseProduct,
 };
 use crate::http::models::{LseOptionType, LsePair};
@@ -181,7 +184,7 @@ fn hyphenated(symbol: &str) -> String {
 ///
 /// Each venue asks by its own identifier and key:
 /// - `LSEDGE`: a derived series, by symbol, with the LSE key.
-/// - `GLBX`: a CME Globex contract or option, by listing, with the CME key.
+/// - A CME Group venue: a CME Globex contract or option, by listing, with the CME key.
 /// - `XNAS`: a Nasdaq TotalView stock, by ticker, with the Nasdaq key.
 /// - `OPRA`: a US option, by OSI symbol, with the LSE key, which opens `us_options`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,7 +199,7 @@ pub enum LseInstrument {
 impl LseInstrument {
     /// Returns what `id` stands for.
     ///
-    /// A `GLBX` id is an option if its symbol carries a right and strike after a space, as
+    /// A CME Group id is an option if its symbol carries a right and strike after a space, as
     /// Nautilus' Databento decoder writes one (`OGF27 C3700`), else a futures contract. A CME
     /// contract's two-digit year is resolved against `reference_year` (see
     /// `CmeContract::from_instrument_id`).
@@ -207,9 +210,9 @@ impl LseInstrument {
     pub fn from_instrument_id(id: InstrumentId, reference_year: i16) -> anyhow::Result<Self> {
         if id.venue == *LSEDGE_VENUE {
             LseSymbol::from_instrument_id(id).map(Self::Series)
-        } else if id.venue == Venue::GLBX() && id.symbol.as_str().contains(' ') {
+        } else if CmeGroupVenue::of(id.venue).is_some() && id.symbol.as_str().contains(' ') {
             CmeOption::from_instrument_id(id, reference_year).map(Self::CmeOption)
-        } else if id.venue == Venue::GLBX() {
+        } else if CmeGroupVenue::of(id.venue).is_some() {
             CmeContract::from_instrument_id(id, reference_year).map(Self::Cme)
         } else if id.venue == *XNAS_VENUE {
             NasdaqStock::from_instrument_id(id).map(Self::Nasdaq)
@@ -218,8 +221,9 @@ impl LseInstrument {
         } else {
             anyhow::bail!(
                 "{id} is on {}, which LSE does not serve: LSE serves LSEDGE, its own series, \
-                 GLBX, CME Globex, XNAS, Nasdaq TotalView, and OPRA, US options",
-                id.venue
+                 {}, CME Globex's exchanges, XNAS, Nasdaq TotalView, and OPRA, US options",
+                id.venue,
+                CmeGroupVenue::named()
             )
         }
     }
@@ -233,10 +237,10 @@ impl LseInstrument {
     }
 }
 
-/// A CME Globex contract under `GLBX`.
+/// A CME Globex contract under its exchange's MIC (`CmeGroupVenue`).
 ///
 /// Its id uses Nautilus' default two-digit year (`FuturesYearDigits::Two`), as Databento's client
-/// writes it. `ESZ26.GLBX` is the E-mini S&P 500 of December 2026.
+/// writes it. `ESZ26.XCME` is the E-mini S&P 500 of December 2026.
 ///
 /// CME names a contract by product, month letter and the last digit of its year. Natural gas and,
 /// from 2030, crude oil use two digits. A name therefore recurs after ten years: LSE lists ESZ6 of
@@ -245,6 +249,7 @@ impl LseInstrument {
 /// exchange names (`listing`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmeContract {
+    venue: CmeGroupVenue,
     root: String,
     month_code: char,
     /// The first day of the contract's month.
@@ -260,14 +265,16 @@ impl CmeContract {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - `id` is not on `GLBX`.
+    /// - `id` is not on a CME Group venue.
     /// - `id` is not a futures symbol with a two-digit year. A one-digit year would stand for
     ///   contracts ten years apart.
     pub fn from_instrument_id(id: InstrumentId, reference_year: i16) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            id.venue == Venue::GLBX(),
-            "{id} is not a CME Globex contract, under GLBX"
-        );
+        let venue = CmeGroupVenue::of(id.venue).with_context(|| {
+            format!(
+                "{id} is not a CME Globex contract, under its exchange's MIC, one of {}",
+                CmeGroupVenue::named()
+            )
+        })?;
         let parsed = parse_futures_symbol(id.symbol.as_str())
             .filter(|parsed| {
                 parsed.year_digits.len() == 2
@@ -278,7 +285,7 @@ impl CmeContract {
             })
             .with_context(|| {
                 format!(
-                    "{id} is not a CME futures contract with a two-digit year, as ESZ26.GLBX: \
+                    "{id} is not a CME futures contract with a two-digit year, as ESZ26.XCME: \
                      a one-digit year names contracts ten years apart"
                 )
             })?;
@@ -289,6 +296,7 @@ impl CmeContract {
             .and_then(|month| i8::try_from(month).ok())
             .with_context(|| format!("the month of {id}"))?;
         Ok(Self {
+            venue,
             root: parsed.root.to_owned(),
             month_code: parsed.month_code,
             month: Date::new(year, month, 1).with_context(|| format!("the month of {id}"))?,
@@ -297,7 +305,7 @@ impl CmeContract {
 
     #[must_use]
     pub fn instrument_id(&self) -> InstrumentId {
-        InstrumentId::new(Symbol::from(self.name(2).as_str()), Venue::GLBX())
+        InstrumentId::new(Symbol::from(self.name(2).as_str()), self.venue.venue())
     }
 
     /// Returns the exchange names the contract may go by at LSE, in lookup order.
@@ -362,9 +370,9 @@ impl CmeContract {
     }
 }
 
-/// A CME Globex option under `GLBX`, its id as Nautilus' Databento decoder writes it: its
-/// product's code, month letter and two-digit year, then a space, its right and its strike
-/// (`OGF27 C3700.GLBX`, OG's 3700 call of January 2027, on the future GCG27).
+/// A CME Globex option under its exchange's MIC, its id as Nautilus' Databento decoder writes it:
+/// its product's code, month letter and two-digit year, then a space, its right and its strike
+/// (`OGF27 C3700.XCEC`, OG's 3700 call of January 2027, on the future GCG27).
 ///
 /// LSE's catalogue names it as CME does, by the year's last digit (`OGF7 C3700`), so its name, as
 /// a future's, comes round every ten years. It is asked by its listing's number, found among LSE's
@@ -372,7 +380,7 @@ impl CmeContract {
 /// it expires (`listing`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmeOption {
-    /// The product's code, month and year, named as a contract is.
+    /// The product's code, month and year, named as a contract is, under the option's venue.
     code: CmeContract,
     right: OptionKind,
     /// The strike as CME writes it in the name.
@@ -387,17 +395,18 @@ impl CmeOption {
     ///
     /// # Errors
     ///
-    /// Returns an error if `id` is not on `GLBX`, or not a product code with a month and a
-    /// two-digit year, a space, C or P and a strike of digits.
+    /// Returns an error if `id` is not on a CME Group venue, or not a product code with a month
+    /// and a two-digit year, a space, C or P and a strike of digits.
     pub fn from_instrument_id(id: InstrumentId, reference_year: i16) -> anyhow::Result<Self> {
         let refused = || {
             format!(
                 "{id} is not a CME option as Nautilus' Databento decoder writes one, as \
-                 OGF27 C3700.GLBX: its product, month and two-digit year, a space, C or P and its \
-                 strike"
+                 OGF27 C3700.XCEC: its product, month and two-digit year, a space, C or P and its \
+                 strike, under its exchange's MIC, one of {}",
+                CmeGroupVenue::named()
             )
         };
-        anyhow::ensure!(id.venue == Venue::GLBX(), refused());
+        anyhow::ensure!(CmeGroupVenue::of(id.venue).is_some(), refused());
         let (code, suffix) = id.symbol.as_str().split_once(' ').with_context(refused)?;
         let right = match suffix.get(..1) {
             Some("C") => OptionKind::Call,
@@ -410,7 +419,7 @@ impl CmeOption {
             refused()
         );
         let code = CmeContract::from_instrument_id(
-            InstrumentId::new(Symbol::from(code), Venue::GLBX()),
+            InstrumentId::new(Symbol::from(code), id.venue),
             reference_year,
         )
         .with_context(refused)?;
@@ -423,7 +432,7 @@ impl CmeOption {
 
     #[must_use]
     pub fn instrument_id(&self) -> InstrumentId {
-        InstrumentId::new(Symbol::from(self.name(2).as_str()), Venue::GLBX())
+        InstrumentId::new(Symbol::from(self.name(2).as_str()), self.code.venue.venue())
     }
 
     /// Returns the exchange names the option may go by at LSE, in lookup order: its year's last
@@ -716,7 +725,7 @@ mod tests {
     #[case::empty_market("GOLD-.LSEDGE")]
     #[case::lower_case_market("GOLD-futures.LSEDGE")]
     #[case::no_market_s_name("GOLD-FU+TURES.LSEDGE")]
-    #[case::another_venue("GOLD-FUTURES.GLBX")]
+    #[case::another_venue("GOLD-FUTURES.XCEC")]
     fn an_id_without_its_market_in_capitals_is_refused_naming_it(#[case] id: &str) {
         let err = of(id).unwrap_err().to_string();
 
@@ -801,46 +810,53 @@ mod tests {
     }
 
     #[rstest]
-    #[case::es_of_2026("ESZ26.GLBX", ["ESZ6", "ESZ26"])]
-    #[case::es_of_2016("ESZ16.GLBX", ["ESZ6", "ESZ16"])]
-    #[case::natural_gas("NGZ26.GLBX", ["NGZ6", "NGZ26"])]
-    #[case::crude_of_2030("CLZ30.GLBX", ["CLZ0", "CLZ30"])]
-    #[case::sofr("SR3H27.GLBX", ["SR3H7", "SR3H27"])]
-    #[case::euro_fx("6EH27.GLBX", ["6EH7", "6EH27"])]
-    fn a_glbx_contract_goes_by_its_year_s_last_digit_or_two_at_lse(
+    #[case::es_of_2026("ESZ26.XCME", ["ESZ6", "ESZ26"])]
+    #[case::es_of_2016("ESZ16.XCME", ["ESZ6", "ESZ16"])]
+    #[case::natural_gas("NGZ26.XNYM", ["NGZ6", "NGZ26"])]
+    #[case::crude_of_2030("CLZ30.XNYM", ["CLZ0", "CLZ30"])]
+    #[case::sofr("SR3H27.XCME", ["SR3H7", "SR3H27"])]
+    #[case::euro_fx("6EH27.XCME", ["6EH7", "6EH27"])]
+    fn a_cme_group_contract_goes_by_its_year_s_last_digit_or_two_at_lse(
         #[case] id: &str,
         #[case] names: [&str; 2],
     ) {
         assert_eq!(cme(id).unwrap().exchange_names(), names.map(String::from));
     }
 
+    /// Each CME Group exchange's contract keeps its MIC, as Nautilus' adapters key it.
     #[rstest]
-    #[case("ESZ26.GLBX")]
-    #[case("GCZ16.GLBX")]
-    #[case("SR3H27.GLBX")]
-    #[case("6EH27.GLBX")]
-    fn a_glbx_contract_round_trips_through_its_instrument_id(#[case] id: &str) {
+    #[case::cme("ESZ26.XCME")]
+    #[case::cbot("ZNH27.XCBT")]
+    #[case::nymex("CLZ30.XNYM")]
+    #[case::comex("GCZ16.XCEC")]
+    #[case::cme_s_sofr("SR3H27.XCME")]
+    #[case::cme_s_euro_fx("6EH27.XCME")]
+    fn a_cme_group_contract_round_trips_through_its_instrument_id(#[case] id: &str) {
         assert_eq!(cme(id).unwrap().instrument_id(), InstrumentId::from(id));
     }
 
     #[rstest]
-    #[case::one_digit_year("ESZ6.GLBX")]
-    #[case::four_digit_year("ESZ2026.GLBX")]
-    #[case::root("GC.GLBX")]
-    #[case::continuous("GC.v.0.GLBX")]
-    #[case::spread("ESU26-ESM27.GLBX")]
-    #[case::no_month("ES26.GLBX")]
-    #[case::another_venue("ESZ26.CME")]
-    fn a_glbx_id_that_is_no_contract_with_a_two_digit_year_is_refused_naming_it(#[case] id: &str) {
+    #[case::one_digit_year("ESZ6.XCME")]
+    #[case::four_digit_year("ESZ2026.XCME")]
+    #[case::root("GC.XCEC")]
+    #[case::continuous("GC.v.0.XCEC")]
+    #[case::spread("ESU26-ESM27.XCME")]
+    #[case::no_month("ES26.XCME")]
+    #[case::ib_s_exchange("ESZ26.CME")]
+    #[case::cme_globex("ESZ26.GLBX")]
+    #[case::databento_s_spread_venue("ESU26-ESM27.CBCM")]
+    fn an_id_that_is_no_cme_group_contract_with_a_two_digit_year_is_refused_naming_it(
+        #[case] id: &str,
+    ) {
         let err = cme(id).unwrap_err().to_string();
 
         assert!(err.contains(id), "{err}");
     }
 
     #[rstest]
-    #[case::esz6_of_2026("ESZ26.GLBX", PAIRS_ESZ6, 4_000_000_001)]
-    #[case::esz6_of_2016("ESZ16.GLBX", PAIRS_ESZ6, 4_000_658_762)]
-    #[case::ngz26("NGZ26.GLBX", PAIRS_NGZ26, 4_000_000_128)]
+    #[case::esz6_of_2026("ESZ26.XCME", PAIRS_ESZ6, 4_000_000_001)]
+    #[case::esz6_of_2016("ESZ16.XCME", PAIRS_ESZ6, 4_000_658_762)]
+    #[case::ngz26("NGZ26.XNYM", PAIRS_NGZ26, 4_000_000_128)]
     fn a_contract_resolves_to_its_own_year_s_listing(
         #[case] id: &str,
         #[case] answer: &str,
@@ -850,8 +866,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::named_by_its_month("GCZ14.GLBX", 4_000_992_242)]
-    #[case::named_by_its_symbol("GCZ24.GLBX", 4_000_402_563)]
+    #[case::named_by_its_month("GCZ14.XCEC", 4_000_992_242)]
+    #[case::named_by_its_symbol("GCZ24.XCEC", 4_000_402_563)]
     fn a_listing_named_by_its_symbol_alone_is_found_by_its_delisting(
         #[case] id: &str,
         #[case] pair_id: u64,
@@ -864,15 +880,15 @@ mod tests {
         let mut unnamed = pairs(PAIRS_GCZ4);
         unnamed[0].name = None;
 
-        let listing = cme("GCZ24.GLBX").unwrap().listing(&unnamed).unwrap();
+        let listing = cme("GCZ24.XCEC").unwrap().listing(&unnamed).unwrap();
 
         assert_eq!(listing.map(|pair| pair.pair_id), Some(4_000_402_563));
     }
 
     #[rstest]
-    #[case::ngz6_of_2016_alone("NGZ26.GLBX", PAIRS_NGZ6)]
-    #[case::gcz4_of_past_decades("GCZ34.GLBX", PAIRS_GCZ4)]
-    #[case::no_listing_at_all("ESZ26.GLBX", PAIRS_ESZ26)]
+    #[case::ngz6_of_2016_alone("NGZ26.XNYM", PAIRS_NGZ6)]
+    #[case::gcz4_of_past_decades("GCZ34.XCEC", PAIRS_GCZ4)]
+    #[case::no_listing_at_all("ESZ26.XCME", PAIRS_ESZ26)]
     fn a_contract_none_of_a_name_s_listings_is_has_no_listing_there(
         #[case] id: &str,
         #[case] answer: &str,
@@ -885,7 +901,7 @@ mod tests {
         let mut twice = pairs(PAIRS_ESZ6);
         twice[1].name = twice[0].name.clone();
 
-        let err = cme("ESZ26.GLBX")
+        let err = cme("ESZ26.XCME")
             .unwrap()
             .listing(&twice)
             .unwrap_err()
@@ -908,11 +924,11 @@ mod tests {
     /// Nautilus' Databento decoder writes the two-digit year, LSE's catalogue names the option by
     /// the year's last digit (`OGF7 P3500`, captured).
     #[rstest]
-    #[case::og_call("OGF27 C3700.GLBX", ["OGF7 C3700", "OGF27 C3700"])]
-    #[case::og_put("OGF27 P3500.GLBX", ["OGF7 P3500", "OGF27 P3500"])]
-    #[case::friday_weekly("OG1F27 P3650.GLBX", ["OG1F7 P3650", "OG1F27 P3650"])]
-    #[case::monday_weekly("G1MG27 C3800.GLBX", ["G1MG7 C3800", "G1MG27 C3800"])]
-    fn a_glbx_option_goes_by_its_year_s_last_digit_or_two_at_lse(
+    #[case::og_call("OGF27 C3700.XCEC", ["OGF7 C3700", "OGF27 C3700"])]
+    #[case::og_put("OGF27 P3500.XCEC", ["OGF7 P3500", "OGF27 P3500"])]
+    #[case::friday_weekly("OG1F27 P3650.XCEC", ["OG1F7 P3650", "OG1F27 P3650"])]
+    #[case::monday_weekly("G1MG27 C3800.XCEC", ["G1MG7 C3800", "G1MG27 C3800"])]
+    fn a_cme_group_option_goes_by_its_year_s_last_digit_or_two_at_lse(
         #[case] id: &str,
         #[case] names: [&str; 2],
     ) {
@@ -923,9 +939,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case("OGF27 C3700.GLBX")]
-    #[case("OG1F27 P3650.GLBX")]
-    fn a_glbx_option_round_trips_through_its_instrument_id(#[case] id: &str) {
+    #[case("OGF27 C3700.XCEC")]
+    #[case("OG1F27 P3650.XCEC")]
+    #[case("OZNH27 C112.XCBT")]
+    fn a_cme_group_option_round_trips_through_its_instrument_id(#[case] id: &str) {
         assert_eq!(
             cme_option(id).unwrap().instrument_id(),
             InstrumentId::from(id)
@@ -933,9 +950,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::an_option("OGF27 C3700.GLBX", true)]
-    #[case::a_future("GCZ26.GLBX", false)]
-    fn a_glbx_id_is_an_option_by_its_right_and_strike(#[case] id: &str, #[case] option: bool) {
+    #[case::an_option("OGF27 C3700.XCEC", true)]
+    #[case::a_future("GCZ26.XCEC", false)]
+    #[case::a_future_of_another_exchange("ESZ26.XCME", false)]
+    fn a_cme_group_id_is_an_option_by_its_right_and_strike(#[case] id: &str, #[case] option: bool) {
         let instrument = LseInstrument::from_instrument_id(InstrumentId::from(id), 2026).unwrap();
 
         assert_eq!(
@@ -947,13 +965,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::one_digit_year("OGF7 C3700.GLBX")]
-    #[case::neither_call_nor_put("OGF27 X3700.GLBX")]
-    #[case::no_strike("OGF27 C.GLBX")]
-    #[case::a_strike_not_a_number("OGF27 CABC.GLBX")]
-    #[case::no_future("OG C3700.GLBX")]
-    #[case::another_venue("OGF27 C3700.XCEC")]
-    fn a_glbx_option_id_not_as_nautilus_writes_one_is_refused_naming_it(#[case] id: &str) {
+    #[case::one_digit_year("OGF7 C3700.XCEC")]
+    #[case::neither_call_nor_put("OGF27 X3700.XCEC")]
+    #[case::no_strike("OGF27 C.XCEC")]
+    #[case::a_strike_not_a_number("OGF27 CABC.XCEC")]
+    #[case::no_future("OG C3700.XCEC")]
+    #[case::cme_globex("OGF27 C3700.GLBX")]
+    #[case::ib_s_exchange("OGF27 C3700.COMEX")]
+    fn an_id_that_is_no_cme_group_option_as_nautilus_writes_one_is_refused_naming_it(
+        #[case] id: &str,
+    ) {
         let err = cme_option(id).unwrap_err().to_string();
 
         assert!(err.contains(id), "{err}");
@@ -978,7 +999,7 @@ mod tests {
     /// OGF7 P3500 of December 2016 expired on 27 December 2016, a decade before its namesake.
     #[rstest]
     #[case::another_expiry(OGF27_P3500, "2016-12-27T18:30:00Z")]
-    #[case::the_other_right("OGF27 C3500.GLBX", OGF27_EXPIRY)]
+    #[case::the_other_right("OGF27 C3500.XCEC", OGF27_EXPIRY)]
     fn an_option_none_of_a_name_s_listings_is_has_no_listing_there(
         #[case] id: &str,
         #[case] expiry: &str,
@@ -990,10 +1011,10 @@ mod tests {
     /// OGG7 C2100 of 2017 and of 2027 under one name, and of OGF7's puts expiring on 28 December
     /// 2026 only the 3500, not the 3700's.
     #[rstest]
-    #[case::of_2027("OGG27 C2100.GLBX", "2027-01-26T18:30:00Z", Some(7_026_563_275))]
-    #[case::of_2017("OGG17 C2100.GLBX", "2017-01-26T18:30:00Z", Some(7_021_932_716))]
-    #[case::the_call_beside_the_put("OGF27 C3500.GLBX", OGF27_EXPIRY, Some(7_000_497_425))]
-    #[case::another_strike_s_name("OGF27 P3700.GLBX", OGF27_EXPIRY, None)]
+    #[case::of_2027("OGG27 C2100.XCEC", "2027-01-26T18:30:00Z", Some(7_026_563_275))]
+    #[case::of_2017("OGG17 C2100.XCEC", "2017-01-26T18:30:00Z", Some(7_021_932_716))]
+    #[case::the_call_beside_the_put("OGF27 C3500.XCEC", OGF27_EXPIRY, Some(7_000_497_425))]
+    #[case::another_strike_s_name("OGF27 P3700.XCEC", OGF27_EXPIRY, None)]
     fn an_option_on_an_underlying_is_the_listing_of_its_name_right_and_expiry(
         #[case] id: &str,
         #[case] expiry: &str,
@@ -1112,7 +1133,7 @@ mod tests {
 
     #[rstest]
     #[case::series("GOLD-FUTURES.LSEDGE", LseProduct::Global)]
-    #[case::cme_contract("GCZ26.GLBX", LseProduct::Cme)]
+    #[case::cme_contract("GCZ26.XCEC", LseProduct::Cme)]
     #[case::nasdaq_stock("NVDA.XNAS", LseProduct::Nasdaq)]
     #[case::us_option("AAPL  261120C00355000.OPRA", LseProduct::Global)]
     fn each_venue_s_instruments_are_asked_with_its_product_s_key(

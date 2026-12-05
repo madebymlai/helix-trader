@@ -1301,16 +1301,16 @@ mod tests {
         assert!(err.contains("`risk`"), "{err}");
     }
 
-    /// GC.GLBX is a root of the roll calendar, so an order to it would go to no contract.
+    /// GC.XCEC is a root of the roll calendar, so an order to it would go to no contract.
     #[rstest]
     fn a_futures_root_traded_is_refused_naming_it() {
         let toml = TOML.replace(
             "{ instrument_id = \"ESM24.CME\" }",
-            "{ instrument_id = \"GC.GLBX\" }",
+            "{ instrument_id = \"GC.XCEC\" }",
         );
         let err = load(&toml).unwrap_err();
         assert_eq!(fields_of(&err), ["trade.instruments[1].instrument_id"]);
-        assert!(err.to_string().contains("GC.GLBX"), "{err}");
+        assert!(err.to_string().contains("GC.XCEC"), "{err}");
     }
 
     #[rstest]
@@ -1319,7 +1319,7 @@ mod tests {
             .replace("\"720h\"", "\"0s\"")
             .replace(
                 "{ instrument_id = \"ESM24.CME\" }",
-                "{ instrument_id = \"GC.GLBX\" }",
+                "{ instrument_id = \"GC.XCEC\" }",
             )
             .replace("\"0.5%\"", "\"0%\"");
         assert_eq!(
@@ -1443,8 +1443,8 @@ mod tests {
 
             [trade]
             instruments = [
-                {{ instrument_id = "GCQ26.GLBX" }},
-                {{ instrument_id = "GCZ26.GLBX" }},
+                {{ instrument_id = "GCQ26.XCEC" }},
+                {{ instrument_id = "GCZ26.XCEC" }},
             ]
             risk = "0.5%"
             "#
@@ -1454,12 +1454,12 @@ mod tests {
     const HOUR_LAST: &str = r#"bar_spec = { step = 1, aggregation = "HOUR", price_type = "LAST" }"#;
     const HOUR_MID: &str = r#"bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" }"#;
 
-    /// Nautilus builds the continuous bars of GC.GLBX, a root, from its contracts' trades, and
+    /// Nautilus builds the continuous bars of GC.XCEC, a root, from its contracts' trades, and
     /// prices their rolls from them. So its LAST bars load. A contract of the root is a plain
     /// instrument, so its bars may be built from quotes.
     #[rstest]
-    #[case::on_a_root_built_from_its_trades("GC.GLBX", HOUR_LAST)]
-    #[case::on_a_contract_built_from_its_quotes("GCZ26.GLBX", HOUR_MID)]
+    #[case::on_a_root_built_from_its_trades("GC.XCEC", HOUR_LAST)]
+    #[case::on_a_contract_built_from_its_quotes("GCZ26.XCEC", HOUR_MID)]
     fn bars_on_a_root_built_from_its_trades_or_on_a_contract_load(
         #[case] instrument_id: &str,
         #[case] bars: &str,
@@ -1468,18 +1468,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case::from_its_quotes(HOUR_MID.to_string(), "GC.GLBX-1-HOUR-MID-INTERNAL")]
+    #[case::from_its_quotes(HOUR_MID.to_string(), "GC.XCEC-1-HOUR-MID-INTERNAL")]
     #[case::from_source_bars(
         format!(
             "{HOUR_LAST}, from = {{ step = 1, aggregation = \"MINUTE\", aggregation_source = \"EXTERNAL\" }}"
         ),
-        "GC.GLBX-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL"
+        "GC.XCEC-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL"
     )]
     fn bars_on_a_root_not_built_from_its_trades_are_refused_naming_them(
         #[case] bars: String,
         #[case] bar_type: &str,
     ) {
-        let err = load(&gold_futures("GC.GLBX", &bars)).unwrap_err();
+        let err = load(&gold_futures("GC.XCEC", &bars)).unwrap_err();
 
         assert_eq!(fields_of(&err), ["data.series[0]"]);
         assert!(err.to_string().contains(bar_type), "{err}");
@@ -1487,10 +1487,10 @@ mod tests {
 
     #[rstest]
     fn the_rules_of_bars_on_a_root_and_of_source_bars_are_reported_with_the_others() {
-        let toml = gold_futures("GC.GLBX", HOUR_MID)
+        let toml = gold_futures("GC.XCEC", HOUR_MID)
             .replace(
                 "price_type = \"MID\" } }]",
-                "price_type = \"MID\" } }, { data = \"bars\", instrument_id = \"GCZ26.GLBX\", \
+                "price_type = \"MID\" } }, { data = \"bars\", instrument_id = \"GCZ26.XCEC\", \
                  bar_spec = { step = 1, aggregation = \"HOUR\", price_type = \"LAST\" }, \
                  from = { step = 1, aggregation = \"MINUTE\", aggregation_source = \"INTERNAL\" } }]",
             )
@@ -1665,7 +1665,7 @@ mod tests {
     fn a_custom_series_with_empty_metadata_is_the_one_with_none() {
         let series = |metadata: &str| {
             toml::from_str::<Series>(&format!(
-                "data = \"Custom:Imbalance\"\nidentifier = \"GCZ26.GLBX\"\n{metadata}"
+                "data = \"Custom:Imbalance\"\nidentifier = \"GCZ26.XCEC\"\n{metadata}"
             ))
             .unwrap()
         };
@@ -1677,7 +1677,7 @@ mod tests {
         };
         assert_eq!(
             custom.data_type(),
-            &DataType::new("Imbalance", None, Some("GCZ26.GLBX".to_string()))
+            &DataType::new("Imbalance", None, Some("GCZ26.XCEC".to_string()))
         );
         assert_eq!(custom.data_type().metadata(), None);
         assert_eq!(empty, none);
@@ -1858,8 +1858,8 @@ mod tests {
     #[rstest]
     fn databento_s_custom_series_load_as_the_catalog_s() {
         let toml = with_custom(&[
-            r#"{ data = "Custom:DatabentoImbalance", identifier = "GC.GLBX" }"#,
-            r#"{ data = "Custom:DatabentoStatistics", identifier = "GC.GLBX" }"#,
+            r#"{ data = "Custom:DatabentoImbalance", identifier = "GC.XCEC" }"#,
+            r#"{ data = "Custom:DatabentoStatistics", identifier = "GC.XCEC" }"#,
         ]);
 
         let config = load(&toml).unwrap();
@@ -1867,8 +1867,8 @@ mod tests {
         assert_eq!(
             custom_of(&config),
             [
-                DataType::new("DatabentoImbalance", None, Some("GC.GLBX".to_string())),
-                DataType::new("DatabentoStatistics", None, Some("GC.GLBX".to_string())),
+                DataType::new("DatabentoImbalance", None, Some("GC.XCEC".to_string())),
+                DataType::new("DatabentoStatistics", None, Some("GC.XCEC".to_string())),
             ]
         );
     }
@@ -1941,8 +1941,8 @@ mod tests {
     }
 
     const GC_SIGNALS: &str =
-        r#"{ data = "Custom:Signal", identifier = "GC.GLBX", metadata = { window = "5m" } }"#;
-    const GCZ26_SIGNALS: &str = r#"{ data = "Custom:Signal", identifier = "GCZ26.GLBX" }"#;
+        r#"{ data = "Custom:Signal", identifier = "GC.XCEC", metadata = { window = "5m" } }"#;
+    const GCZ26_SIGNALS: &str = r#"{ data = "Custom:Signal", identifier = "GCZ26.XCEC" }"#;
 
     #[rstest]
     #[case::the_root_s_first([GC_SIGNALS, GCZ26_SIGNALS])]
@@ -1965,8 +1965,8 @@ mod tests {
         };
         assert!(
             value.contains("data.series[3]")
-                && value.contains("identifier=GC.GLBX")
-                && value.contains("identifier=GCZ26.GLBX"),
+                && value.contains("identifier=GC.XCEC")
+                && value.contains("identifier=GCZ26.XCEC"),
             "{value}"
         );
     }
@@ -1977,9 +1977,9 @@ mod tests {
      {
         nautilus_serialization::ensure_custom_data_registered::<Signal>();
         let root =
-            r#"{ data = "Custom:Signal", identifier = "GC.GLBX", metadata = { window = "5m" } }"#;
-        let on_it = r#"{ data = "Custom:Signal", identifier = "GCZ26.GLBX", metadata = { window = "5m" } }"#;
-        let unrolled = r#"{ data = "Custom:Signal", identifier = "GCV26.GLBX" }"#;
+            r#"{ data = "Custom:Signal", identifier = "GC.XCEC", metadata = { window = "5m" } }"#;
+        let on_it = r#"{ data = "Custom:Signal", identifier = "GCZ26.XCEC", metadata = { window = "5m" } }"#;
+        let unrolled = r#"{ data = "Custom:Signal", identifier = "GCV26.XCEC" }"#;
 
         load(&with_custom(&[root, on_it, unrolled])).unwrap();
     }
@@ -1992,7 +1992,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::on_a_futures_root("GC.GLBX", &["OG", "OG1"], 2)]
+    #[case::on_a_futures_root("GC.XCEC", &["OG", "OG1"], 2)]
     #[case::on_an_index("SPX.OPRA", &["SPX", "SPXW"], 1)]
     fn an_option_series_loads_into_the_requirements_as_declared(
         #[case] underlying: &str,
@@ -2600,11 +2600,11 @@ mod tests {
         fn a_futures_root_traded_is_refused_at_load_by_the_trade_rules() {
             let toml = TOML.replace(
                 r#"instruments = [{ instrument_id = "XAUUSD.ICMARKETS""#,
-                r#"instruments = [{ instrument_id = "GC.GLBX""#,
+                r#"instruments = [{ instrument_id = "GC.XCEC""#,
             );
             let err = load(&toml).unwrap_err();
             assert_eq!(fields_of(&err), ["trade.instruments[0].instrument_id"]);
-            assert!(err.to_string().contains("GC.GLBX"), "{err}");
+            assert!(err.to_string().contains("GC.XCEC"), "{err}");
         }
 
         #[rstest]

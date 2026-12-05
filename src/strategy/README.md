@@ -78,12 +78,12 @@ Custom series declare a registered Nautilus custom data type in `[data].series` 
 
 ```toml
 { data = "Custom:LseRow", identifier = "US10Y", metadata = { source = "bond_yields", symbol = "US10Y" } }
-{ data = "Custom:DatabentoImbalance", identifier = "GCZ26.GLBX" }
+{ data = "Custom:DatabentoImbalance", identifier = "GCZ26.XCEC" }
 ```
 
 - **No instrument**: Custom entries create no instrument definition or instrument request.
 - **Identifier**: Required, user-chosen key used for catalog storage (`data/custom/<type_name>/<identifier>`) and message bus routing. Match the stored identifier when reading pre-populated data.
-- **Rolling identifiers**: An identifier matching a roll calendar root (`GC.GLBX`) rolls across dated contracts automatically ([Rolls](../rolls/README.md)). Store non-rolling data under a distinct identifier.
+- **Rolling identifiers**: An identifier matching a roll calendar root (`GC.XCEC`) rolls across dated contracts automatically ([Rolls](../rolls/README.md)). Store non-rolling data under a distinct identifier.
 - **Routing**: Types registered in `venues::CustomRow` (such as `LseRow`; see [LSE reference rows](../../crates/lse/README.md#reference-rows)) use their row's history and live sources. Types without a history source are treated as externally populated catalog data.
 
 Config loading validates custom series in [`standard.rs`](standard.rs), rejecting:
@@ -91,7 +91,7 @@ Config loading validates custom series in [`standard.rs`](standard.rs), rejectin
 - Empty, whitespace-only, slash-only, or backslash-containing identifiers (backslashes split catalog paths on write but not read).
 - `identifier` or `metadata` on tick or bar series.
 - Two entries of the same type colliding on the same catalog directory (e.g., `US/10Y` and `US10Y`).
-- A dated contract listed alongside its rolling root with different metadata (`GCV26.GLBX` is allowed because `GC` never rolls through October; `GCZ26.GLBX` with conflicting metadata is rejected).
+- A dated contract listed alongside its rolling root with different metadata (`GCV26.XCEC` is allowed because `GC` never rolls through October; `GCZ26.XCEC` with conflicting metadata is rejected).
 - Unregistered custom type names (Helix registers all compiled custom types at startup via `venues::register_custom_data`).
 - Metadata rejected by the type's history source (`venues::serves_custom`).
 
@@ -160,7 +160,7 @@ Base-currency accounts (cTrader) report equity in one currency, which is convert
 
 - **Series selection**: Each pair automatically enters `DataRequirements` in the lightest form its venue's history serves (`venues::rate_series`): 1-minute `BID` and `ASK` bars first (IB), then quotes (cTrader). Pair bars arrive in `on_bar` alongside strategy bars, so strategies must filter on their traded instruments.
 - **Rate lookup**: `strategy::conversions` uses Nautilus' cached mid rates across the venue's pairs. Zero amounts require no rate. Converted equity passes into Nautilus' fixed-risk sizer at rate `1.0`, leaving the entry's `R` tag in the instrument's P&L currency.
-- **Venue placement**: Brokers with base-currency accounts (cTrader) require conversion pairs on the traded instrument's venue so Nautilus can convert margins, commissions, and P&L. Multi-currency brokers (IB, OKX) convert only during sizing, so pairs can live on any single venue (e.g., `EUR/USD.IDEALPRO` for `GLBX` gold traded on IB).
+- **Venue placement**: Brokers with base-currency accounts (cTrader) require conversion pairs on the traded instrument's venue so Nautilus can convert margins, commissions, and P&L. Multi-currency brokers (IB, OKX) convert only during sizing, so pairs can live on any single venue (e.g., `EUR/USD.IDEALPRO` for `XCEC` gold traded on IB).
 - **Model datasets**: Dataset balances convert using the same rates at each decision timestamp.
 
 Config validation rejects pairs whose venue serves neither 1-minute BID/ASK bars nor quotes (such as OKX), pairs spanning multiple venues, pairs on a different venue than the traded instrument for base-currency brokers, and `conversions` when `SIZES_BY_RISK = false`. Backtest startup additionally checks catalog definitions for base currencies and conversion reachability ([Backtest currencies](../backtest/README.md#currencies)); live runs log and skip trades when a required currency lacks a live rate.

@@ -682,19 +682,19 @@ mod tests {
         let slices = [
             slice(
                 NautilusDataType::OrderBookDepth,
-                "GCQ26.GLBX",
+                "GCQ26.XCEC",
                 "2026-07-01T00:00:00Z",
                 "2026-07-30T23:59:59.999999999Z",
             ),
             slice(
                 NautilusDataType::OrderBookDepth,
-                "GCZ26.GLBX",
+                "GCZ26.XCEC",
                 "2026-07-31T00:00:00Z",
                 "2026-08-10T00:00:00Z",
             ),
             slice(
                 NautilusDataType::TradeTick,
-                "GCZ26.GLBX",
+                "GCZ26.XCEC",
                 "2026-08-01T00:00:00Z",
                 "2026-08-10T00:00:00Z",
             ),
@@ -706,27 +706,27 @@ mod tests {
             asked,
             [
                 request(
-                    FillData::Instrument(InstrumentId::from("GCQ26.GLBX")),
+                    FillData::Instrument(InstrumentId::from("GCQ26.XCEC")),
                     "2026-07-01T00:00:00Z",
                     "2026-07-30T23:59:59.999999999Z"
                 ),
                 request(
-                    FillData::Depth(InstrumentId::from("GCQ26.GLBX")),
+                    FillData::Depth(InstrumentId::from("GCQ26.XCEC")),
                     "2026-07-01T00:00:00Z",
                     "2026-07-30T23:59:59.999999999Z"
                 ),
                 request(
-                    FillData::Instrument(InstrumentId::from("GCZ26.GLBX")),
+                    FillData::Instrument(InstrumentId::from("GCZ26.XCEC")),
                     "2026-07-31T00:00:00Z",
                     "2026-08-10T00:00:00Z"
                 ),
                 request(
-                    FillData::Depth(InstrumentId::from("GCZ26.GLBX")),
+                    FillData::Depth(InstrumentId::from("GCZ26.XCEC")),
                     "2026-07-31T00:00:00Z",
                     "2026-08-10T00:00:00Z"
                 ),
                 request(
-                    FillData::Trades(InstrumentId::from("GCZ26.GLBX")),
+                    FillData::Trades(InstrumentId::from("GCZ26.XCEC")),
                     "2026-08-01T00:00:00Z",
                     "2026-08-10T00:00:00Z"
                 ),
@@ -749,7 +749,7 @@ mod tests {
     fn store_trades_over_wednesday(catalog: &ParquetDataCatalog) {
         catalog
             .write_to_parquet(
-                &[trade("GCZ26.GLBX", "2026-10-21T10:00:00Z")],
+                &[trade("GCZ26.XCEC", "2026-10-21T10:00:00Z")],
                 Some(ts("2026-10-21T00:00:00Z").into()),
                 Some(ts("2026-10-21T23:59:59.999999999Z").into()),
                 None,
@@ -785,11 +785,11 @@ mod tests {
         store_trades_over_wednesday,
         slice(
             NautilusDataType::TradeTick,
-            "GCZ26.GLBX",
+            "GCZ26.XCEC",
             "2026-10-20T00:00:00Z",
             "2026-10-23T00:00:00Z"
         ),
-        FillData::Trades(InstrumentId::from("GCZ26.GLBX")),
+        FillData::Trades(InstrumentId::from("GCZ26.XCEC")),
         "2026-10-23T00:00:00Z"
     )]
     #[case::bars(
@@ -814,7 +814,7 @@ mod tests {
             asked,
             [
                 request(
-                    FillData::Instrument(InstrumentId::from("GCZ26.GLBX")),
+                    FillData::Instrument(InstrumentId::from("GCZ26.XCEC")),
                     "2026-10-20T00:00:00Z",
                     to
                 ),
@@ -834,7 +834,7 @@ mod tests {
         let catalog = ParquetDataCatalog::new(dir.path(), None, None, None, None);
         catalog
             .write_to_parquet(
-                &[trade("GCZ26.GLBX", "2026-10-21T10:00:00Z")],
+                &[trade("GCZ26.XCEC", "2026-10-21T10:00:00Z")],
                 Some(ts("2026-10-21T00:00:00Z").into()),
                 Some(ts("2026-10-21T23:59:59.999999999Z").into()),
                 None,
@@ -842,7 +842,7 @@ mod tests {
             .unwrap();
         let slices = [slice(
             NautilusDataType::TradeTick,
-            "GCZ26.GLBX",
+            "GCZ26.XCEC",
             "2026-10-21T06:00:00Z",
             "2026-10-21T18:00:00Z",
         )];
@@ -901,7 +901,7 @@ mod tests {
         );
     }
 
-    const BARS: &str = "GCZ26.GLBX-1-MINUTE-LAST-EXTERNAL";
+    const BARS: &str = "GCZ26.XCEC-1-MINUTE-LAST-EXTERNAL";
 
     fn bars_slice(bar_type: &str, from: &str, to: &str) -> SeriesSlice {
         SeriesSlice {
@@ -928,11 +928,11 @@ mod tests {
     #[case::book_deltas(
         slice(
             NautilusDataType::OrderBookDelta,
-            "GCZ26.GLBX",
+            "GCZ26.XCEC",
             "2026-10-20T00:00:00Z",
             "2026-10-21T00:00:00Z"
         ),
-        FillData::Deltas(InstrumentId::from("GCZ26.GLBX"))
+        FillData::Deltas(InstrumentId::from("GCZ26.XCEC"))
     )]
     fn a_series_is_asked_as_its_kind_over_its_slice_after_the_definition(
         #[case] slice: SeriesSlice,
@@ -996,7 +996,7 @@ mod tests {
         );
         let bond_yields = CustomSeries::new(
             "LseRow",
-            "GC.GLBX".to_string(),
+            "GC.XCEC".to_string(),
             Some(bond_yields_metadata()),
         )
         .unwrap();
@@ -1014,12 +1014,12 @@ mod tests {
             asked,
             [
                 CustomFillRequest {
-                    data_type: of("GCQ26.GLBX"),
+                    data_type: of("GCQ26.XCEC"),
                     from,
                     to: roll - SignedDuration::from_nanos(1),
                 },
                 CustomFillRequest {
-                    data_type: of("GCZ26.GLBX"),
+                    data_type: of("GCZ26.XCEC"),
                     from: roll,
                     to,
                 },

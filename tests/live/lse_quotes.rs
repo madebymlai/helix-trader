@@ -4,7 +4,7 @@
 //! - LSE's gold futures quotes, `GOLD-FUTURES.LSEDGE`, on data-ws. LSE publishes no definition, so
 //!   the test writes it by hand into a temporary catalog: an index in USD priced to a tenth, with
 //!   sizes in whole lots.
-//! - Level 1 of GCZ6 of 2026, `GCZ26.GLBX`, its quotes and trades, on LSE's CME stream. Its
+//! - Level 1 of GCZ6 of 2026, `GCZ26.XCEC`, its quotes and trades, on LSE's CME stream. Its
 //!   definition is Databento's (the crate's `testing::gcz26`), and is in the catalog too.
 //! - The trades of OG's January options, near the money, on LSE's CME stream at Level 1, for five
 //!   minutes, with their aggressor sides, the client streaming GC's options.
@@ -235,7 +235,7 @@ async fn a_gc_contract_s_level_1_streams_from_lse_s_cme_stream_for_a_minute() {
             Box::new(lse),
             RoutingConfig {
                 default: false,
-                venues: Some(vec!["GLBX".to_string()]),
+                venues: Some(vec!["XCEC".to_string()]),
             },
         )
         .unwrap()
@@ -301,7 +301,7 @@ fn og_of_january() -> Vec<InstrumentAny> {
         .flat_map(|strike| {
             [(OptionKind::Call, 'C'), (OptionKind::Put, 'P')].map(|(kind, right)| {
                 InstrumentAny::OptionContract(OptionContract {
-                    id: InstrumentId::from(format!("OGF27 {right}{strike}.GLBX").as_str()),
+                    id: InstrumentId::from(format!("OGF27 {right}{strike}.XCEC").as_str()),
                     raw_symbol: Symbol::from(format!("OGF7 {right}{strike}").as_str()),
                     option_kind: kind,
                     strike_price: Price::from(format!("{strike}.00").as_str()),
@@ -367,7 +367,7 @@ async fn og_s_option_trades_stream_from_lse_s_cme_stream_with_their_aggressor_si
         ..Default::default()
     };
     let lse = lse::LseDataClientConfig::builder()
-        .option_underlyings(vec![InstrumentId::from("GC.GLBX")])
+        .option_underlyings(vec![InstrumentId::from("GC.XCEC")])
         .build();
     let mut node = LiveNodeBuilder::from_config(config)
         .unwrap()
@@ -379,7 +379,7 @@ async fn og_s_option_trades_stream_from_lse_s_cme_stream_with_their_aggressor_si
             Box::new(lse),
             RoutingConfig {
                 default: false,
-                venues: Some(vec!["GLBX".to_string()]),
+                venues: Some(vec!["XCEC".to_string()]),
             },
         )
         .unwrap()

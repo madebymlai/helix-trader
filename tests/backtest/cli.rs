@@ -322,7 +322,7 @@ risk = "0.5%"
 }
 
 const GOLD_OPTIONS: &str =
-    r#"{ data = "trades", option_underlying = "GC.GLBX", products = ["OG", "OG1"], expiries = 2 }"#;
+    r#"{ data = "trades", option_underlying = "GC.XCEC", products = ["OG", "OG1"], expiries = 2 }"#;
 
 /// Each entry is the series `GOLD_OPTIONS` changed in one key. A key of another kind of series is
 /// refused beside `option_underlying` as a key foreign to a kind is. The crossover reads its bars
@@ -330,47 +330,47 @@ const GOLD_OPTIONS: &str =
 #[rstest]
 #[case::an_empty_list_of_products(
     GOLD_OPTIONS.replace(r#"["OG", "OG1"]"#, "[]"),
-    &["GC.GLBX", "products"]
+    &["GC.XCEC", "products"]
 )]
-#[case::no_products(GOLD_OPTIONS.replace(r#"products = ["OG", "OG1"], "#, ""), &["GC.GLBX", "products"])]
+#[case::no_products(GOLD_OPTIONS.replace(r#"products = ["OG", "OG1"], "#, ""), &["GC.XCEC", "products"])]
 #[case::a_product_listed_twice(
     GOLD_OPTIONS.replace(r#"["OG", "OG1"]"#, r#"["OG", "OG1", "OG"]"#),
-    &["GC.GLBX", "OG", "products[2]"]
+    &["GC.XCEC", "OG", "products[2]"]
 )]
-#[case::zero_expiries(GOLD_OPTIONS.replace("expiries = 2", "expiries = 0"), &["GC.GLBX", "expiries"])]
-#[case::no_expiries(GOLD_OPTIONS.replace(", expiries = 2", ""), &["GC.GLBX", "expiries"])]
+#[case::zero_expiries(GOLD_OPTIONS.replace("expiries = 2", "expiries = 0"), &["GC.XCEC", "expiries"])]
+#[case::no_expiries(GOLD_OPTIONS.replace(", expiries = 2", ""), &["GC.XCEC", "expiries"])]
 #[case::a_bar_spec(
     GOLD_OPTIONS.replace(" }", r#", bar_spec = { step = 1, aggregation = "HOUR", price_type = "LAST" } }"#),
-    &["GC.GLBX", "bar_spec"]
+    &["GC.XCEC", "bar_spec"]
 )]
 #[case::a_from(
     GOLD_OPTIONS.replace(" }", r#", from = { step = 1, aggregation = "MINUTE", aggregation_source = "EXTERNAL" } }"#),
-    &["GC.GLBX", "from"]
+    &["GC.XCEC", "from"]
 )]
 #[case::an_instrument_id(
-    GOLD_OPTIONS.replace(" }", r#", instrument_id = "GCZ26.GLBX" }"#),
-    &["GC.GLBX", "instrument_id"]
+    GOLD_OPTIONS.replace(" }", r#", instrument_id = "GCZ26.XCEC" }"#),
+    &["GC.XCEC", "instrument_id"]
 )]
-#[case::an_identifier(GOLD_OPTIONS.replace(" }", r#", identifier = "OG" }"#), &["GC.GLBX", "identifier"])]
+#[case::an_identifier(GOLD_OPTIONS.replace(" }", r#", identifier = "OG" }"#), &["GC.XCEC", "identifier"])]
 #[case::metadata(
     GOLD_OPTIONS.replace(" }", r#", metadata = { source = "options" } }"#),
-    &["GC.GLBX", "metadata"]
+    &["GC.XCEC", "metadata"]
 )]
 #[case::products_without_an_option_underlying(
-    GOLD_OPTIONS.replace(r#"option_underlying = "GC.GLBX""#, r#"instrument_id = "GCZ26.GLBX""#),
+    GOLD_OPTIONS.replace(r#"option_underlying = "GC.XCEC""#, r#"instrument_id = "GCZ26.XCEC""#),
     &["option_underlying", "products"]
 )]
 #[case::a_data_kind_its_venue_serves_no_options_as(
     GOLD_OPTIONS.replace(r#""trades""#, r#""quotes""#),
-    &["data.series[1]", "GLBX", "TradeTick", "QuoteTick"]
+    &["data.series[1]", "XCEC", "TradeTick", "QuoteTick"]
 )]
 #[case::a_venue_serving_no_options(
-    GOLD_OPTIONS.replace("GC.GLBX", "SPY.ARCA"),
-    &["data.series[1]", "ARCA", "GLBX", "OPRA"]
+    GOLD_OPTIONS.replace("GC.XCEC", "SPY.ARCA"),
+    &["data.series[1]", "ARCA", "XCEC", "OPRA"]
 )]
 #[case::an_option_series_no_feature_reads(
     GOLD_OPTIONS.to_string(),
-    &["data.series[1]", "does not read", "TradeTick of the options on GC.GLBX of OG, OG1"]
+    &["data.series[1]", "does not read", "TradeTick of the options on GC.XCEC of OG, OG1"]
 )]
 fn the_binary_refuses_an_option_series_it_cannot_read_naming_its_entry(
     #[case] entry: String,
@@ -405,7 +405,7 @@ fn option_flow_reading(products: &str) -> String {
 [data]
 series = [
   {{ data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = {{ step = 1, aggregation = "HOUR", price_type = "MID" }} }},
-  {{ data = "trades", option_underlying = "GC.GLBX", products = {products}, expiries = 2 }},
+  {{ data = "trades", option_underlying = "GC.XCEC", products = {products}, expiries = 2 }},
 ]
 warmup = "336h"
 
@@ -464,8 +464,8 @@ fn defined_option(id: &str, underlying: &str) -> InstrumentAny {
 /// over the two days before 27 November. Training on 27 November builds the dataset, which
 /// refuses the series before replaying anything, naming it, the product and the underlyings.
 #[rstest]
-#[case::a_product_no_definition_names(r#"["OG", "OGX"]"#, &["OGX", "GLBX"])]
-#[case::a_product_on_another_underlying(r#"["OG", "SO"]"#, &["SO", "SIH27.GLBX", "GC.GLBX"])]
+#[case::a_product_no_definition_names(r#"["OG", "OGX"]"#, &["OGX", "XCEC"])]
+#[case::a_product_on_another_underlying(r#"["OG", "SO"]"#, &["SO", "SIH27.XCEC", "GC.XCEC"])]
 fn the_binary_refuses_to_train_an_option_series_whose_products_are_not_on_its_underlying(
     #[case] products: &str,
     #[case] named: &[&str],
@@ -482,8 +482,8 @@ fn the_binary_refuses_to_train_an_option_series_whose_products_are_not_on_its_un
     );
     ParquetDataCatalog::new(&dir.path().join("catalog"), None, None, None, None)
         .write_instruments(vec![
-            defined_option("OGF27 P3500.GLBX", "GCG27"),
-            defined_option("SOF27 P30.GLBX", "SIH27"),
+            defined_option("OGF27 P3500.XCEC", "GCG27"),
+            defined_option("SOF27 P30.XCEC", "SIH27"),
         ])
         .unwrap();
 
@@ -507,7 +507,7 @@ fn the_binary_refuses_to_train_an_option_series_whose_products_are_not_on_its_un
     );
     assert!(!output.status.success(), "{stdout}{stderr}");
     let series = format!(
-        "TradeTick of the options on GC.GLBX of {}",
+        "TradeTick of the options on GC.XCEC of {}",
         products.replace(['[', ']', '"'], "")
     );
 

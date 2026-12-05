@@ -1,5 +1,5 @@
-//! Tests Nautilus' continuous bars on a rolled root (`common::rolls`: GC.GLBX, rolling from
-//! GCQ26.GLBX to GCZ26.GLBX at 00:00 UTC on 29 July 2026). The roll prices come from the catalog.
+//! Tests Nautilus' continuous bars on a rolled root (`common::rolls`: GC.XCEC, rolling from
+//! GCQ26.XCEC to GCZ26.XCEC at 00:00 UTC on 29 July 2026). The roll prices come from the catalog.
 //! They are August's last trade (3992.00, 1 ns before the roll) and December's first (4041.00, at
 //! the roll), so the spread is 49.00. The bars are 30-minute LAST bars over a run from 23:00 to
 //! 01:00.
@@ -22,7 +22,7 @@ use crate::common::{
     rolls::{self, tuesday, wednesday},
 };
 
-const BARS: &str = "GC.GLBX-30-MINUTE-LAST-INTERNAL";
+const BARS: &str = "GC.XCEC-30-MINUTE-LAST-INTERNAL";
 
 fn backtest(catalog: &TempDir) -> Backtest {
     Backtest {

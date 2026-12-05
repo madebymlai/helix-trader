@@ -55,12 +55,12 @@ async fn a_contract_is_looked_up_once() {
     let (listings, http) = (CmeListings::default(), client(&lse));
 
     let first = listings
-        .listing(&http, &contract("GCZ26.GLBX"))
+        .listing(&http, &contract("GCZ26.XCEC"))
         .await
         .unwrap()
         .pair_id;
     let again = listings
-        .listing(&http, &contract("GCZ26.GLBX"))
+        .listing(&http, &contract("GCZ26.XCEC"))
         .await
         .unwrap()
         .pair_id;
@@ -75,7 +75,7 @@ async fn a_contract_not_listed_under_its_year_s_last_digit_is_looked_up_under_it
     let lse = MockLse::start(vec![Reply::json(PAIRS_NGZ6), Reply::json(PAIRS_NGZ26)]);
 
     let pair_id = CmeListings::default()
-        .listing(&client(&lse), &contract("NGZ26.GLBX"))
+        .listing(&client(&lse), &contract("NGZ26.XNYM"))
         .await
         .unwrap()
         .pair_id;
@@ -91,12 +91,12 @@ async fn a_contract_lse_lists_under_neither_name_fails_naming_it_and_what_lse_li
     let lse = MockLse::start(vec![Reply::json(PAIRS_ESZ6), Reply::json(PAIRS_ESZ26)]);
 
     let err = CmeListings::default()
-        .listing(&client(&lse), &contract("ESZ36.GLBX"))
+        .listing(&client(&lse), &contract("ESZ36.XCME"))
         .await
         .unwrap_err();
 
     let err = format!("{err:#}");
-    for part in ["ESZ36.GLBX", "ESZ6 and ESZ36", "4000000001", "4000658762"] {
+    for part in ["ESZ36.XCME", "ESZ6 and ESZ36", "4000000001", "4000658762"] {
         assert!(err.contains(part), "{part}: {err}");
     }
 }

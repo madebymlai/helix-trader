@@ -2,7 +2,7 @@
 //! specification runs an adapter (`docs/developer_guide/spec_data_testing.md`).
 //!
 //! A series' quotes and an option contract's trades run against the mock LSE socket. The socket
-//! replays captured frames and, for the option, the frames LSE's documentation gives. A `GLBX`
+//! replays captured frames and, for the option, the frames LSE's documentation gives. A CME Group
 //! contract and an `XNAS` stock run against the mock CME and Nasdaq streams, which replay the
 //! records LSE's documentation gives.
 //!

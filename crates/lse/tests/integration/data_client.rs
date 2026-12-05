@@ -1920,7 +1920,7 @@ async fn an_options_chain_s_history_is_refused_by_name_unasked_lse_serving_it_no
 }
 
 #[rstest]
-#[case::not_of_lse_s_rows(DataType::new("Imbalance", None, Some("GC.v.0.GLBX".into())))]
+#[case::not_of_lse_s_rows(DataType::new("Imbalance", None, Some("GC.v.0.XCEC".into())))]
 #[case::naming_no_source(DataType::new(LseRow::type_name_static(), None, Some("US10Y".into())))]
 #[tokio::test]
 async fn custom_data_not_of_lse_s_rows_or_naming_no_source_fails_naming_its_type_unasked(

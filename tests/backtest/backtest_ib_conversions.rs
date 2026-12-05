@@ -1,4 +1,4 @@
-//! Tests CME gold on GLBX (`common::glbx`), with P&L in USD, traded through IB. It converts through
+//! Tests CME gold on XCEC (`common::xcec`), with P&L in USD, traded through IB. It converts through
 //! IB's EUR/USD on IDEALPRO (`common::idealpro`), read as 1-minute BID and ASK bars at 1.19990 and
 //! 1.20010, a mid of 1.2 USD per EUR. IB's account has no base currency. Nautilus books such a
 //! simulated account in each currency apart, and books no loss in a currency it does not hold. So a
@@ -29,13 +29,13 @@ use nautilus_model::{
 };
 use rstest::rstest;
 
-use crate::common::{glbx, ic, idealpro};
+use crate::common::{ic, idealpro, xcec};
 
 fn gold_quotes() -> Vec<QuoteTick> {
     let mut quotes = vec![];
     let mut time = ic::at("08:00:00");
     while time < ic::at("13:00:00") {
-        quotes.push(glbx::quote(time, "4000.00", "4000.20"));
+        quotes.push(xcec::quote(time, "4000.00", "4000.20"));
         time += SignedDuration::from_secs(5);
     }
     quotes
@@ -43,7 +43,7 @@ fn gold_quotes() -> Vec<QuoteTick> {
 
 fn catalog(pair_from: Timestamp) -> tempfile::TempDir {
     let catalog = tempfile::tempdir().unwrap();
-    glbx::store_quotes(
+    xcec::store_quotes(
         catalog.path(),
         &gold_quotes(),
         ic::at("08:00:00"),
@@ -75,7 +75,7 @@ fn backtest_command(catalog: &Path, balance: &str) -> std::process::Output {
             risk = "1%"
             conversions = ["{eurusd}"]
             "#,
-            gold = glbx::INSTRUMENT_ID,
+            gold = xcec::INSTRUMENT_ID,
             eurusd = idealpro::EURUSD,
         ),
     )
@@ -104,8 +104,8 @@ fn a_backtest_through_ib_on_a_balance_off_the_pnl_currency_is_refused_naming_why
     );
     assert!(!output.status.success(), "{stdout}{stderr}");
     for named in [
-        glbx::INSTRUMENT_ID,
-        "GLBX",
+        xcec::INSTRUMENT_ID,
+        "XCEC",
         "EUR",
         "USD",
         "no base currency",
@@ -127,7 +127,7 @@ fn a_backtest_through_ib_on_a_balance_in_the_pnl_currency_runs() {
     );
     assert!(output.status.success(), "{stdout}{stderr}");
     assert!(
-        stdout.contains("account.GLBX.balance.USD.total"),
+        stdout.contains("account.XCEC.balance.USD.total"),
         "{stdout}"
     );
 }
@@ -182,7 +182,7 @@ fn model_config() -> String {
         min_horizons = 1
         learner = {{ kind = "fake" }}
         "#,
-        gold = glbx::INSTRUMENT_ID,
+        gold = xcec::INSTRUMENT_ID,
         eurusd = idealpro::EURUSD,
     )
 }

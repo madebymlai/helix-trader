@@ -1,6 +1,6 @@
 //! Tests a strategy that declares a rolled root (`common::rolls`).
 //!
-//! The root GC.GLBX rolls from GCQ26.GLBX (August, `PRE`) to GCZ26.GLBX (December, `POST`) at 00:00
+//! The root GC.XCEC rolls from GCQ26.XCEC (August, `PRE`) to GCZ26.XCEC (December, `POST`) at 00:00
 //! UTC on 29 July 2026. The run goes from 23:00 to 01:00, across the roll, and replays each
 //! contract's series over its slice only: August's up to 1 ns before the roll, December's from it.
 //! A `Roller` tells the strategy of the roll, and its `Subscriptions` switch contracts. The
@@ -41,8 +41,8 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 
 use crate::common::{
-    glbx::{self, Imbalance},
     rolls::{self, NANOSECOND, POST, PRE, ROOT, roll, tuesday, wednesday},
+    xcec::{self, Imbalance},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -96,7 +96,7 @@ impl DataActor for RollProbe {
             }
             Subscribe::ContractImbalances => {
                 for id in [PRE, POST] {
-                    let data_type = DataType::new(glbx::IMBALANCE, None, Some(id.to_string()));
+                    let data_type = DataType::new(xcec::IMBALANCE, None, Some(id.to_string()));
                     self.subscribe_data(data_type, None, None);
                 }
             }
@@ -423,7 +423,7 @@ fn the_subscriptions_keep_a_contract_declared_beside_its_root_after_the_root_rol
 
 fn imbalances() -> NautilusDataType {
     NautilusDataType::Custom {
-        type_name: glbx::IMBALANCE.to_string(),
+        type_name: xcec::IMBALANCE.to_string(),
     }
 }
 
@@ -478,7 +478,7 @@ fn store_imbalances(dir: &Path, instrument_id: &str, values: &[(&str, f64)]) {
         };
         at
     };
-    let data_type = DataType::new(glbx::IMBALANCE, None, Some(instrument_id.to_string()));
+    let data_type = DataType::new(xcec::IMBALANCE, None, Some(instrument_id.to_string()));
     let imbalances: Vec<CustomData> = values
         .iter()
         .map(|&(time, value)| {
@@ -549,7 +549,7 @@ fn the_subscriptions_roll_book_deltas_and_custom_data_keyed_by_the_contract() {
 }
 
 fn imbalance_series(identifier: &str) -> CustomSeries {
-    CustomSeries::new(glbx::IMBALANCE, identifier.to_string(), None).unwrap()
+    CustomSeries::new(xcec::IMBALANCE, identifier.to_string(), None).unwrap()
 }
 
 fn store_both_contracts_imbalances(dir: &Path) {
@@ -595,7 +595,7 @@ fn a_feature_over_a_roots_custom_series_reads_the_pre_then_the_post_contract() {
         imbalance_series(POST),
     ];
     let backtest = backtest_of(&catalog, custom.clone());
-    let features = glbx::last_imbalance(&imbalance_series(ROOT));
+    let features = xcec::last_imbalance(&imbalance_series(ROOT));
     let roller =
         Roller::replayed(vec![]).custom_roots(custom.iter().filter_map(CustomSeries::root));
     let subscriptions = Subscriptions::new(vec![], vec![], custom);

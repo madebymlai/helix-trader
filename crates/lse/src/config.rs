@@ -63,18 +63,18 @@ pub struct LseDataClientConfig {
     /// An `OPRA` contract subscribes to its underlying's whole chain with one subscription. Every
     /// contract in the chain is streamed, whether named here or not.
     ///
-    /// `GLBX` contracts are subscribed on LSE's CME stream with the CME key. `XNAS` stocks are
+    /// CME Group contracts are subscribed on LSE's CME stream with the CME key. `XNAS` stocks are
     /// subscribed on LSE's Nasdaq TotalView stream with the Nasdaq key. If LSE refuses a
     /// subscription, `connect` fails with that refusal.
     #[builder(default)]
     pub stream_ids: Vec<InstrumentId>,
     /// The option underlyings whose contracts' trades are streamed on a live node, as they are
-    /// subscribed, each under its venue: an `OPRA` underlying by its symbol (`AAPL.OPRA`), a `GLBX`
-    /// one by its future or futures root (`GC.GLBX`). Empty on a fill's node.
+    /// subscribed, each under its venue: an `OPRA` underlying by its symbol (`AAPL.OPRA`), a CME
+    /// Group one by its future or futures root (`GC.XCEC`). Empty on a fill's node.
     ///
     /// An `OPRA` underlying streams its chain on data-ws, one subscription however many contracts
-    /// it has, counted at `connect` with the subscriptions of `stream_ids`. A `GLBX` underlying has
-    /// `connect` open LSE's CME stream with the CME key, which carries its options at Level 1.
+    /// it has, counted at `connect` with the subscriptions of `stream_ids`. A CME Group underlying
+    /// has `connect` open LSE's CME stream with the CME key, which carries its options at Level 1.
     #[builder(default)]
     pub option_underlyings: Vec<InstrumentId>,
 }

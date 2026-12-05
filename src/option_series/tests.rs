@@ -1,6 +1,6 @@
-//! The set rule over gold's options on GLBX and SPX's on OPRA.
+//! The set rule over gold's options on XCEC and SPX's on OPRA.
 //!
-//! On GLBX, OG's January options (`OGF27`) expire on 28 December 2026 at 18:30 UTC, and its
+//! On XCEC, OG's January options (`OGF27`) expire on 28 December 2026 at 18:30 UTC, and its
 //! February options (`OGG27`) on 26 January 2027. The Friday weekly OG1's January options expire
 //! between them, on 8 January, and the weekly OG4's at OGF27's instant. Every definition is known
 //! from 1 November 2026, 10:00, so from the refresh at midnight on 2 November, but OGG27's 3800
@@ -62,12 +62,12 @@ fn option(id: &str, underlying: &str, expiry: &str, known: &str) -> OptionContra
 
 fn gold() -> Vec<OptionContract> {
     vec![
-        option("OGF27 C3700.GLBX", "GCG27", OGF27, LISTED),
-        option("OGF27 P3700.GLBX", "GCG27", OGF27, LISTED),
-        option("OG1F27 C3700.GLBX", "GCG27", OG1F27, LISTED),
-        option("OG4F27 C3700.GLBX", "GCG27", OGF27, LISTED),
-        option("OGG27 C3700.GLBX", "GCJ27", OGG27, LISTED),
-        option("OGG27 C3800.GLBX", "GCJ27", OGG27, LATE),
+        option("OGF27 C3700.XCEC", "GCG27", OGF27, LISTED),
+        option("OGF27 P3700.XCEC", "GCG27", OGF27, LISTED),
+        option("OG1F27 C3700.XCEC", "GCG27", OG1F27, LISTED),
+        option("OG4F27 C3700.XCEC", "GCG27", OGF27, LISTED),
+        option("OGG27 C3700.XCEC", "GCJ27", OGG27, LISTED),
+        option("OGG27 C3800.XCEC", "GCJ27", OGG27, LATE),
     ]
 }
 
@@ -89,34 +89,34 @@ fn ids(ids: &[&str]) -> BTreeSet<InstrumentId> {
 }
 
 #[rstest]
-#[case::the_nearest_expiry(&["OG", "OG1"], 1, at("2026-12-10T00:00:00Z"), &["OGF27 C3700.GLBX", "OGF27 P3700.GLBX"])]
-#[case::up_to_its_last_nanosecond(&["OG", "OG1"], 1, before(OGF27), &["OGF27 C3700.GLBX", "OGF27 P3700.GLBX"])]
-#[case::the_next_once_an_expiry_passes(&["OG", "OG1"], 1, at(OGF27), &["OG1F27 C3700.GLBX"])]
+#[case::the_nearest_expiry(&["OG", "OG1"], 1, at("2026-12-10T00:00:00Z"), &["OGF27 C3700.XCEC", "OGF27 P3700.XCEC"])]
+#[case::up_to_its_last_nanosecond(&["OG", "OG1"], 1, before(OGF27), &["OGF27 C3700.XCEC", "OGF27 P3700.XCEC"])]
+#[case::the_next_once_an_expiry_passes(&["OG", "OG1"], 1, at(OGF27), &["OG1F27 C3700.XCEC"])]
 #[case::a_weekly_expiring_between_two_monthlies(
     &["OG", "OG1"],
     2,
     at("2026-12-10T00:00:00Z"),
-    &["OGF27 C3700.GLBX", "OGF27 P3700.GLBX", "OG1F27 C3700.GLBX"]
+    &["OGF27 C3700.XCEC", "OGF27 P3700.XCEC", "OG1F27 C3700.XCEC"]
 )]
-#[case::the_products_listed_alone(&["OG"], 2, at("2026-12-10T00:00:00Z"), &["OGF27 C3700.GLBX", "OGF27 P3700.GLBX", "OGG27 C3700.GLBX"])]
-#[case::a_strike_listed_waits_for_the_next_refresh(&["OG"], 2, at("2026-12-15T12:00:00Z"), &["OGF27 C3700.GLBX", "OGF27 P3700.GLBX", "OGG27 C3700.GLBX"])]
+#[case::the_products_listed_alone(&["OG"], 2, at("2026-12-10T00:00:00Z"), &["OGF27 C3700.XCEC", "OGF27 P3700.XCEC", "OGG27 C3700.XCEC"])]
+#[case::a_strike_listed_waits_for_the_next_refresh(&["OG"], 2, at("2026-12-15T12:00:00Z"), &["OGF27 C3700.XCEC", "OGF27 P3700.XCEC", "OGG27 C3700.XCEC"])]
 #[case::a_strike_listed_joins_at_the_refresh(
     &["OG"],
     2,
     at("2026-12-16T00:00:00Z"),
-    &["OGF27 C3700.GLBX", "OGF27 P3700.GLBX", "OGG27 C3700.GLBX", "OGG27 C3800.GLBX"]
+    &["OGF27 C3700.XCEC", "OGF27 P3700.XCEC", "OGG27 C3700.XCEC", "OGG27 C3800.XCEC"]
 )]
 #[case::two_products_expiring_at_one_instant_as_one_expiry(
     &["OG", "OG4"],
     1,
     at("2026-12-10T00:00:00Z"),
-    &["OGF27 C3700.GLBX", "OGF27 P3700.GLBX", "OG4F27 C3700.GLBX"]
+    &["OGF27 C3700.XCEC", "OGF27 P3700.XCEC", "OG4F27 C3700.XCEC"]
 )]
 #[case::every_expiry_when_fewer_are_listed_than_asked(
     &["OG", "OG1", "OG4"],
     5,
     at("2026-12-16T00:00:00Z"),
-    &["OGF27 C3700.GLBX", "OGF27 P3700.GLBX", "OG1F27 C3700.GLBX", "OG4F27 C3700.GLBX", "OGG27 C3700.GLBX", "OGG27 C3800.GLBX"]
+    &["OGF27 C3700.XCEC", "OGF27 P3700.XCEC", "OG1F27 C3700.XCEC", "OG4F27 C3700.XCEC", "OGG27 C3700.XCEC", "OGG27 C3800.XCEC"]
 )]
 #[case::nothing_before_the_first_refresh_after_the_listing(&["OG"], 1, at("2026-11-01T12:00:00Z"), &[])]
 fn the_set_is_every_contract_of_the_nearest_expiries_known_at_the_last_refresh(
@@ -125,7 +125,7 @@ fn the_set_is_every_contract_of_the_nearest_expiries_known_at_the_last_refresh(
     #[case] time: Timestamp,
     #[case] members: &[&str],
 ) {
-    let set = set_at(&series("GC.GLBX", products, expiries), &gold(), time);
+    let set = set_at(&series("GC.XCEC", products, expiries), &gold(), time);
 
     assert_eq!(*set.members(), ids(members));
 }
@@ -134,7 +134,7 @@ fn the_set_is_every_contract_of_the_nearest_expiries_known_at_the_last_refresh(
 #[rstest]
 fn the_set_names_nautilus_option_series_of_its_expiries() {
     let set = set_at(
-        &series("GC.GLBX", &["OG", "OG1"], 2),
+        &series("GC.XCEC", &["OG", "OG1"], 2),
         &gold(),
         at("2026-12-10T00:00:00Z"),
     );
@@ -158,13 +158,13 @@ fn the_set_names_nautilus_option_series_of_its_expiries() {
                 Ustr::from("GCG27"),
                 Ustr::from("USD"),
                 UnixNanos::from(at(OGF27)),
-                InstrumentId::from("GCG27.GLBX")
+                InstrumentId::from("GCG27.XCEC")
             ),
             (
                 Ustr::from("GCG27"),
                 Ustr::from("USD"),
                 UnixNanos::from(at(OG1F27)),
-                InstrumentId::from("GCG27.GLBX")
+                InstrumentId::from("GCG27.XCEC")
             ),
         ]
     );
@@ -183,7 +183,7 @@ fn the_set_changes_at_an_expiry_or_at_the_refresh_a_strike_joins_at(
     #[case] change: Option<Timestamp>,
 ) {
     assert_eq!(
-        next_change(&series("GC.GLBX", &["OG"], 2), &gold(), after),
+        next_change(&series("GC.XCEC", &["OG"], 2), &gold(), after),
         change
     );
 }
@@ -200,13 +200,13 @@ fn each_contract_is_read_over_the_slice_it_is_in_the_set() {
     let (start, end) = (at("2026-12-10T00:00:00Z"), at("2027-01-12T00:00:00Z"));
 
     assert_eq!(
-        slices(&series("GC.GLBX", &["OG", "OG1"], 1), &gold(), start, end),
+        slices(&series("GC.XCEC", &["OG", "OG1"], 1), &gold(), start, end),
         [
-            slice("OGF27 C3700.GLBX", start, before(OGF27)),
-            slice("OGF27 P3700.GLBX", start, before(OGF27)),
-            slice("OG1F27 C3700.GLBX", at(OGF27), before(OG1F27)),
-            slice("OGG27 C3700.GLBX", at(OG1F27), end),
-            slice("OGG27 C3800.GLBX", at(OG1F27), end),
+            slice("OGF27 C3700.XCEC", start, before(OGF27)),
+            slice("OGF27 P3700.XCEC", start, before(OGF27)),
+            slice("OG1F27 C3700.XCEC", at(OGF27), before(OG1F27)),
+            slice("OGG27 C3700.XCEC", at(OG1F27), end),
+            slice("OGG27 C3800.XCEC", at(OG1F27), end),
         ]
     );
 }
@@ -293,24 +293,24 @@ fn defined(contracts: Vec<OptionContract>) -> Vec<InstrumentAny> {
 
 #[rstest]
 fn the_definitions_of_a_series_are_those_of_its_products_on_its_underlying() {
-    let read = series("GC.GLBX", &["OG1", "OG4"], 1)
+    let read = series("GC.XCEC", &["OG1", "OG4"], 1)
         .defined(&defined(gold()))
         .unwrap();
 
     let read: BTreeSet<InstrumentId> = read.iter().map(|contract| contract.id).collect();
-    assert_eq!(read, ids(&["OG1F27 C3700.GLBX", "OG4F27 C3700.GLBX"]));
+    assert_eq!(read, ids(&["OG1F27 C3700.XCEC", "OG4F27 C3700.XCEC"]));
 }
 
 #[rstest]
 #[case::a_product_no_definition_names(
-    series("GC.GLBX", &["OG", "OGX"], 1),
+    series("GC.XCEC", &["OG", "OGX"], 1),
     gold(),
-    &["OGX", "GLBX"]
+    &["OGX", "XCEC"]
 )]
 #[case::a_cme_product_on_another_future(
-    series("GC.GLBX", &["OG", "SO"], 1),
-    [gold(), vec![option("SOF27 C30.GLBX", "SIH27", OGF27, LISTED)]].concat(),
-    &["SO", "SIH27.GLBX", "GC.GLBX"]
+    series("GC.XCEC", &["OG", "SO"], 1),
+    [gold(), vec![option("SOF27 C30.XCEC", "SIH27", OGF27, LISTED)]].concat(),
+    &["SO", "SIH27.XCEC", "GC.XCEC"]
 )]
 #[case::an_opra_root_on_another_underlying(
     series("AAPL.OPRA", &["AAPL", "SPXW"], 1),
@@ -339,7 +339,7 @@ fn a_series_listing_no_product_or_one_twice_is_refused(
 ) {
     let err = OptionSeries::new(
         NautilusDataType::TradeTick,
-        InstrumentId::from("GC.GLBX"),
+        InstrumentId::from("GC.XCEC"),
         products
             .iter()
             .map(|code| OptionProduct::new(code).unwrap())
@@ -348,23 +348,24 @@ fn a_series_listing_no_product_or_one_twice_is_refused(
     )
     .unwrap_err();
 
-    assert!(err.contains(named) && err.contains("GC.GLBX"), "{err}");
+    assert!(err.contains(named) && err.contains("GC.XCEC"), "{err}");
 }
 
 #[rstest]
 fn the_series_is_written_as_declared() {
     assert_eq!(
-        series("GC.GLBX", &["OG", "OG1"], 2).to_string(),
-        "TradeTick of the options on GC.GLBX of OG, OG1 at their 2 nearest expiries"
+        series("GC.XCEC", &["OG", "OG1"], 2).to_string(),
+        "TradeTick of the options on GC.XCEC of OG, OG1 at their 2 nearest expiries"
     );
 }
 
 #[rstest]
-#[case::a_cme_product_code("OG1F27 C3700.GLBX", Some("OG1"))]
-#[case::a_cme_weekday_weekly("G1MF27 P3650.GLBX", Some("G1M"))]
+#[case::a_cme_product_code("OG1F27 C3700.XCEC", Some("OG1"))]
+#[case::a_cme_weekday_weekly("G1MF27 P3650.XCEC", Some("G1M"))]
 #[case::an_osi_root_padded("SPX   261218C06000000.OPRA", Some("SPX"))]
 #[case::an_osi_root_of_six("ABCDEF261218C00010000.OPRA", Some("ABCDEF"))]
-#[case::no_option_venue("OGF27 C3700.XCME", None)]
+#[case::a_cbot_product_code("OZNH27 C112.XCBT", Some("OZN"))]
+#[case::cme_globex_s_venue_of_no_row("OGF27 C3700.GLBX", None)]
 fn a_contracts_product_is_read_from_its_venues_names(
     #[case] id: &str,
     #[case] product: Option<&str>,
@@ -388,10 +389,10 @@ fn a_product_code_with_whitespace_is_refused() {
 /// the first of those alike but for their times (`BacktestEngine::add_instrument`).
 #[rstest]
 fn a_contract_defined_twice_is_read_once_as_its_earliest_definition() {
-    let earlier = option("OGG27 C3800.GLBX", "GCJ27", OGG27, LISTED);
-    let later = option("OGG27 C3800.GLBX", "GCJ27", OGG27, LATE);
+    let earlier = option("OGG27 C3800.XCEC", "GCJ27", OGG27, LISTED);
+    let later = option("OGG27 C3800.XCEC", "GCJ27", OGG27, LATE);
 
-    let read = series("GC.GLBX", &["OG"], 1)
+    let read = series("GC.XCEC", &["OG"], 1)
         .defined(&defined(vec![later, earlier]))
         .unwrap();
 
@@ -402,7 +403,7 @@ fn a_contract_defined_twice_is_read_once_as_its_earliest_definition() {
     assert_eq!(
         read,
         [(
-            InstrumentId::from("OGG27 C3800.GLBX"),
+            InstrumentId::from("OGG27 C3800.XCEC"),
             UnixNanos::from(at(LISTED))
         )]
     );
@@ -414,22 +415,22 @@ fn a_contract_defined_twice_is_read_once_as_its_earliest_definition() {
 fn a_roots_options_on_a_contract_of_any_month_are_read() {
     const JULY: &str = "2026-07-01T10:00:00Z";
     let october = vec![
-        option("OGU26 C3700.GLBX", "GCV26", "2026-08-26T17:30:00Z", JULY),
-        option("OGV26 P3700.GLBX", "GCV26", "2026-09-24T17:30:00Z", JULY),
-        option("OGZ26 C3700.GLBX", "GCZ26", "2026-11-23T18:30:00Z", JULY),
+        option("OGU26 C3700.XCEC", "GCV26", "2026-08-26T17:30:00Z", JULY),
+        option("OGV26 P3700.XCEC", "GCV26", "2026-09-24T17:30:00Z", JULY),
+        option("OGZ26 C3700.XCEC", "GCZ26", "2026-11-23T18:30:00Z", JULY),
     ];
-    let series = series("GC.GLBX", &["OG"], 2);
+    let series = series("GC.XCEC", &["OG"], 2);
 
     let read = series.defined(&defined(october.clone())).unwrap();
 
     let read: BTreeSet<InstrumentId> = read.iter().map(|contract| contract.id).collect();
     assert_eq!(
         read,
-        ids(&["OGU26 C3700.GLBX", "OGV26 P3700.GLBX", "OGZ26 C3700.GLBX"])
+        ids(&["OGU26 C3700.XCEC", "OGV26 P3700.XCEC", "OGZ26 C3700.XCEC"])
     );
     assert_eq!(
         *set_at(&series, &october, at("2026-08-03T00:00:00Z")).members(),
-        ids(&["OGU26 C3700.GLBX", "OGV26 P3700.GLBX"])
+        ids(&["OGU26 C3700.XCEC", "OGV26 P3700.XCEC"])
     );
 }
 
@@ -584,23 +585,23 @@ mod live {
     fn gold_but_the_late_strike() -> Vec<OptionContract> {
         gold()
             .into_iter()
-            .filter(|contract| contract.id != InstrumentId::from("OGG27 C3800.GLBX"))
+            .filter(|contract| contract.id != InstrumentId::from("OGG27 C3800.XCEC"))
             .collect()
     }
 
     /// A January strike the client lists late, on the evening of 14 December.
     fn january_late_strike() -> OptionContract {
-        option("OGF27 C3800.GLBX", "GCG27", OGF27, LATE)
+        option("OGF27 C3800.XCEC", "GCG27", OGF27, LATE)
     }
 
-    /// Each series' chain is asked of IB's client, the broker of GLBX, as IB's adapter loads it
+    /// Each series' chain is asked of IB's client, the broker of XCEC, as IB's adapter loads it
     /// (`venues::ib::option_definitions`): GC's continuous future on COMEX, its options over 105
     /// days, three of 35 for two expiries, and its futures chain unbounded, which the adapter
     /// answers with every future of the root, as it answers an options chain with no future; asked
     /// of the client rather than the catalog (`force_instrument_update`).
     #[rstest]
     fn a_live_rotator_asks_ib_s_client_for_each_series_chain_and_a_replayed_one_asks_nothing() {
-        let gold = series("GC.GLBX", &["OG", "OG1"], 2);
+        let gold = series("GC.XCEC", &["OG", "OG1"], 2);
         let mut run = Run::at("2026-12-14T12:00:00Z");
 
         let replayed = Rotator::replayed(vec![gold.clone()])
@@ -613,7 +614,7 @@ mod live {
         let [(venue, client, params)] = <[_; 1]>::try_from(run.requests()).unwrap();
         assert_eq!(
             (venue, client),
-            (Some(Venue::new("GLBX")), Some(ClientId::from("IB")))
+            (Some(Venue::new("XCEC")), Some(ClientId::from("IB")))
         );
         let chain = &params["ib_contracts"][0];
         assert_eq!(
@@ -661,8 +662,8 @@ mod live {
     #[rstest]
     fn the_start_waits_for_the_last_answer_and_a_failed_one_is_refused_naming_its_reason() {
         let rotator = Rotator::live(vec![
-            series("GC.GLBX", &["OG"], 1),
-            series("GC.GLBX", &["OG1"], 1),
+            series("GC.XCEC", &["OG"], 1),
+            series("GC.XCEC", &["OG1"], 1),
         ]);
         let mut run = Run::at("2026-12-14T12:00:00Z");
         rotator.request(&mut run.probe).unwrap();
@@ -682,12 +683,12 @@ mod live {
             )
             .unwrap_err()
             .to_string();
-        let both = Rotator::live(vec![series("GC.GLBX", &["OG"], 1)]);
+        let both = Rotator::live(vec![series("GC.XCEC", &["OG"], 1)]);
         both.request(&mut run.probe).unwrap();
         let last = *run.request_ids().last().unwrap();
 
         assert!(!other && !one);
-        let weeklies = series("GC.GLBX", &["OG1"], 1).to_string();
+        let weeklies = series("GC.XCEC", &["OG1"], 1).to_string();
         assert!(
             failed.contains("IB is not connected") && failed.contains(&weeklies),
             "{failed}"
@@ -712,17 +713,17 @@ mod live {
     /// the rotation at the front's expiry are a backtest's.
     #[rstest]
     fn a_live_start_widens_the_chain_until_it_lists_the_expiries_read_and_the_next() {
-        let rotator = Rotator::live(vec![series("GC.GLBX", &["OG"], 1)]);
+        let rotator = Rotator::live(vec![series("GC.XCEC", &["OG"], 1)]);
         let mut run = Run::at("2026-12-14T12:00:00Z");
         rotator.request(&mut run.probe).unwrap();
-        run.answer(&[option("OGF27 C3700.GLBX", "GCG27", OGF27, LISTED)]);
+        run.answer(&[option("OGF27 C3700.XCEC", "GCG27", OGF27, LISTED)]);
         let first = *run.request_ids().last().unwrap();
 
         let narrow = rotator
             .answered(&mut run.probe, &answered(first, None))
             .unwrap();
         run.answer(&[option(
-            "OGJ27 C3700.GLBX",
+            "OGJ27 C3700.XCEC",
             "GCK27",
             "2027-03-26T17:30:00Z",
             LISTED,
@@ -740,10 +741,10 @@ mod live {
     /// The window widens up to 366 days, past which the start goes on with the expiries listed.
     #[rstest]
     fn a_live_start_widens_the_chain_up_to_a_year_then_reads_what_is_listed() {
-        let rotator = Rotator::live(vec![series("GC.GLBX", &["OG"], 1)]);
+        let rotator = Rotator::live(vec![series("GC.XCEC", &["OG"], 1)]);
         let mut run = Run::at("2026-12-14T12:00:00Z");
         rotator.request(&mut run.probe).unwrap();
-        run.answer(&[option("OGF27 C3700.GLBX", "GCG27", OGF27, LISTED)]);
+        run.answer(&[option("OGF27 C3700.XCEC", "GCG27", OGF27, LISTED)]);
         let mut started = Vec::new();
 
         for _ in 0..4 {
@@ -766,12 +767,12 @@ mod live {
     /// start's is.
     #[rstest]
     fn a_refresh_widens_the_chain_as_a_start_does() {
-        let gold = series("GC.GLBX", &["OG"], 1);
+        let gold = series("GC.XCEC", &["OG"], 1);
         let rotator = Rotator::live(vec![gold]);
         let mut run = Run::at("2026-12-14T12:00:00Z");
         run.answer(&[
-            option("OGF27 C3700.GLBX", "GCG27", OGF27, LISTED),
-            option("OGG27 C3700.GLBX", "GCJ27", OGG27, LISTED),
+            option("OGF27 C3700.XCEC", "GCG27", OGF27, LISTED),
+            option("OGG27 C3700.XCEC", "GCJ27", OGG27, LISTED),
         ]);
         rotator
             .start(&mut run.probe, at("2026-12-14T12:00:00Z"))
@@ -794,7 +795,7 @@ mod live {
     /// at noon, where a backtest counts it from the next refresh.
     #[rstest]
     fn at_the_start_every_contract_the_client_lists_counts_from_the_latest_refresh() {
-        let rotator = Rotator::live(vec![series("GC.GLBX", &["OG"], 2)]);
+        let rotator = Rotator::live(vec![series("GC.XCEC", &["OG"], 2)]);
         let mut run = Run::at("2026-12-15T12:00:00Z");
         run.answer(&gold());
 
@@ -806,16 +807,16 @@ mod live {
         assert_eq!(
             change.joined,
             ids(&[
-                "OGF27 C3700.GLBX",
-                "OGF27 P3700.GLBX",
-                "OGG27 C3700.GLBX",
-                "OGG27 C3800.GLBX"
+                "OGF27 C3700.XCEC",
+                "OGF27 P3700.XCEC",
+                "OGG27 C3700.XCEC",
+                "OGG27 C3800.XCEC"
             ])
         );
         let joined: Vec<InstrumentId> = rotation.joined().iter().map(|(_, id)| *id).collect();
         assert!(
-            joined.contains(&InstrumentId::from("GCG27.GLBX"))
-                && joined.contains(&InstrumentId::from("GCJ27.GLBX")),
+            joined.contains(&InstrumentId::from("GCG27.XCEC"))
+                && joined.contains(&InstrumentId::from("GCJ27.XCEC")),
             "{joined:?}"
         );
     }
@@ -826,7 +827,7 @@ mod live {
     /// does over definitions known when the client listed them.
     #[rstest]
     fn a_strike_listed_before_a_refresh_joins_at_it_and_an_expiry_rotates_as_a_backtest_does() {
-        let gold = series("GC.GLBX", &["OG"], 1);
+        let gold = series("GC.XCEC", &["OG"], 1);
         let rotator = Rotator::live(vec![gold.clone()]);
         let mut run = Run::at("2026-12-14T12:00:00Z");
         run.answer(&gold_but_the_late_strike());
@@ -854,13 +855,13 @@ mod live {
             [
                 (
                     at("2026-12-15T00:00:00Z"),
-                    ids(&["OGF27 C3800.GLBX"]),
+                    ids(&["OGF27 C3800.XCEC"]),
                     ids(&[])
                 ),
                 (
                     at(OGF27),
-                    ids(&["OGG27 C3700.GLBX"]),
-                    ids(&["OGF27 C3700.GLBX", "OGF27 P3700.GLBX", "OGF27 C3800.GLBX"])
+                    ids(&["OGG27 C3700.XCEC"]),
+                    ids(&["OGF27 C3700.XCEC", "OGF27 P3700.XCEC", "OGF27 C3800.XCEC"])
                 ),
             ]
         );
@@ -905,7 +906,7 @@ mod live {
         #[case] products: &[&str],
         #[case] refused: Option<&str>,
     ) {
-        let named = series("GC.GLBX", products, 1);
+        let named = series("GC.XCEC", products, 1);
         let rotator = Rotator::live(vec![named.clone()]);
         let mut run = Run::at("2026-12-14T12:00:00Z");
         run.answer(&gold());
@@ -915,7 +916,7 @@ mod live {
         match (started, refused) {
             (Ok(rotation), None) => assert_eq!(
                 *rotation.changes[0].set.members(),
-                ids(&["OGF27 C3700.GLBX", "OGF27 P3700.GLBX"])
+                ids(&["OGF27 C3700.XCEC", "OGF27 P3700.XCEC"])
             ),
             (Err(e), Some(refused)) => {
                 let err = format!("{e:#}");

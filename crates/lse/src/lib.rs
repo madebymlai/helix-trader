@@ -16,7 +16,9 @@
 //! - `test-support`: Exposes `testing` for a caller's tests (see `README.md`).
 
 pub use self::{
-    common::consts::{LSE_API_KEY, LSE_CME_API_KEY, LSE_NASDAQ_API_KEY, LSEDGE_VENUE},
+    common::consts::{
+        CmeGroupVenue, LSE_API_KEY, LSE_CME_API_KEY, LSE_NASDAQ_API_KEY, LSEDGE_VENUE,
+    },
     config::LseDataClientConfig,
     data::{serves, serves_custom, streams, streams_custom},
     factories::LseDataClientFactory,

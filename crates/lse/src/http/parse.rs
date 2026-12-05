@@ -1596,7 +1596,7 @@ mod tests {
     }
 
     fn gcz26() -> InstrumentId {
-        InstrumentId::from("GCZ26.GLBX")
+        InstrumentId::from("GCZ26.XCEC")
     }
 
     fn nvda() -> InstrumentId {

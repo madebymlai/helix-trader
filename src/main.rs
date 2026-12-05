@@ -52,9 +52,9 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Fills the Nautilus catalog with the strategy's history. OKX supplies the OKX instruments.
-    /// LSE supplies the LSEDGE instruments, and the GLBX, XNAS and OPRA instruments that Databento
-    /// defines. cTrader supplies the IC Markets and Pepperstone instruments. Interactive Brokers
-    /// supplies the others.
+    /// LSE supplies the LSEDGE instruments, and the CME Group, XNAS and OPRA instruments that
+    /// Databento defines. cTrader supplies the IC Markets and Pepperstone instruments. Interactive
+    /// Brokers supplies the others.
     FillCatalog(FillCatalogArgs),
     /// Backtests the strategy over a window of the catalog and prints the results.
     Backtest(Box<BacktestArgs>),

@@ -203,25 +203,25 @@ mod tests {
     fn a_root_loads_the_contract_in_front_and_the_next() {
         let requirements = DataRequirements {
             bar_types: vec![BarType::from("XAUUSD.ICMARKETS-1-HOUR-MID-INTERNAL")],
-            ..ticks(&NautilusDataType::TradeTick, &["GC.GLBX"])
+            ..ticks(&NautilusDataType::TradeTick, &["GC.XCEC"])
         };
         assert_eq!(
             loaded_instrument_ids(&requirements, at("2026-08-10T14:30Z")).unwrap(),
-            ids(&["XAUUSD.ICMARKETS", "GCZ26.GLBX", "GCG27.GLBX"])
+            ids(&["XAUUSD.ICMARKETS", "GCZ26.XCEC", "GCG27.XCEC"])
         );
     }
 
     #[rstest]
     #[case::just_before_it(
         at("2026-07-29T00:00Z") - SignedDuration::from_nanos(1),
-        &["GCQ26.GLBX", "GCZ26.GLBX"],
+        &["GCQ26.XCEC", "GCZ26.XCEC"],
     )]
-    #[case::at_it(at("2026-07-29T00:00Z"), &["GCZ26.GLBX", "GCG27.GLBX"])]
+    #[case::at_it(at("2026-07-29T00:00Z"), &["GCZ26.XCEC", "GCG27.XCEC"])]
     fn a_root_loads_around_its_roll_the_contract_in_front_and_the_next(
         #[case] start: Timestamp,
         #[case] loaded: &[&str],
     ) {
-        let requirements = ticks(&NautilusDataType::OrderBookDepth, &["GC.GLBX"]);
+        let requirements = ticks(&NautilusDataType::OrderBookDepth, &["GC.XCEC"]);
         assert_eq!(
             loaded_instrument_ids(&requirements, start).unwrap(),
             ids(loaded)
@@ -230,10 +230,10 @@ mod tests {
 
     #[rstest]
     fn a_contract_read_beside_its_root_loads_once() {
-        let requirements = ticks(&NautilusDataType::TradeTick, &["GCZ26.GLBX", "GC.GLBX"]);
+        let requirements = ticks(&NautilusDataType::TradeTick, &["GCZ26.XCEC", "GC.XCEC"]);
         assert_eq!(
             loaded_instrument_ids(&requirements, at("2026-08-10T14:30Z")).unwrap(),
-            ids(&["GCZ26.GLBX", "GCG27.GLBX"])
+            ids(&["GCZ26.XCEC", "GCG27.XCEC"])
         );
     }
 
@@ -246,7 +246,7 @@ mod tests {
             ],
             ..ticks(
                 &NautilusDataType::QuoteTick,
-                &["XAUUSD.ICMARKETS", "GC.v.0.GLBX"],
+                &["XAUUSD.ICMARKETS", "GC.v.0.XCEC"],
             )
         };
         assert_eq!(
@@ -255,7 +255,7 @@ mod tests {
                 "SXR8.IBIS",
                 "BTC-USDT-SWAP.OKX",
                 "XAUUSD.ICMARKETS",
-                "GC.v.0.GLBX"
+                "GC.v.0.XCEC"
             ])
         );
     }
@@ -263,13 +263,13 @@ mod tests {
     #[rstest]
     fn bars_on_a_root_are_refused_naming_the_bar_type_and_its_contract() {
         let requirements = DataRequirements {
-            bar_types: vec![BarType::from("GC.GLBX-1-MINUTE-LAST-INTERNAL")],
+            bar_types: vec![BarType::from("GC.XCEC-1-MINUTE-LAST-INTERNAL")],
             ..ticks(&NautilusDataType::TradeTick, &[])
         };
         let err = loaded_instrument_ids(&requirements, at("2026-08-10T14:30Z"))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("GC.GLBX-1-MINUTE-LAST-INTERNAL"), "{err}");
-        assert!(err.contains("GCZ26.GLBX"), "{err}");
+        assert!(err.contains("GC.XCEC-1-MINUTE-LAST-INTERNAL"), "{err}");
+        assert!(err.contains("GCZ26.XCEC"), "{err}");
     }
 }

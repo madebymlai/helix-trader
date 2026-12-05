@@ -157,7 +157,7 @@ impl CustomSeries {
         urisafe_instrument_id(self.identifier())
     }
 
-    /// Returns the root of the roll calendar its identifier names (`GC.GLBX`), if any.
+    /// Returns the root of the roll calendar its identifier names (`GC.XCEC`), if any.
     ///
     /// Any other identifier stands for itself: a contract's, a plain instrument's, or none
     /// (`US10Y`).
@@ -628,8 +628,8 @@ mod tests {
             bar_types: vec![BarType::from("XAUUSD.ICMARKETS-1-HOUR-MID-INTERNAL")],
             ticks: vec![
                 tick(NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS"),
-                tick(NautilusDataType::TradeTick, "GC.v.0.GLBX"),
-                tick(NautilusDataType::OrderBookDepth, "GC.v.0.GLBX"),
+                tick(NautilusDataType::TradeTick, "GC.v.0.XCEC"),
+                tick(NautilusDataType::OrderBookDepth, "GC.v.0.XCEC"),
             ],
             custom: vec![],
             options: vec![],
@@ -656,16 +656,16 @@ mod tests {
     #[case::of_ticks_after_bar_types(
         DataRequirements {
             ticks: vec![
-                tick(NautilusDataType::TradeTick, "GC.v.0.GLBX"),
+                tick(NautilusDataType::TradeTick, "GC.v.0.XCEC"),
                 tick(NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS"),
             ],
             ..gold()
         },
-        &["XAUUSD.ICMARKETS", "GC.v.0.GLBX"],
+        &["XAUUSD.ICMARKETS", "GC.v.0.XCEC"],
     )]
     #[case::of_ticks_alone(
         DataRequirements { bar_types: vec![], ..gold() },
-        &["XAUUSD.ICMARKETS", "GC.v.0.GLBX"],
+        &["XAUUSD.ICMARKETS", "GC.v.0.XCEC"],
     )]
     fn the_instruments_are_those_of_the_bar_types_then_of_the_ticks_each_once_in_order(
         #[case] requirements: DataRequirements,
@@ -694,12 +694,12 @@ mod tests {
     )]
     #[case::ticks(
         gold(),
-        "GC.v.0.GLBX",
+        "GC.v.0.XCEC",
         DataRequirements {
             bar_types: vec![],
             ticks: vec![
-                tick(NautilusDataType::TradeTick, "GC.v.0.GLBX"),
-                tick(NautilusDataType::OrderBookDepth, "GC.v.0.GLBX"),
+                tick(NautilusDataType::TradeTick, "GC.v.0.XCEC"),
+                tick(NautilusDataType::OrderBookDepth, "GC.v.0.XCEC"),
             ],
             ..gold()
         },
@@ -720,8 +720,8 @@ mod tests {
         assert_eq!(
             gold().catalog_keys(),
             [
-                (NautilusDataType::TradeTick, "GC.v.0.GLBX".to_string()),
-                (NautilusDataType::OrderBookDepth, "GC.v.0.GLBX".to_string()),
+                (NautilusDataType::TradeTick, "GC.v.0.XCEC".to_string()),
+                (NautilusDataType::OrderBookDepth, "GC.v.0.XCEC".to_string()),
                 (NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS".to_string()),
             ]
         );
@@ -731,18 +731,18 @@ mod tests {
     fn a_custom_series_under_an_instruments_id_brings_no_instrument_and_no_catalog_series() {
         let requirements = DataRequirements {
             bar_types: vec![],
-            ticks: vec![tick(NautilusDataType::OrderBookDelta, "GC.v.0.GLBX")],
-            custom: vec![imbalances("GCZ26.GLBX")],
+            ticks: vec![tick(NautilusDataType::OrderBookDelta, "GC.v.0.XCEC")],
+            custom: vec![imbalances("GCZ26.XCEC")],
             options: vec![],
             warmup: SignedDuration::ZERO,
         };
         assert_eq!(
             requirements.instrument_ids(),
-            [InstrumentId::from("GC.v.0.GLBX")]
+            [InstrumentId::from("GC.v.0.XCEC")]
         );
         assert_eq!(
             requirements.catalog_keys(),
-            [(NautilusDataType::OrderBookDelta, "GC.v.0.GLBX".to_string())]
+            [(NautilusDataType::OrderBookDelta, "GC.v.0.XCEC".to_string())]
         );
     }
 
@@ -769,8 +769,8 @@ mod tests {
 
     #[rstest]
     fn bar_windows_merge_only_for_the_same_full_bar_type_without_a_gap() {
-        let bid = CatalogSeries::Bars(BarType::from("GCZ26.GLBX-1-MINUTE-BID-EXTERNAL"));
-        let ask = CatalogSeries::Bars(BarType::from("GCZ26.GLBX-1-MINUTE-ASK-EXTERNAL"));
+        let bid = CatalogSeries::Bars(BarType::from("GCZ26.XCEC-1-MINUTE-BID-EXTERNAL"));
+        let ask = CatalogSeries::Bars(BarType::from("GCZ26.XCEC-1-MINUTE-ASK-EXTERNAL"));
         let window = |series, from: u64, to: u64| SeriesSlice {
             series,
             from: UnixNanos::from(from).into(),
@@ -797,7 +797,7 @@ mod tests {
             bar_types: vec![BarType::from("XAUUSD.ICMARKETS-1-HOUR-MID-INTERNAL")],
             ticks: vec![
                 tick(NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS"),
-                tick(NautilusDataType::TradeTick, "GCZ26.GLBX"),
+                tick(NautilusDataType::TradeTick, "GCZ26.XCEC"),
             ],
             custom: vec![],
             options: vec![],
@@ -807,7 +807,7 @@ mod tests {
         assert_eq!(
             requirements.slices(start, end),
             [
-                series_slice(NautilusDataType::TradeTick, "GCZ26.GLBX", start, end),
+                series_slice(NautilusDataType::TradeTick, "GCZ26.XCEC", start, end),
                 series_slice(NautilusDataType::QuoteTick, "XAUUSD.ICMARKETS", start, end),
             ]
         );
@@ -820,8 +820,8 @@ mod tests {
         let requirements = DataRequirements {
             bar_types: vec![],
             ticks: vec![
-                tick(NautilusDataType::TradeTick, "GC.GLBX"),
-                tick(NautilusDataType::OrderBookDepth, "GC.GLBX"),
+                tick(NautilusDataType::TradeTick, "GC.XCEC"),
+                tick(NautilusDataType::OrderBookDepth, "GC.XCEC"),
             ],
             custom: vec![],
             options: vec![],
@@ -834,20 +834,20 @@ mod tests {
             [
                 series_slice(
                     NautilusDataType::TradeTick,
-                    "GCQ26.GLBX",
+                    "GCQ26.XCEC",
                     start,
                     before(roll)
                 ),
-                series_slice(NautilusDataType::TradeTick, "GCZ26.GLBX", at(roll), end),
+                series_slice(NautilusDataType::TradeTick, "GCZ26.XCEC", at(roll), end),
                 series_slice(
                     NautilusDataType::OrderBookDepth,
-                    "GCQ26.GLBX",
+                    "GCQ26.XCEC",
                     start,
                     before(roll)
                 ),
                 series_slice(
                     NautilusDataType::OrderBookDepth,
-                    "GCZ26.GLBX",
+                    "GCZ26.XCEC",
                     at(roll),
                     end
                 ),
@@ -858,7 +858,7 @@ mod tests {
     #[rstest]
     fn the_bars_of_a_root_are_built_from_its_contracts_trades_over_their_slices() {
         let requirements = DataRequirements {
-            bar_types: vec![BarType::from("GC.GLBX-1-HOUR-LAST-INTERNAL")],
+            bar_types: vec![BarType::from("GC.XCEC-1-HOUR-LAST-INTERNAL")],
             ticks: vec![],
             custom: vec![],
             options: vec![],
@@ -871,11 +871,11 @@ mod tests {
             [
                 series_slice(
                     NautilusDataType::TradeTick,
-                    "GCQ26.GLBX",
+                    "GCQ26.XCEC",
                     start,
                     before(roll)
                 ),
-                series_slice(NautilusDataType::TradeTick, "GCZ26.GLBX", at(roll), end),
+                series_slice(NautilusDataType::TradeTick, "GCZ26.XCEC", at(roll), end),
             ]
         );
     }
@@ -885,8 +885,8 @@ mod tests {
         let requirements = DataRequirements {
             bar_types: vec![],
             ticks: vec![
-                tick(NautilusDataType::TradeTick, "GC.GLBX"),
-                tick(NautilusDataType::TradeTick, "GCQ26.GLBX"),
+                tick(NautilusDataType::TradeTick, "GC.XCEC"),
+                tick(NautilusDataType::TradeTick, "GCQ26.XCEC"),
             ],
             custom: vec![],
             options: vec![],
@@ -896,10 +896,10 @@ mod tests {
         assert_eq!(
             requirements.slices(start, end),
             [
-                series_slice(NautilusDataType::TradeTick, "GCQ26.GLBX", start, end),
+                series_slice(NautilusDataType::TradeTick, "GCQ26.XCEC", start, end),
                 series_slice(
                     NautilusDataType::TradeTick,
-                    "GCZ26.GLBX",
+                    "GCZ26.XCEC",
                     at("2026-07-29T00:00Z"),
                     end
                 ),
@@ -910,8 +910,8 @@ mod tests {
     #[rstest]
     fn the_contracts_of_a_root_and_of_a_contract_beside_it_are_one_slice_each() {
         let requirements = DataRequirements {
-            bar_types: vec![BarType::from("GC.GLBX-1-HOUR-LAST-INTERNAL")],
-            ticks: vec![tick(NautilusDataType::OrderBookDepth, "GCQ26.GLBX")],
+            bar_types: vec![BarType::from("GC.XCEC-1-HOUR-LAST-INTERNAL")],
+            ticks: vec![tick(NautilusDataType::OrderBookDepth, "GCQ26.XCEC")],
             custom: vec![],
             options: vec![],
             warmup: SignedDuration::ZERO,
@@ -925,8 +925,8 @@ mod tests {
         assert_eq!(
             requirements.contract_slices(start, end),
             [
-                slice("GCQ26.GLBX", start, end),
-                slice("GCZ26.GLBX", at("2026-07-29T00:00Z"), end),
+                slice("GCQ26.XCEC", start, end),
+                slice("GCZ26.XCEC", at("2026-07-29T00:00Z"), end),
             ]
         );
     }
@@ -952,18 +952,18 @@ mod tests {
 
     #[rstest]
     fn a_custom_series_has_a_root_only_under_a_root_s_identifier() {
-        let roots = ["GC.GLBX", "GCZ26.GLBX", "XAUUSD.ICMARKETS", "US10Y"]
+        let roots = ["GC.XCEC", "GCZ26.XCEC", "XAUUSD.ICMARKETS", "US10Y"]
             .map(|identifier| imbalances(identifier).root());
 
         assert_eq!(
             roots,
-            [Some(InstrumentId::from("GC.GLBX")), None, None, None]
+            [Some(InstrumentId::from("GC.XCEC")), None, None, None]
         );
     }
 
     #[rstest]
     fn a_custom_series_on_a_root_is_at_each_time_the_series_of_the_contract_in_front() {
-        let series = yields("GC.GLBX");
+        let series = yields("GC.XCEC");
 
         let read = [before("2026-07-29T00:00Z"), at("2026-07-29T00:00Z")]
             .map(|time| series.at(time).data_type().clone());
@@ -971,14 +971,14 @@ mod tests {
         assert_eq!(
             read,
             [
-                yields("GCQ26.GLBX").data_type().clone(),
-                yields("GCZ26.GLBX").data_type().clone(),
+                yields("GCQ26.XCEC").data_type().clone(),
+                yields("GCZ26.XCEC").data_type().clone(),
             ]
         );
     }
 
     #[rstest]
-    #[case::of_a_contract(yields("GCQ26.GLBX"))]
+    #[case::of_a_contract(yields("GCQ26.XCEC"))]
     #[case::of_no_instrument(yields("US10Y"))]
     fn a_custom_series_of_no_root_is_itself_at_any_time(#[case] series: CustomSeries) {
         assert_eq!(series.at(at("2026-07-29T00:00Z")), series);
@@ -990,16 +990,16 @@ mod tests {
         let roll = "2026-07-29T00:00Z";
 
         assert_eq!(
-            yields("GC.GLBX").slices(start, end),
+            yields("GC.XCEC").slices(start, end),
             [
-                custom_slice(yields("GCQ26.GLBX"), start, before(roll)),
-                custom_slice(yields("GCZ26.GLBX"), at(roll), end),
+                custom_slice(yields("GCQ26.XCEC"), start, before(roll)),
+                custom_slice(yields("GCZ26.XCEC"), at(roll), end),
             ]
         );
     }
 
     #[rstest]
-    #[case::of_a_contract(yields("GCQ26.GLBX"))]
+    #[case::of_a_contract(yields("GCQ26.XCEC"))]
     #[case::of_no_instrument(yields("US10Y"))]
     fn a_custom_series_of_no_root_is_one_slice_over_the_window(#[case] series: CustomSeries) {
         let (start, end) = (at("2026-07-01T00:00Z"), at("2026-08-31T00:00Z"));
@@ -1016,8 +1016,8 @@ mod tests {
             bar_types: vec![],
             ticks: vec![],
             custom: vec![
-                imbalances("GC.GLBX"),
-                imbalances("GCQ26.GLBX"),
+                imbalances("GC.XCEC"),
+                imbalances("GCQ26.XCEC"),
                 yields("US10Y"),
             ],
             options: vec![],
@@ -1028,8 +1028,8 @@ mod tests {
         assert_eq!(
             requirements.custom_slices(start, end),
             [
-                custom_slice(imbalances("GCQ26.GLBX"), start, end),
-                custom_slice(imbalances("GCZ26.GLBX"), at("2026-07-29T00:00Z"), end),
+                custom_slice(imbalances("GCQ26.XCEC"), start, end),
+                custom_slice(imbalances("GCZ26.XCEC"), at("2026-07-29T00:00Z"), end),
                 custom_slice(yields("US10Y"), start, end),
             ]
         );

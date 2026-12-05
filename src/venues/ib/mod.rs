@@ -4,10 +4,11 @@
 //! (`serves`, `IbHistory::data`). The live node uses the clients (`live`, `streams`). See
 //! `README.md`.
 //!
-//! Temporary: IB's data client answers without a `DataResponseEnvelope`, so Nautilus writes none
-//! of IB's answers back, and `IbHistory::fill` fetches and writes them itself. Once
-//! `nautilus_trader#5472` is fixed, IB fills through the node as LSE and IC do (see
-//! `catalog::NodeFill`), and `fill` and `data` go: helix-trader#4
+//! Temporary: Nautilus' IB data client answers even a complete window as a payload-only response
+//! (`history_event`), which the data engine's `update_catalog` does not write back, so
+//! `IbHistory::fill` fetches and writes IB's answers itself. `nautilus_trader#5472` is closed, but
+//! Nautilus has yet to send IB's answers as completed envelopes; once it does, IB fills through the
+//! node as LSE and IC do (see `catalog::NodeFill`), and `fill` and `data` go: helix-trader#4
 //! (<https://github.com/madebymlai/helix-trader/issues/4>).
 //!
 //! History uses `HistoricalInteractiveBrokersClient`, which needs no node, on the connection that
@@ -39,7 +40,10 @@ use nautilus_interactive_brokers::{
         shared_client::{self, SharedClientHandle},
         symbology::Symbology,
     },
-    config::{InteractiveBrokersDataClientConfig, MarketDataType},
+    config::{
+        InteractiveBrokersDataClientConfig, InteractiveBrokersInstrumentProviderConfig,
+        MarketDataType,
+    },
     data::{
         convert::{
             IbPriceConverter, bar_type_to_ib_bar_size, ib_timestamp_to_unix_nanos,
@@ -183,7 +187,8 @@ impl IbHistory {
 
     /// Fills `catalog` with `slices` of series IB serves (`serves`) and holds (`check_held`).
     ///
-    /// Temporary until `nautilus_trader#5472` is fixed. Then IB fills through the node.
+    /// Temporary until Nautilus sends IB's answers as completed envelopes (helix-trader#4). Then IB
+    /// fills through the node.
     ///
     /// # Errors
     ///
@@ -886,14 +891,26 @@ async fn walk_back(
 
 // Uses the full session, not regular trading hours, because IB's first regular-hours bar of a day
 // is partial (13:30-14:00 UTC for ES) but the adapter stamps it at open + bar size, half an hour
-// after its close, and `convert_exchange_to_mic_venue` is never set, because it changes a CME
-// contract's venue between processes.
+// after its close
 fn data_client_config(gateway: IbGateway) -> InteractiveBrokersDataClientConfig {
     InteractiveBrokersDataClientConfig {
         host: gateway.host,
         port: gateway.port,
         client_id: gateway.client_id,
         use_regular_trading_hours: false,
+        instrument_provider: instrument_provider(),
+        ..Default::default()
+    }
+}
+
+/// The instrument provider of history and of both live clients. A contract loaded by its id keeps
+/// the id's venue. One loaded otherwise, a chain's or an unloaded contract's, takes its exchange's
+/// MIC (`convert_exchange_to_mic_venue`), as Databento's and LSE's clients key a CME Group
+/// contract: `GCZ26.XCEC`, not `GCZ26.COMEX`. IB's adapter maps each CME Group exchange to one MIC
+/// (`exchange_to_mic_venue`), and each MIC back to its exchange (`VENUE_MEMBERS`).
+fn instrument_provider() -> InteractiveBrokersInstrumentProviderConfig {
+    InteractiveBrokersInstrumentProviderConfig {
+        convert_exchange_to_mic_venue: true,
         ..Default::default()
     }
 }

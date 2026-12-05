@@ -1,6 +1,6 @@
 //! Tests the data client's exchange data through its factory.
 //!
-//! The tests cover `GLBX` contracts and `XNAS` stocks on the mock CME and Nasdaq streams, at
+//! The tests cover CME Group contracts and `XNAS` stocks on the mock CME and Nasdaq streams, at
 //! Levels 1 to 3.
 //!
 //! LSE's documented sessions:
@@ -74,7 +74,7 @@ use serde_json::{Value, json};
 
 type Events = tokio::sync::mpsc::UnboundedReceiver<DataEvent>;
 
-const GCG27: &str = "GCG27.GLBX";
+const GCG27: &str = "GCG27.XCEC";
 
 fn gcg27() -> InstrumentAny {
     let InstrumentAny::FuturesContract(mut contract) = gcz26() else {
@@ -228,7 +228,7 @@ fn made_at_nought(data: Data) -> Data {
 }
 
 #[rstest]
-#[case::a_glbx_contract(
+#[case::a_cme_group_contract(
     MockLse::start(vec![Reply::json(PAIRS_ESZ6)]),
     MockExchangeStream::cme(|_, _| held(dbn_frames(CME_ESZ6_DOCUMENTED), 4)),
     esz26_on_cme,
@@ -579,7 +579,7 @@ fn gold_options_on_cme(lse: &MockLse, stream: &MockExchangeStream) -> LseDataCli
         .base_url_http(lse.url().to_string())
         .base_url_ws_cme(stream.url().to_string())
         .cme_calls_per_minute(NonZeroU32::new(6000).unwrap())
-        .option_underlyings(ids(&["GC.GLBX"]))
+        .option_underlyings(ids(&["GC.XCEC"]))
         .build()
 }
 
@@ -664,7 +664,7 @@ fn ogf27_3500s() -> Vec<InstrumentAny> {
     ]
 }
 
-const OGF27_C3500: &str = "OGF27 C3500.GLBX";
+const OGF27_C3500: &str = "OGF27 C3500.XCEC";
 
 /// The symbols each subscription of the stream named.
 fn subscribed_symbols(stream: &MockExchangeStream) -> Vec<Value> {
@@ -742,7 +742,7 @@ async fn an_option_lse_lists_after_a_lookup_missed_it_streams_and_its_drop_ends_
         Reply::json(PAIRS_CME_OPTIONS_GCG7),
     ]);
     let stream = MockExchangeStream::cme(|_, _| sent(ogf7_p3500_session()));
-    let late = "OG3Z26 P3700.GLBX";
+    let late = "OG3Z26 P3700.XCEC";
     let instruments = vec![
         option_on_gcg27(late, "OG3Z6 P3700", OptionKind::Put, "2026-12-18T18:30:00Z"),
         option_on_gcg27(
@@ -870,7 +870,7 @@ fn the_options_of_an_underlying_on_cme_need_the_cme_key_from_the_client_s_creati
     replace_data_event_sender(tx);
     let config = LseDataClientConfig::builder()
         .api_key(SecretString::from("lse-test-key-0123456789"))
-        .option_underlyings(ids(&["GC.GLBX"]))
+        .option_underlyings(ids(&["GC.XCEC"]))
         .build();
     let factory = LseDataClientFactory::new();
     let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
@@ -886,7 +886,7 @@ fn the_options_of_an_underlying_on_cme_need_the_cme_key_from_the_client_s_creati
 
     let err = format!("{e:#}");
     assert!(
-        err.contains("GC.GLBX") && err.contains("LSE_CME_API_KEY"),
+        err.contains("GC.XCEC") && err.contains("LSE_CME_API_KEY"),
         "{err}"
     );
 }
@@ -899,11 +899,11 @@ async fn a_delisted_contract_is_refused_for_streaming_naming_it() {
     let lse = MockLse::start(vec![Reply::json(PAIRS_ESZ6)]);
     let stream = MockExchangeStream::cme(|_, _| sent(dbn_frames(CME_ESZ6_DOCUMENTED)));
 
-    let (_client, connected, _) = streaming(&lse, &stream, &["ESZ16.GLBX"], vec![]).await;
+    let (_client, connected, _) = streaming(&lse, &stream, &["ESZ16.XCME"], vec![]).await;
 
     let err = format!("{:#}", connected.unwrap_err());
     assert!(
-        err.contains("ESZ16.GLBX") && err.contains("delisted 2016-12-16"),
+        err.contains("ESZ16.XCME") && err.contains("delisted 2016-12-16"),
         "{err}"
     );
     assert_eq!(stream.received(), []);
@@ -969,7 +969,7 @@ type Level = (Price, Quantity, u32);
 /// Each case gives the opening's tenth bid and ask, then for each depth its sequence, stamp, best
 /// bid, best ask and count of asks.
 #[rstest]
-#[case::a_glbx_contract(
+#[case::a_cme_group_contract(
     MockLse::start(vec![Reply::json(PAIRS_GCZ6)]),
     by_level(|_| sent(dbn_frames(CME_GCZ6_L2_DOCUMENTED)), |_| Vec::new()),
     gcz26_on_cme,
@@ -1121,7 +1121,7 @@ async fn a_level_2_subscription_delivers_the_instrument_s_ten_levels_then_its_de
 }
 
 #[rstest]
-#[case::a_glbx_contract(
+#[case::a_cme_group_contract(
     MockLse::start(vec![Reply::json(PAIRS_GCZ6)]),
     by_level(|_| Vec::new(), |_| sent(dbn_frames(CME_GCZ6_L3_DOCUMENTED))),
     gcz26_on_cme,
@@ -1411,7 +1411,7 @@ async fn lse_s_refusal_of_a_key_of_no_nasdaq_plan_fails_the_connect() {
 }
 
 #[tokio::test]
-async fn a_glbx_contract_and_an_xnas_stock_stream_each_on_its_exchange_s_stream() {
+async fn a_cme_group_contract_and_an_xnas_stock_stream_each_on_its_exchange_s_stream() {
     let lse = MockLse::start(vec![Reply::json(PAIRS_GCZ6)]);
     let cme = MockExchangeStream::cme(|_, _| sent(frames(CME_GCZ6_GCG7)[..4].to_vec()));
     let nasdaq = nvda_by_level();

@@ -1,4 +1,4 @@
-//! Streams the data client's exchange data: the `GLBX` contracts of CME Globex and the `XNAS`
+//! Streams the data client's exchange data: the CME Group contracts of CME Globex and the `XNAS`
 //! stocks of Nasdaq TotalView. Each exchange has its own stream.
 //!
 //! LSE's CME and Nasdaq streams speak one protocol. LSE's WebSocket documentation says so in "The
@@ -190,7 +190,7 @@ impl ExchangeInstrument {
     ///
     /// # Errors
     ///
-    /// Returns an error if `id` is neither a `GLBX` contract nor an `XNAS` stock (see
+    /// Returns an error if `id` is neither a CME Group contract nor an `XNAS` stock (see
     /// `LseInstrument::from_instrument_id`).
     fn of(id: InstrumentId, reference_year: i16) -> anyhow::Result<Self> {
         match LseInstrument::from_instrument_id(id, reference_year)? {
@@ -198,8 +198,8 @@ impl ExchangeInstrument {
             LseInstrument::Nasdaq(stock) => Ok(Self::Nasdaq(stock)),
             LseInstrument::Series(_) | LseInstrument::Opra(_) | LseInstrument::CmeOption(_) => {
                 anyhow::bail!(
-                    "{id} streams on no exchange stream of LSE's here, of GLBX contracts and \
-                     XNAS stocks"
+                    "{id} streams on no exchange stream of LSE's here, of CME Group contracts \
+                     and XNAS stocks"
                 )
             }
         }
@@ -231,7 +231,7 @@ impl ExchangeInstrument {
     ///
     /// Returns an error if:
     /// - LSE delisted the CME contract's listing. Its symbol recurs every ten years, so the stream
-    ///   would carry the later contract's records under its id. For example, `ESZ16.GLBX` was
+    ///   would carry the later contract's records under its id. For example, `ESZ16.XCME` was
     ///   delisted in 2016, and its symbol `ESZ6` names 2026's contract.
     /// - `CmeListings::listing` fails.
     async fn name(&self, listings: &CmeListings, http: &LseHttpClient) -> anyhow::Result<String> {
@@ -282,7 +282,7 @@ impl StreamTarget {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - `id` is neither a `GLBX` contract or option nor an `XNAS` stock.
+    /// - `id` is neither a CME Group contract or option nor an `XNAS` stock.
     /// - `id` is a CME option and `kind` is book depth or deltas: Levels 2 and 3 carry the most
     ///   traded futures alone (LSE's WebSocket documentation, "Contracts").
     /// - `id` is a CME option with no option definition in `cache`, or one on no CME future.

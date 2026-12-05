@@ -24,7 +24,7 @@ use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 use rstest::rstest;
 use rust_decimal::Decimal;
 
-use crate::common::{self, glbx, recorder::Recorder, trades};
+use crate::common::{self, recorder::Recorder, trades, xcec};
 
 fn decimal(s: &str) -> Decimal {
     s.parse().unwrap()
@@ -185,19 +185,19 @@ fn a_backtest_converting_through_a_pair_defined_without_a_base_currency_is_refus
     let levels = trades::TIME_EXIT;
     let catalog = trades::catalog(&levels);
     ParquetDataCatalog::new(catalog.path(), None, None, None, None)
-        .write_instruments(vec![glbx::instrument()])
+        .write_instruments(vec![xcec::instrument()])
         .unwrap();
 
     let (succeeded, stdout, stderr) = crossover_command(
         catalog.path(),
         &levels,
         "10000 EUR",
-        &format!("conversions = [\"{}\"]", glbx::INSTRUMENT_ID),
+        &format!("conversions = [\"{}\"]", xcec::INSTRUMENT_ID),
     );
 
     assert!(!succeeded, "{stdout}{stderr}");
     assert!(
-        stderr.contains(glbx::INSTRUMENT_ID) && stderr.contains("base currency"),
+        stderr.contains(xcec::INSTRUMENT_ID) && stderr.contains("base currency"),
         "{stderr}"
     );
     assert!(!stdout.contains("Orders:"), "{stdout}");

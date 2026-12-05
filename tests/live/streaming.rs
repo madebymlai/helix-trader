@@ -96,6 +96,10 @@ const WRITE_BACK: &str = "HELIX_STREAMING_WRITE_BACK";
 
 const DATASET_SPAN: &str = "HELIX_STREAMING_DATASET_SPAN";
 
+/// When set, the child's stub sends its third tick at the second's `ts_init`, once the file this
+/// names exists, and ticks as usual after it.
+const REPEAT: &str = "HELIX_STREAMING_REPEAT";
+
 const PATIENCE: Duration = Duration::from_secs(60);
 
 #[rstest]
@@ -160,6 +164,29 @@ fn a_clean_stop_promotes_everything_and_leaves_no_staging_file() {
     assert!(interrupt_once_staged(dir.path(), &mut node, "bars").success());
     let read = Read::of(dir.path());
     assert!(read.quotes > 0 && read.trades > 0 && read.depths > 0 && read.bars > 0);
+    assert_eq!(staged_files(dir.path()), Vec::<PathBuf>::new());
+}
+
+/// The stub sends its third tick at the second's `ts_init` once a promotion has sealed the first,
+/// as a venue message can stamp several rows alike.
+#[rstest]
+fn a_row_sharing_the_last_ts_init_before_a_promotion_written_after_it_reaches_the_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let repeat = dir.path().join("repeat");
+    let mut node = NodeProcess(
+        node_command(dir.path(), Duration::from_secs(1), 0)
+            .env(REPEAT, &repeat)
+            .spawn()
+            .unwrap(),
+    );
+    wait_until_promoted(dir.path(), &mut node, 1);
+
+    std::fs::write(&repeat, "").unwrap();
+
+    assert!(interrupt_once_promoted_from(dir.path(), &mut node, 2).success());
+    assert_contiguous("quotes", &quote_seqs(dir.path()), 0);
+    let quotes: Vec<QuoteTick> = catalog(dir.path()).query().execute().unwrap();
+    assert_eq!(quotes[1].ts_init, quotes[2].ts_init);
     assert_eq!(staged_files(dir.path()), Vec::<PathBuf>::new());
 }
 
@@ -337,16 +364,23 @@ fn streamed_node() {
     let number = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().unwrap());
     let root = PathBuf::from(root);
     let promotion_interval = Duration::from_millis(number(PROMOTION_MS).unwrap());
-    let first_seq = number(FIRST_SEQ).unwrap();
+    let stub = StubConfig {
+        first_seq: number(FIRST_SEQ).unwrap(),
+        repeat: std::env::var_os(REPEAT).map(PathBuf::from),
+    };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(run_node(&root, promotion_interval, first_seq))
+        .block_on(run_node(&root, promotion_interval, stub))
         .unwrap();
 }
 
-async fn run_node(root: &Path, promotion_interval: Duration, first_seq: u64) -> anyhow::Result<()> {
+async fn run_node(
+    root: &Path,
+    promotion_interval: Duration,
+    stub: StubConfig,
+) -> anyhow::Result<()> {
     let trader_id = TraderId::from(TRADER_ID);
 
     // Created first, as `Live` creates it
@@ -363,7 +397,7 @@ async fn run_node(root: &Path, promotion_interval: Duration, first_seq: u64) -> 
     streaming.promotion_interval_ms = Some(u64::try_from(promotion_interval.as_millis())?);
     let stub = live::node::Clients {
         data_factory: Box::new(StubFactory),
-        data_config: Box::new(StubConfig { first_seq }),
+        data_config: Box::new(stub),
         data_routing: RoutingConfig::default(),
         exec: None,
     };
@@ -666,6 +700,12 @@ fn interrupt(node: &mut Child) -> ExitStatus {
 /// Interrupts `node` once it has promoted `files` files of quotes into `root`'s catalog, and
 /// returns how it exited.
 fn interrupt_once_promoted(root: &Path, node: &mut Child, files: usize) -> ExitStatus {
+    wait_until_promoted(root, node, files);
+    interrupt(node)
+}
+
+/// Waits until `node` has promoted `files` files of quotes into `root`'s catalog.
+fn wait_until_promoted(root: &Path, node: &mut Child, files: usize) {
     let deadline = Instant::now() + PATIENCE;
 
     loop {
@@ -674,7 +714,7 @@ fn interrupt_once_promoted(root: &Path, node: &mut Child, files: usize) -> ExitS
             .unwrap();
 
         if promoted.len() >= files {
-            return interrupt(node);
+            return;
         }
         assert!(Instant::now() < deadline, "promoted {promoted:?}");
         assert!(node.try_wait().unwrap().is_none(), "the node stopped");
@@ -737,7 +777,8 @@ fn node_command(root: &Path, promotion_interval: Duration, first_seq: u64) -> Co
         .env(ROOT, root)
         .env(PROMOTION_MS, promotion_interval.as_millis().to_string())
         .env(FIRST_SEQ, first_seq.to_string())
-        .env_remove(WRITE_BACK);
+        .env_remove(WRITE_BACK)
+        .env_remove(REPEAT);
     command
 }
 
@@ -795,6 +836,7 @@ impl DataActor for Subscriber {
 #[derive(Debug)]
 struct StubConfig {
     first_seq: u64,
+    repeat: Option<PathBuf>,
 }
 
 impl ClientConfig for StubConfig {
@@ -818,6 +860,7 @@ impl DataClientFactory for StubFactory {
         Ok(Box::new(Stub {
             id: ClientId::from(name),
             first_seq: config.first_seq,
+            repeat: config.repeat.clone(),
             sender: get_data_event_sender(),
             feed: None,
         }))
@@ -836,6 +879,7 @@ impl DataClientFactory for StubFactory {
 struct Stub {
     id: ClientId,
     first_seq: u64,
+    repeat: Option<PathBuf>,
     sender: EventSender<DataEvent>,
     feed: Option<tokio::task::JoinHandle<()>>,
 }
@@ -890,14 +934,26 @@ impl DataClient for Stub {
         ))?;
         let sender = self.sender.clone();
         let first_seq = self.first_seq;
+        let repeat = self.repeat.clone();
 
         self.feed = Some(get_runtime().spawn(async move {
             let instrument_id = InstrumentId::from(INSTRUMENT_ID);
             let clock = get_atomic_clock_realtime();
             let mut ticks = tokio::time::interval(TICK);
+            let mut last = UnixNanos::default();
+
             for seq in first_seq.. {
                 ticks.tick().await;
-                let ts = clock.get_time_ns();
+                let ts = match &repeat {
+                    Some(signal) if seq == first_seq + 2 => {
+                        while !signal.exists() {
+                            ticks.tick().await;
+                        }
+                        last
+                    }
+                    _ => clock.get_time_ns(),
+                };
+                last = ts;
                 let quote = QuoteTick::new(
                     instrument_id,
                     Price::from("0.80000"),

@@ -10,14 +10,14 @@ See [Strategy](../strategy/README.md) for series configuration, [Rolls](../rolls
 
 Each instrument's venue selects its definition source and history source from the [routing table](../venues/mod.rs):
 
-| Venue                  | Definitions                                    | History                        |
-| ---------------------- | ---------------------------------------------- | ------------------------------ |
-| `OKX`                  | [OKX](../venues/okx/README.md)                 | OKX                            |
-| `ICMARKETS`            | [IC Markets](../venues/ic/README.md)           | IC Markets                     |
-| `PEPPERSTONE`          | [Pepperstone](../venues/pepperstone/README.md) | Pepperstone                    |
-| `LSEDGE`               | Manual catalog definitions only                | [LSE](../venues/lse/README.md) |
-| `GLBX`, `XNAS`, `OPRA` | [Databento](../venues/databento/README.md)     | LSE                            |
-| All other venues       | [IB](../venues/ib/README.md)                   | IB                             |
+| Venue                                                      | Definitions                                    | History                        |
+| ---------------------------------------------------------- | ---------------------------------------------- | ------------------------------ |
+| `OKX`                                                      | [OKX](../venues/okx/README.md)                 | OKX                            |
+| `ICMARKETS`                                                | [IC Markets](../venues/ic/README.md)           | IC Markets                     |
+| `PEPPERSTONE`                                              | [Pepperstone](../venues/pepperstone/README.md) | Pepperstone                    |
+| `LSEDGE`                                                   | Manual catalog definitions only                | [LSE](../venues/lse/README.md) |
+| CME Group (`XCME`, `XCBT`, `XNYM`, `XCEC`), `XNAS`, `OPRA` | [Databento](../venues/databento/README.md)     | LSE                            |
+| All other venues                                           | [IB](../venues/ib/README.md)                   | IB                             |
 
 A single fill can span multiple sources: `venues::fill_history` groups instruments by source and runs the Nautilus node fill first, then IB's direct fill.
 
@@ -35,7 +35,7 @@ Before connecting to any provider, `fill-catalog` validates every required serie
 
 ### Node fill
 
-Databento, cTrader brokers, OKX, and LSE fulfill historical requests through a Nautilus node ([`node_fill.rs`](node_fill.rs)). Every request explicitly targets a client ID so the data engine routes directly without venue routes, allowing two clients to share one venue (for example, Databento for `GLBX` definitions and LSE for `GLBX` history).
+Databento, cTrader brokers, OKX, and LSE fulfill historical requests through a Nautilus node ([`node_fill.rs`](node_fill.rs)). Every request explicitly targets a client ID so the data engine routes directly without venue routes, allowing two clients to share one venue (for example, Databento for `XCEC` definitions and LSE for `XCEC` history).
 
 Key behaviors:
 
@@ -54,7 +54,7 @@ Custom series have no definitions and are requested whole per slice (the fill wi
 
 ### IB's direct writer
 
-Temporary: IB uses the direct `fill_catalog` writer because Nautilus' IB client returns payloads without the completed response envelope required for node writeback (nautilus_trader#5472; helix-trader#4 removes this writer once upstream fixes it). See [`fill_catalog.rs`](fill_catalog.rs) for internals.
+Temporary: IB uses the direct `fill_catalog` writer because Nautilus' IB client answers even a complete window as a payload-only response, which node writeback does not persist (nautilus_trader#5472 is closed, but IB still sends no completed envelope; helix-trader#4 removes this writer once it does). See [`fill_catalog.rs`](fill_catalog.rs) for internals.
 
 User-facing rules:
 
@@ -68,7 +68,7 @@ Fills and backtest replays share the same resolved series keys: a Nautilus `BarT
 
 The data source, catalog, strategy config, and live broker must use matching instrument IDs. Changing source or venue requires updating config IDs and refilling the catalog.
 
-When IB loads a contract by ID, it preserves the config's venue (so `ESZ21.GLBX` stays `.GLBX` live). Only contracts IB has not loaded fall back to exchange-derived venues (such as `ESZ21.CME` via Nautilus' `determine_venue`).
+When IB loads a contract by ID, it preserves the config's venue. A contract IB has not loaded, such as an option chain's, takes its exchange's MIC (`ESZ21.XCME` for IB's `CME`; `convert_exchange_to_mic_venue`), the venue Databento's and LSE's clients key CME Group contracts under ([IB instrument IDs](../venues/ib/README.md#instrument-ids)). A CME Group contract is keyed under its exchange's MIC, never `GLBX`.
 
 ## Tests
 
