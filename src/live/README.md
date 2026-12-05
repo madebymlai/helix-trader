@@ -115,6 +115,8 @@ This deletes execution history across all venues for that trader ID while leavin
 
 The live node streams incoming market data to `--staging` (outside the catalog), promotes completed files daily and on clean shutdown, and removes promoted staging files. Readers and retrains see streamed data only after promotion. Internally built bars are stored as external bars; warmup data is not streamed.
 
+Rows sharing a `ts_init` reach the catalog together: each daily promotion holds back a data type's rows at its newest `ts_init` until a later row of that type arrives, from any instrument, or the node stops cleanly. An instrument alone in its type that goes quiet over a weekend keeps its last rows staged until its next row. See [`recording.rs`](recording.rs) and Nautilus' [interval-based promotion](https://github.com/nautechsystems/nautilus_trader/blob/c09af0cc46a627ebab1f16725307c98640ce32c9/docs/how_to/stream_parquet_catalog.md).
+
 Do not run `consolidate_catalog` or `consolidate_data` on accumulated catalog files: consolidation merges gaps between files into single continuous spans that appear covered and are never refetched. The `_by_period` variants preserve gaps.
 
 ### Crash recovery
@@ -126,7 +128,7 @@ Each trader writes its persistent instance ID inside `--staging`. Restart with t
 
 ### Refused staging files
 
-If a staged file overlaps existing catalog data (for example, interval promotion splitting same-timestamp OKX rows across files), promotion fails naming the file and Nautilus renames it with a `.feather.refused` suffix. Subsequent starts skip `.refused` files. To recover those rows:
+If a staged file overlaps existing catalog data (for example, a late row at or before the last `ts_init` of a file already promoted, or rows a fill already wrote over the same window), promotion fails naming the file and Nautilus renames it with a `.feather.refused` suffix. Subsequent starts skip `.refused` files. To recover those rows:
 
 1. Resolve the overlap in the catalog or staging file.
 2. Remove the `.refused` suffix.

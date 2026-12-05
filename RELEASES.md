@@ -14,6 +14,7 @@ Released on TBD (UTC).
 - Fixed option fills asking Databento again for empty days and stopping at a gateway 504: each day is kept as a DBN file in the catalog's `databento/`
 - Fixed Ridge meta exploding expected R when an out-of-fold primary draws a tiny slope, and dropped rounding-noise-only columns in Ridge and calibration
 - Fixed LSE fills asking an empty stretch, such as a strike that never traded, once a day on every refill: it is asked in windows doubling up to 32 days
+- Fixed live recording refusing rows that share the last `ts_init` before a daily promotion: they now reach the catalog together
 
 ### Internal Improvements
 
