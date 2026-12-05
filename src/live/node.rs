@@ -214,6 +214,19 @@ fn config(
     }
 }
 
+/// Waits for the process's live node to be free, for a test that builds one.
+///
+/// Nautilus allows one `LiveNode` a process (`LiveNode::acquire_process`), and `cargo test` runs a
+/// binary's tests on parallel threads. A test holds the turn until its node is dropped.
+#[cfg(any(test, feature = "test-support"))]
+pub fn turn() -> std::sync::MutexGuard<'static, ()> {
+    static NODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // A test that failed holding the turn poisons it, and leaves no node behind
+    NODE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use ahash::AHashSet;
@@ -261,6 +274,7 @@ mod tests {
             "#,
         )
         .unwrap();
+        let _turn = super::turn();
         let mut node = offline_node();
         let strategy = EmaCross::live(config).unwrap();
         let gold = InstrumentId::from("XAUUSD.ICMARKETS");

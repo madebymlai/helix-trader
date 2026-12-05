@@ -384,10 +384,6 @@ impl MockExchangeStream {
                     Arc::clone(&release),
                 );
                 let (open, beside) = (Arc::clone(&open_log), Arc::clone(&beside_log));
-                #[expect(
-                    clippy::result_large_err,
-                    reason = "tungstenite's handshake callback refuses with its HTTP response"
-                )]
                 let accepted =
                     tungstenite::accept_hdr(stream, |request: &Request, response: Response| {
                         let key = request

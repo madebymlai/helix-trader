@@ -84,7 +84,8 @@ async fn start_container(docker: &Docker) -> anyhow::Result<()> {
     docker
         .start_container(CONTAINER, None::<StartContainerOptions>)
         .await
-        .with_context(|| format!("starting {CONTAINER}"))
+        .with_context(|| format!("starting {CONTAINER}"))?;
+    Ok(())
 }
 
 fn container() -> ContainerCreateBody {

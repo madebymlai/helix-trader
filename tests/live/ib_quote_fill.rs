@@ -1,6 +1,6 @@
 //! fill-catalog of IB's history, end to end on the Docker paper gateway. The tests cover:
 //!
-//! - An hour of quotes. IB's history serves them as an instrument's historical BID_ASK ticks
+//! - An hour of quotes. IB's history serves them as an instrument's historical `BID_ASK` ticks
 //!   (`venues::serves`), and IB's writer pages back from the end, 1,000 ticks a request
 //!   (`ib::page_back`). The catalog holds every quote of the hour, including those IB stamps in
 //!   one second.

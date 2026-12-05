@@ -342,7 +342,7 @@ pub(super) fn trigger_method(
 
 /// cTrader executes a MARKET at once and cancels what it cannot fill (IOC). It honors GTC, IOC and
 /// DAY. It refuses a MARKET of FOK ("Such TIF is not supported by this Order type") and of
-/// MARKET_ON_OPEN ("Incorrect time of execution", demo, 2026-11-16). It has no market on close.
+/// `MARKET_ON_OPEN` ("Incorrect time of execution", demo, 2026-11-16). It has no market on close.
 fn immediate(order: &OrderAny) -> Result<(), OrderDeniedReason> {
     match order.time_in_force() {
         TimeInForce::Gtc | TimeInForce::Ioc | TimeInForce::Day => Ok(()),
@@ -494,7 +494,7 @@ mod tests {
 
     /// cTrader holds a LIMIT sent IOC as GTC (demo, 2026-11-16).
     ///
-    /// Its IOC execution at a price or better is MARKET_RANGE.
+    /// Its IOC execution at a price or better is `MARKET_RANGE`.
     #[rstest]
     #[case::buy(OrderSide::Buy, ProtoOaTradeSide::Buy)]
     #[case::sell(OrderSide::Sell, ProtoOaTradeSide::Sell)]
@@ -610,8 +610,8 @@ mod tests {
     }
 
     /// On 2026-11-16 the demo:
-    /// - Refused FOK on MARKET and MARKET_RANGE ("Such TIF is not supported by this Order type").
-    /// - Refused MARKET_ON_OPEN on MARKET ("Incorrect time of execution").
+    /// - Refused FOK on MARKET and `MARKET_RANGE` ("Such TIF is not supported by this Order type").
+    /// - Refused `MARKET_ON_OPEN` on MARKET ("Incorrect time of execution").
     #[rstest]
     #[case::market_fok(OrderType::Market, TimeInForce::Fok)]
     #[case::market_at_the_open(OrderType::Market, TimeInForce::AtTheOpen)]

@@ -152,7 +152,7 @@ pub(crate) enum LiveDataSource {
 
 /// The format of a venue's book as its live data streams it (`book_format`).
 ///
-/// L3_MBO deltas are orders. L2_MBP deltas are levels: a price level on OKX, a market depth row
+/// `L3_MBO` deltas are orders. `L2_MBP` deltas are levels: a price level on OKX, a market depth row
 /// on IB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BookFormat {
@@ -194,7 +194,7 @@ impl Broker {
     /// Copies the adapters. The cTrader (`account_state`) and OKX (`parse_account_state`)
     /// balances leave open positions out. IB reports net liquidation (`execution/account.rs`,
     /// `AccountSummaryBalance`), which already holds the open P&L, so `Portfolio::equity` would
-    /// add it again, as Nautilus documents (nautilus_trader#3565, closed as not planned).
+    /// add it again, as Nautilus documents (`nautilus_trader#3565`, closed as not planned).
     #[must_use]
     pub(crate) fn equity_source(self) -> EquitySource {
         match self {
@@ -2366,7 +2366,7 @@ mod tests {
     }
 
     /// Nautilus' IB data client streams quotes, trades and bars (`subscribe_quotes`,
-    /// `subscribe_trades`, `subscribe_bars`) and L2_MBP book deltas.
+    /// `subscribe_trades`, `subscribe_bars`) and `L2_MBP` book deltas.
     #[rstest]
     fn ib_s_client_streams_its_quotes_trades_bars_and_book_deltas() {
         use NautilusDataType as D;
@@ -2807,7 +2807,7 @@ mod tests {
     }
 
     /// A subscription that streams nothing answers `Ok` unconnected, as Nautilus' `DataClient`
-    /// defaults do after logging "Handler not implemented", or as IB's client does for L3_MBO book
+    /// defaults do after logging "Handler not implemented", or as IB's client does for `L3_MBO` book
     /// deltas.
     fn streams_none(client: &mut dyn DataClient, subscription: Option<SubscribeCommand>) -> bool {
         let Some(subscription) = subscription else {
@@ -3052,6 +3052,7 @@ mod tests {
             api_key: Some(SecretString::from(::lse::testing::API_KEY)),
             ..config
         });
+        let _turn = crate::live::node::turn();
         let mut node = live_node(vec![lse]).unwrap();
         let on_node = node
             .kernel()
@@ -3152,6 +3153,7 @@ mod tests {
         let mut first = HashSet::new();
 
         for _ in 0..64 {
+            let _turn = crate::live::node::turn();
             let mut node = live_node(lse_and_ib_clients(&ids))
                 .unwrap_or_else(|e| panic!("the node of {ids:?} not built: {e:#}"));
             let clients: Vec<_> = routed

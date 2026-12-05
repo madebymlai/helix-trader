@@ -553,10 +553,10 @@ mod tests {
             total_events: 0,
             total_orders: 0,
             total_positions: 0,
-            summary: Default::default(),
-            stats_pnls: Default::default(),
-            stats_returns: Default::default(),
-            stats_general: Default::default(),
+            summary: AHashMap::new(),
+            stats_pnls: AHashMap::new(),
+            stats_returns: AHashMap::new(),
+            stats_general: AHashMap::new(),
             returns_series: BTreeMap::new(),
         }
     }

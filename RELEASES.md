@@ -17,6 +17,9 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Changed the Nautilus pin to `c09af0cc` (0.70.0), Rust to 1.100.1 and `bollard` to 0.22.0, the versions Nautilus takes
+- Added `live::node::turn` and `lse::testing::node_turn`, held by a test while it builds a `LiveNode`: Nautilus now allows one a process
+- Changed the workspace lints to Nautilus': `default_trait_access`, `doc_markdown`, `explicit_deref_methods`, `large_digit_groups` and the semicolon lints
 - Changed CI to skip the rust job when every changed file builds no Rust, such as docs or tooling (`scripts/plan-ci.bash`)
 - Improved option fills to hold each contract's terms and times alone, reading its definition files twice, and to ask the catalog for the contracts read alone
 - Changed LSE's exports to ask a window in one export, halved when LSE refuses it as too wide, the last two UTC days and book or orders hours apart

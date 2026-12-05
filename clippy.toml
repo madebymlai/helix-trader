@@ -1,5 +1,7 @@
 allow-expect-in-tests = true
 allow-unwrap-in-tests = true
+semicolon-inside-block-ignore-singleline = true
+semicolon-outside-block-ignore-multiline = true
 # Nautilus-native time, tasks and sockets: a call that bypasses Nautilus for
 # one of these is refused with its Nautilus replacement, in tests as in
 # production code. Tests read time through seams or Nautilus' own clock; a
@@ -17,7 +19,9 @@ doc-valid-idents = [
   "DataFusion",
   "LightGBM",
   "NautilusTrader",
+  "PerpetualBooster",
   "PnL",
   "PnLs",
+  "TotalView",
   "..",
 ]

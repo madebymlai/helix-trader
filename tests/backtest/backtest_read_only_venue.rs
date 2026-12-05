@@ -54,6 +54,7 @@ fn gold_trades() -> DataRequirements {
 /// Fills the catalog in `dir` with the `GOLD_FUTURES` trades from the mock LSE peer, as
 /// fill-catalog does. The catalog already holds the hand-written `GOLD_FUTURES` definition.
 fn fill_gold(dir: &Path) {
+    let _turn = helix_trader::live::node::turn();
     let catalog = ParquetDataCatalog::new(dir, None, None, None, None);
     catalog.write_instruments(vec![gold_futures()]).unwrap();
     let slices = gold_trades().slices(ic::at("10:00:00"), ic::at("10:00:00.999999999"));

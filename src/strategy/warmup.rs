@@ -114,7 +114,7 @@
 //!   goes straight through.
 //!
 //! Temporary, as the hold is, until Nautilus holds an actor's live data while its request is
-//! pending: helix-trader#16, nautilus_trader#5675.
+//! pending: helix-trader#16, `nautilus_trader#5675`.
 //!
 //! Each series' history comes in the windows of its own request. The venues answer them in their
 //! own order, not in time order across series. The warmup therefore merges its history across
@@ -198,7 +198,7 @@ use tick::{Series, Tick};
 /// The window a warmup is asked in (see `time_range`).
 ///
 /// It is under a day by more than a bar. IB's client asks a window as one request between its
-/// bounds, from a bar before its start, and keeps the bars within it (nautilus_trader#5621). ibapi
+/// bounds, from a bar before its start, and keeps the bars within it (`nautilus_trader#5621`). ibapi
 /// sends a span of up to a day in seconds, and a longer one in whole days plus one, counted in
 /// sessions. So 23 hours of 1-minute bars go as `82860 S` at most, while a day's window goes as
 /// `3 D`: three sessions fetched to keep one day's bars.

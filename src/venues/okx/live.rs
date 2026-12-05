@@ -42,7 +42,7 @@ use crate::{
 
 /// The book format the OKX data client streams (`venues::book_format`).
 ///
-/// - Deltas are L2_MBP. Any other book type fails (`subscribe_book_deltas`, `data.rs:2136-2142`).
+/// - Deltas are `L2_MBP`. Any other book type fails (`subscribe_book_deltas`, `data.rs:2136-2142`).
 /// - Depth snapshots hold at most five levels a side, on `books5` (`subscribe_book_depth`,
 ///   `:2159-2172`, `BOOK_SNAPSHOT_DEPTH`, `:112`).
 /// - Deltas with no depth use the 400-level `books` channel (`book_channel`, `:354-382`;

@@ -67,7 +67,7 @@ pub(super) const DATASET_PURGE_MINS: u32 = 1;
 ///
 /// Nautilus' default margin model computes an order's margin as the notional divided by the
 /// leverage, times the instrument's margin (`LeveragedMarginModel`,
-/// model/src/accounts/margin_model.rs). At this leverage, every order's margin rounds to nothing.
+/// `model/src/accounts/margin_model.rs`). At this leverage, every order's margin rounds to nothing.
 /// The risk engine's `check_margin` (risk/src/engine/mod.rs) then denies no order, and its other
 /// checks stay. A dataset run opens a long and a short at every decision, which no account trades.
 /// The strategy's backtest and the live venue check that an account can margin a trade. Nautilus

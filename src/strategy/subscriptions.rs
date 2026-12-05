@@ -28,11 +28,11 @@
 //! A book is subscribed in the format its venue's live data streams (`venues::book_format`):
 //! - Deltas use the format's book type and ask no depth, so each client streams the whole book it
 //!   gives.
-//! - Depth uses the format's levels, as snapshots of price levels (L2_MBP).
+//! - Depth uses the format's levels, as snapshots of price levels (`L2_MBP`).
 //!
 //! A replay of the catalog's book reads neither the book type nor the levels of a subscription
 //! that manages no book. A venue that streams no book (a cTrader broker's) has its deltas
-//! subscribed as L2_MBP. A venue that streams no depth (IB) has its depth subscribed with no
+//! subscribed as `L2_MBP`. A venue that streams no depth (IB) has its depth subscribed with no
 //! levels. A live start refuses such a book (`venues::streams`), so only a replay subscribes to it.
 //!
 //! The contracts of an option series' set are subscribed in its data kind, from the strategy's
@@ -930,7 +930,7 @@ mod tests {
     ///
     /// A live start refuses a book whose venue's live data streams none of it (`venues::streams`):
     /// a cTrader broker's deltas or an IB instrument's depth. So only a replay subscribes to it. A
-    /// replay reads neither the book type nor the levels, so it gets deltas as L2_MBP and depth
+    /// replay reads neither the book type nor the levels, so it gets deltas as `L2_MBP` and depth
     /// with no levels.
     #[rstest]
     #[case::streamed_by_its_venue(

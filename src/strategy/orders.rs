@@ -45,7 +45,7 @@
 //! - OKX takes GTC orders alone in an order list.
 //!
 //! OKX denies a bracket whole, since its stop loss is a stop order in an order list. That holds
-//! until nautilus_trader#5668 is fixed.
+//! until `nautilus_trader#5668` is fixed.
 
 use std::{cmp::Ordering, collections::BTreeSet, str::FromStr};
 
