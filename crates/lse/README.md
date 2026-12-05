@@ -142,7 +142,7 @@ Caveats: EDGAR statements accepted after 17:30 ET disseminate the next business 
 
 ### Windows
 
-Queries return rows known within `[start, end]` in time order. Fixed-offset collections query by key date range; variable-lag collections (COT, financial reports) fetch whole up to `end` so delayed releases are never missed. Windows reaching today UTC, yesterday with no rows, past a collection's catalogue `last` date, or containing past releases with null `actual` return uncertified so refills retry them.
+Queries return rows known within `[start, end]` in time order. Fixed-offset collections query by key date range; variable-lag collections (COT, financial reports) fetch from the key's earliest date up to `end` (ten years back on LSE's free plan) so delayed releases are not missed. Windows reaching today UTC, yesterday with no rows, past a collection's catalogue `last` date, or containing past releases with null `actual` return uncertified so refills retry them.
 
 ## Live quotes
 
