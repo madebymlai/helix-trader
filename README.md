@@ -21,16 +21,16 @@ Helix Trader is that layer. One TOML config defines your instruments, feeds, cos
 ## The workflow
 
 ```sh
-# 1. Pull required instrument definitions and historical series into a local Parquet catalog
+# 1. Pull required instrument definitions and historical series into a local catalog
 helix-trader fill-catalog <strategy> --config <config.toml> --start ... --end ...
 
 # 2. (Model strategies) Build fingerprinted datasets and publish walk-forward models
 helix-trader train <strategy> --config <config.toml> --from ... --to ...
 
 # 3. Replay out of sample with explicit fees, balance, and optional latency
-helix-trader backtest <strategy> --config <config.toml> --start ... --end ... --balance "10000 USD" ...
+helix-trader backtest <strategy> --config <config.toml> --start ... --end ...
 
-# 4. Run paper or live with warmup, Redis reconciliation, recording, and scheduled retrains
+# 4. Run paper or live with warmup, Redis reconciliation, recording, and retrains
 helix-trader live <strategy> --config <config.toml>
 ```
 
