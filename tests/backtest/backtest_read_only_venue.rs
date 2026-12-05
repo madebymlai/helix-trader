@@ -12,7 +12,7 @@ use std::{
 };
 
 use helix_trader::{
-    catalog::{NodeClient, NodeFill, missing},
+    catalog::{NodeClient, NodeFill, Windows, missing},
     strategy::requirements::{DataRequirements, TickSeries},
 };
 use jiff::SignedDuration;
@@ -70,7 +70,7 @@ fn fill_gold(dir: &Path) {
             config: Box::new(config),
         },
         &requests,
-        |_| Some(SignedDuration::from_hours(24)),
+        |_| Windows::Every(SignedDuration::from_hours(24)),
     );
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

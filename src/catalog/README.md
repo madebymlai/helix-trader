@@ -45,7 +45,7 @@ Key behaviors:
 - **Uncertified windows**: If a client returns a payload without marking coverage complete (for example, LSE windows extending into days not yet loaded), the node leaves that window unwritten so the next run requests it again.
 - **Failure handling**: Any failed request aborts the fill while preserving previously written files.
 
-Market series use Nautilus time-range requests in windows of their source's period (`NodeFill::add`; see [`time_range.rs`](../time_range.rs)): windows are inclusive, each consecutive window starts 1 ns after the prior end, and adapters paginate internally. A series whose source gives no period, such as LSE's option trades, is requested whole per slice (LSE's apart from the last two UTC days, see [LSE fill windows](../venues/lse/README.md#fill-windows-and-quotas)). Two side effects to expect:
+Market series use Nautilus time-range requests in their source's windows (`NodeFill::add`, `Windows`; see [`time_range.rs`](../time_range.rs)): windows are inclusive, each consecutive window starts 1 ns after the prior end, and adapters paginate internally. A source's windows are of one length, or grow over an empty stretch and start again after a window with data ([LSE fill windows](../venues/lse/README.md#fill-windows-and-quotas)). Two side effects to expect:
 
 - The final envelope of a time-range request is empty by design, which causes Nautilus to log one empty-response warning per completed request.
 - An empty response records coverage only when adjacent to existing stored data. Isolated empty windows are not marked covered and are retried on the next fill; a completely empty initial fill is not an error.

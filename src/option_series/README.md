@@ -61,7 +61,7 @@ When multiple definitions exist for the same contract, the contract counts from 
 `fill-catalog` populates option series in two phases (`venues::fill_history`):
 
 1. **Definitions**: Fetches each product's definitions from Databento first so contracts listed prior to the fill window count from their earliest definition regardless of fill order (see [Databento option definitions](../venues/databento/README.md#option-definitions)).
-2. **Trades**: Computes active contract and backing-future slices from the catalog (`DataRequirements::option_slices`) and fills each contract's trades over its active slices through the node fill (LSE for `GLBX` and `OPRA`), a slice in one request, the last two UTC days apart ([LSE fill windows](../venues/lse/README.md#fill-windows-and-quotas)).
+2. **Trades**: Computes active contract and backing-future slices from the catalog (`DataRequirements::option_slices`) and fills each contract's trades over its active slices through the node fill (LSE for `GLBX` and `OPRA`, an empty stretch in growing windows; see [LSE fill windows](../venues/lse/README.md#fill-windows-and-quotas)).
 
 Products with no definitions or wrong underlyings fail before the node starts. Standard resume and quota rules apply ([Catalog](../catalog/README.md#fill-paths)), with three option-specific behaviors:
 

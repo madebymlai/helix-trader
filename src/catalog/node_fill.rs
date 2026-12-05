@@ -11,9 +11,8 @@
 //! `run` builds a live node with the data client of each source, and an actor that asks one
 //! request at a time. Each request names the client the actor was added with, and the data engine
 //! sends the request to that client before any venue route (`DataEngine::get_client`). Each series
-//! with a period goes through Nautilus' time-range pipeline (`time_range_generator`), one window of
-//! the period at a time. A series with none is asked whole, in one request, as a custom data
-//! request is, because the pipeline windows none.
+//! goes through Nautilus' time-range pipeline (`time_range_generator`), one window of its
+//! `Windows` at a time. A custom data request is asked whole, because the pipeline windows none.
 //!
 //! The actor waits for each answer (`on_data_response`) with no deadline, as Nautilus' requests
 //! have none. Each client answers every request, and a failed request answers in its response
@@ -28,7 +27,7 @@
 use std::{cell::RefCell, collections::VecDeque, fmt::Display, path::Path, rc::Rc};
 
 use anyhow::Context;
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use nautilus_common::{
     actor::{DataActor, DataActorConfig, DataActorCore},
     clock::Clock,
@@ -49,7 +48,8 @@ use serde_json::json;
 use super::catalog_config;
 use crate::{
     strategy::requirements::{CatalogSeries, CustomSlice, SeriesSlice},
-    time_range, venues,
+    time_range::{self, Windows},
+    venues,
 };
 
 /// What a fill asks a source for: an instrument's definition, or one of its series.
@@ -281,15 +281,14 @@ pub struct NodeFill {
     requests: Vec<Asked>,
 }
 
-/// A request of the fill, with its client and the period of its windows.
+/// A request of the fill, with its client and its windows.
 ///
-/// The period is none for a request asked whole, in one request: a definition, custom data, or a
-/// series whose period is none.
+/// The windows are none for a definition or custom data, each asked whole.
 #[derive(Debug, Clone)]
 struct Asked {
     request: Request,
     client: ClientId,
-    period: Option<SignedDuration>,
+    windows: Option<Windows>,
 }
 
 #[derive(Debug, Clone)]
@@ -322,16 +321,16 @@ impl NodeFill {
 
     /// Adds `requests` (see `missing`), asked of `client`.
     ///
-    /// Each series is asked in windows of `period(data)`, the most one answer holds, or whole, in
-    /// one request, where it is none. A definition is asked whole. With no request, the client
-    /// stays out of the node and never connects.
+    /// Each series is asked in `windows(data)`, which keep one answer within what it may hold. A
+    /// definition is asked whole. With no request, the client stays out of the node and never
+    /// connects.
     pub fn add(
         &mut self,
         client: NodeClient,
         requests: &[FillRequest],
-        period: impl Fn(FillData) -> Option<SignedDuration>,
+        windows: impl Fn(FillData) -> Windows,
     ) {
-        self.add_with_custom(client, requests, &[], period);
+        self.add_with_custom(client, requests, &[], windows);
     }
 
     /// Adds `requests` as `add` does, then adds `custom`, each asked whole.
@@ -343,7 +342,7 @@ impl NodeFill {
         client: NodeClient,
         requests: &[FillRequest],
         custom: &[CustomFillRequest],
-        period: impl Fn(FillData) -> Option<SignedDuration>,
+        windows: impl Fn(FillData) -> Windows,
     ) {
         if requests.is_empty() && custom.is_empty() {
             return;
@@ -353,24 +352,24 @@ impl NodeFill {
         self.requests.extend(requests.iter().map(|&request| Asked {
             request: Request::Series(request),
             client: id,
-            period: match request.data {
+            windows: match request.data {
                 FillData::Instrument(_) => None,
-                data => period(data),
+                data => Some(windows(data)),
             },
         }));
         self.requests.extend(custom.iter().map(|request| Asked {
             request: Request::Custom(request.clone()),
             client: id,
-            period: None,
+            windows: None,
         }));
     }
 
     #[cfg(test)]
-    pub(crate) fn asked(&self) -> Vec<(FillRequest, Option<SignedDuration>)> {
+    pub(crate) fn asked(&self) -> Vec<(FillRequest, Option<Windows>)> {
         self.requests
             .iter()
             .filter_map(|asked| match asked.request {
-                Request::Series(request) => Some((request, asked.period)),
+                Request::Series(request) => Some((request, asked.windows)),
                 Request::Custom(_) | Request::Load(_) => None,
             })
             .collect()
@@ -508,7 +507,7 @@ impl FillActor {
         let Asked {
             request,
             client,
-            period,
+            windows,
         } = asked;
         let FillRequest { data, from, to } = match request {
             Request::Series(request) => request,
@@ -526,7 +525,7 @@ impl FillActor {
                 return self.request_instrument(id, None, None, Some(client), None);
             }
         };
-        let params = Some(written_back(from, to, period));
+        let params = Some(written_back(from, to, windows));
         let (from, to, client) = (Some(from), Some(to), Some(client));
 
         match data {
@@ -629,17 +628,18 @@ impl DataActor for FillActor {
 }
 nautilus_actor!(FillActor);
 
-/// The params of a request over `[from, to]` with `update_catalog`, in windows of `period` if any.
-fn written_back(from: Timestamp, to: Timestamp, period: Option<SignedDuration>) -> Params {
+/// The params of a request over `[from, to]` with `update_catalog`, in `windows` if any.
+fn written_back(from: Timestamp, to: Timestamp, windows: Option<Windows>) -> Params {
     let mut params = vec![("update_catalog".to_string(), json!(true))];
-    if let Some(period) = period {
-        params.extend(time_range::params(from, to, period));
+    if let Some(windows) = windows {
+        params.extend(time_range::params(from, to, windows));
     }
     Params::new(params.into_iter().collect())
 }
 
 #[cfg(test)]
 mod tests {
+    use jiff::SignedDuration;
     use nautilus_model::{
         data::{Bar, BarType, DataType, TradeTick},
         enums::AggressorSide,

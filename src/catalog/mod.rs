@@ -23,6 +23,8 @@ pub use node_fill::{
     CustomFillRequest, FillData, FillRequest, NodeClient, NodeFill, missing, missing_custom,
 };
 
+pub use crate::time_range::Windows;
+
 /// Returns the config a node takes for the catalog in `dir`, using the path as given.
 ///
 /// # Errors
