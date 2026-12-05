@@ -8,7 +8,7 @@ Every backtest requires a starting balance and a commission model (fixed per ord
 
 ### Window
 
-The inclusive `[start, end]` range is the entire replay for plain strategies: they perform no warmup request, so start early enough for indicators to initialize. Model strategies automatically prepend their declared warmup (`[start - warmup, end]`), suppress decisions before `--start`, and compute return statistics from `--start` so flat warmup days do not dilute daily returns, matching `dataset`, `live`, `train --from`/`--to`, and `WalkForward::scores`. Starting mid-bar can produce a partial first bar.
+Backtests automatically prepend the strategy's declared warmup (`[start - warmup, end]`), suppress decisions before `--start` (`Warmup::backtest`), and compute return statistics from `--start` so flat warmup days do not dilute daily returns, matching `live`, `dataset` builds, `train --from`/`--to`, and `WalkForward::scores`. Starting mid-bar can produce a partial first bar.
 
 Catalog series feed both strategy bars and simulated venue fills. Declared tick, book, funding, and custom series are also replayed. Futures roots expand into dated-contract slices; see [Rolls](../rolls/README.md) for transition boundaries and continuous-bar rules.
 

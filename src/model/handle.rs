@@ -115,7 +115,6 @@ use nautilus_common::{
     msgbus::{self, ShareableMessageHandler, switchboard::get_custom_topic},
     timer::TimeEvent,
 };
-use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{BarType, CustomData, NautilusDataType},
     enums::{OrderSide, PriceType},
@@ -258,9 +257,6 @@ pub struct ModelHandle {
     traded: InstrumentId,
     serving: Serving,
     warmup: Rc<Warmup>,
-    /// Earliest decision timestamp (`event.ts_event`) allowed in `Mode::Backtest`, suppressing
-    /// decisions inside the prepended `[deciding_from - warmup, deciding_from)` warmup buffer.
-    deciding_from: Option<UnixNanos>,
     subscriptions: Subscriptions,
     roller: Roller,
     rotator: Rotator,
@@ -308,7 +304,8 @@ impl ModelHandle {
         }
         let warmup = match mode {
             Mode::Live { .. } => Warmup::live(requirements),
-            Mode::Backtest { .. } | Mode::Dataset { .. } => Warmup::replayed(requirements),
+            Mode::Backtest { deciding_from, .. } => Warmup::backtest(requirements, *deciding_from),
+            Mode::Dataset { .. } => Warmup::replayed(requirements),
         };
         let warmup = features.warmed(warmup);
         let instrument_ids = ticks.iter().map(|tick| tick.instrument_id).collect();
@@ -327,10 +324,6 @@ impl ModelHandle {
             Mode::Backtest { .. } | Mode::Dataset { .. } => Rotator::replayed(options),
         };
         let delay = warmup::bar_build_delay(&requirements.bar_types);
-        let deciding_from = match mode {
-            Mode::Backtest { deciding_from, .. } => Some(UnixNanos::from(*deciding_from)),
-            Mode::Live { .. } | Mode::Dataset { .. } => None,
-        };
         let serving = match mode {
             Mode::Backtest { models, .. } | Mode::Live { models, .. } => {
                 let models = blueprint.model_store(models)?;
@@ -394,7 +387,6 @@ impl ModelHandle {
             serving,
             subscriptions,
             warmup: Rc::new(warmup),
-            deciding_from,
             roller,
             rotator,
             ticks,
@@ -593,18 +585,7 @@ impl ModelHandle {
         S: Strategy + StrategyNative + DataActor + DataActorNative,
     {
         if self.warmup.is_warming() {
-            log::debug!("No decision: the warmup is not answered yet");
-            return Ok(None);
-        }
-
-        if let Some(from) = self.deciding_from
-            && event.ts_event < from
-        {
-            log::debug!(
-                "No decision at {}: before the backtest start {}",
-                Timestamp::from(event.ts_event),
-                Timestamp::from(from)
-            );
+            log::debug!("No decision: the warmup is not complete yet");
             return Ok(None);
         }
 
@@ -937,7 +918,7 @@ mod tests {
         },
         timer::TimeEventCallback,
     };
-    use nautilus_core::UUID4;
+    use nautilus_core::{UUID4, UnixNanos};
     use nautilus_indicators::indicator::Indicator;
     use nautilus_model::{
         data::{

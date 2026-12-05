@@ -4,6 +4,7 @@
 
 use std::{fmt::Debug, rc::Rc};
 
+use jiff::Timestamp;
 use nautilus_common::{actor::DataActorNative, component::Component};
 use nautilus_trading::strategy::{Strategy, StrategyNative};
 
@@ -35,12 +36,15 @@ pub trait PlainStrategy:
 {
     type Params: Part;
 
-    /// Creates the strategy as a backtest runs it. It requests no warmup.
+    /// Creates the strategy as a backtest runs it, warming up until `deciding_from`.
     ///
     /// # Errors
     ///
     /// Returns an error if the config is invalid.
-    fn backtest(config: StandardConfig<Self::Params>) -> anyhow::Result<Self>;
+    fn backtest(
+        config: StandardConfig<Self::Params>,
+        deciding_from: Timestamp,
+    ) -> anyhow::Result<Self>;
 
     /// Creates the strategy as a live node runs it. It requests its warmup at start.
     ///
