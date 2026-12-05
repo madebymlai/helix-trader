@@ -58,6 +58,7 @@ LSE's `greeks`, `options_chain`, and `options_flow` endpoints are not filled: Gr
 Series fill in 1-day windows (1-hour exports for L2/L3 books/orders), one download at a time per key within plan rate limits, automatically halving exports that trigger `413 export-too-wide` ([LSE exports](../../../crates/lse/README.md#exports)):
 
 - **Refusals and quotas**: Errors like `symbol-unknown`, `plan-required`, `rows-exhausted`, and `allowance-exhausted` abort the fill immediately with LSE's message while preserving prior completed windows for resume.
+- **History window**: The free key (Global Markets Free) reaches ten years back from today 00:00 UTC on `LSEDGE`, `OPRA`, macro, and reference data (`/v3/usage` `history` and `data_history`). A window starting earlier fails with `403 history-limit` naming the tier that reaches further.
 - **Incomplete days**: LSE loads each UTC day the next morning. Windows touching today UTC (or yesterday with zero rows) return uncertified and unwritten so subsequent fills retry them. End fills at `23:59:59.999999999Z` rather than midnight `00:00:00Z` to avoid touching the next day.
 - **Reference lag**: Reference collections and economic/macro releases follow the same uncertified rule past each collection's latest published date or when past releases lack `actual` values.
 
