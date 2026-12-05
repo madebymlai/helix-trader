@@ -2047,3 +2047,308 @@ fn an_event_filter_declared_for_a_level_is_refused_when_the_set_is_built(
     assert!(err.contains("[indicators.rise]"), "{err}");
     assert!(err.contains("level"), "{err}");
 }
+
+/// Accumulates within-contract mid-price changes for `GC.XCEC` plus the latest mid of `AUD/USD.SIM`.
+/// On a roll of `GC.XCEC`, `on_roll` clears only `GC`'s price anchor so cross-contract price jumps
+/// are skipped while historical returns and `AUD`'s state stay intact.
+#[derive(Debug, Default)]
+struct PerRootReturns {
+    gc_anchor: Option<f64>,
+    gc_return_sum: f64,
+    aud_mid: Option<f64>,
+    rolls: Vec<(InstrumentId, Transition)>,
+    initialized: bool,
+}
+
+#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PerRootReturnsArgs {}
+
+impl IndicatorArgs for PerRootReturnsArgs {
+    type Indicator = PerRootReturns;
+
+    fn build(self) -> anyhow::Result<PerRootReturns> {
+        Ok(PerRootReturns::default())
+    }
+}
+
+impl Display for PerRootReturns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PerRootReturns")
+    }
+}
+
+impl Indicator for PerRootReturns {
+    fn name(&self) -> String {
+        "PerRootReturns".to_string()
+    }
+
+    fn has_inputs(&self) -> bool {
+        self.gc_anchor.is_some() || self.aud_mid.is_some()
+    }
+
+    fn initialized(&self) -> bool {
+        self.initialized
+    }
+
+    fn handle_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        let mid = 0.5 * (quote.bid_price.as_f64() + quote.ask_price.as_f64());
+        if quote.instrument_id == id(AUD) {
+            self.aud_mid = Some(mid);
+        } else {
+            if let Some(prev) = self.gc_anchor {
+                self.gc_return_sum += mid - prev;
+                self.initialized = true;
+            }
+            self.gc_anchor = Some(mid);
+        }
+        Ok(())
+    }
+
+    fn handle_trade(&mut self, _trade: &TradeTick) {}
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl Feature for PerRootReturns {
+    fn value(&self) -> f64 {
+        // Encodes roll count in thousands so tests observe call count through `values()` alone.
+        #[allow(clippy::cast_precision_loss, reason = "small test count")]
+        let count = self.rolls.len() as f64 * 1000.0;
+        count + self.gc_return_sum + self.aud_mid.unwrap_or(0.0)
+    }
+
+    fn on_roll(&mut self, root: InstrumentId, roll: &Transition) {
+        assert_eq!(root, id(GC));
+        self.rolls.push((root, *roll));
+        self.gc_anchor = None;
+    }
+}
+
+impl EventFilter for PerRootReturns {
+    fn is_event(&mut self, _previous: UnixNanos, _now: UnixNanos) -> bool {
+        self.rolls.len() == 1 && self.gc_anchor.is_none()
+    }
+
+    fn on_roll(&mut self, root: InstrumentId, roll: &Transition) {
+        assert_eq!(root, id(GC));
+        self.rolls.push((root, *roll));
+        self.gc_anchor = None;
+    }
+}
+
+const PER_ROOT: Declared<PerRootReturnsArgs> = Declared::new("per_root");
+
+fn per_root_tables() -> IndicatorsConfig {
+    toml::from_str(
+        r#"
+        last = { period = 1, price_type = "MID" }
+        per_root = {}
+        rise = { step = 0.0 }
+        "#,
+    )
+    .unwrap()
+}
+
+#[rstest]
+fn a_feature_with_on_roll_clears_only_the_rolling_root_and_preserves_other_state() {
+    let start = before_gcs_roll();
+    let mut probe = registered_at(start.into());
+    let tables = per_root_tables();
+    let features = FeatureSet::builder()
+        .feature(&[quotes(GC), trades(GC), quotes(AUD)], PER_ROOT, &tables)
+        .build()
+        .unwrap();
+    features.register(&mut probe);
+
+    features.handle_quote(&quote(GCZ26, 2000.0)).unwrap();
+    features.handle_quote(&quote(AUD, 0.7)).unwrap();
+    features.handle_quote(&quote(GCZ26, 2010.0)).unwrap();
+    let before = features.values();
+
+    let roll = Transition::after(id(GC), start).unwrap();
+    features.roll(&roll);
+    let immediately_after = features.values();
+
+    // Cross-contract +40 jump seeds the post contract anchor without adding to cumulative returns.
+    features.handle_quote(&quote(GCG27, 2050.0)).unwrap();
+    let after_anchor = features.values();
+    // Stale pre-contract quote is ignored.
+    features.handle_quote(&quote(GCZ26, 1990.0)).unwrap();
+    // Within-contract +5 return on the post contract accumulates on top of preserved history.
+    features.handle_quote(&quote(GCG27, 2055.0)).unwrap();
+
+    assert_eq!(before, Some(vec![10.7]));
+    assert_eq!(immediately_after, Some(vec![1010.7]));
+    assert_eq!(after_anchor, Some(vec![1010.7]));
+    assert_eq!(features.values(), Some(vec![1015.7]));
+}
+
+#[rstest]
+fn a_feature_on_a_dated_contract_never_calls_on_roll_when_its_root_rolls() {
+    let start = before_gcs_roll();
+    let mut probe = registered_at(start.into());
+    let tables = per_root_tables();
+    let features = FeatureSet::builder()
+        .feature(&[quotes(GCZ26)], PER_ROOT, &tables)
+        .build()
+        .unwrap();
+    features.register(&mut probe);
+
+    features.handle_quote(&quote(GCZ26, 2000.0)).unwrap();
+    features.handle_quote(&quote(GCZ26, 2010.0)).unwrap();
+    features.roll(&Transition::after(id(GC), start).unwrap());
+    features.handle_quote(&quote(GCZ26, 2012.0)).unwrap();
+
+    assert_eq!(features.values(), Some(vec![12.0]));
+}
+
+#[rstest]
+fn an_event_filter_with_on_roll_stays_warm_while_the_default_resets_cold() {
+    let start = before_gcs_roll();
+    let mut probe = registered_at(start.into());
+    let tables = per_root_tables();
+
+    let custom = FeatureSet::builder()
+        .feature(&[quotes(AUD)], LAST, &tables)
+        .event_filter(&[quotes(GC), trades(GC)], PER_ROOT, &tables)
+        .build()
+        .unwrap();
+    let default_reset = FeatureSet::builder()
+        .feature(&[quotes(AUD)], LAST, &tables)
+        .event_filter(&[quotes(GC)], testing::RISE, &tables)
+        .build()
+        .unwrap();
+    custom.register(&mut probe);
+    default_reset.register(&mut probe);
+
+    for set in [&custom, &default_reset] {
+        set.handle_quote(&quote(GCZ26, 2000.0)).unwrap();
+        set.handle_quote(&quote(GCZ26, 2010.0)).unwrap();
+    }
+    let roll = Transition::after(id(GC), start).unwrap();
+    custom.roll(&roll);
+    default_reset.roll(&roll);
+
+    assert_eq!(custom.event(UnixNanos::from(0), UnixNanos::from(1)), Ok(()));
+    assert_eq!(
+        default_reset.event(UnixNanos::from(0), UnixNanos::from(1)),
+        Err(NoEvent::Cold)
+    );
+}
+
+/// A finite-window within-contract return sum keeping the last `window` returns across rolls.
+#[derive(Debug)]
+struct WindowedReturns {
+    window: usize,
+    anchor: Option<f64>,
+    returns: std::collections::VecDeque<f64>,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct WindowedReturnsArgs {
+    window: usize,
+}
+
+impl IndicatorArgs for WindowedReturnsArgs {
+    type Indicator = WindowedReturns;
+
+    fn build(self) -> anyhow::Result<WindowedReturns> {
+        Ok(WindowedReturns {
+            window: self.window,
+            anchor: None,
+            returns: std::collections::VecDeque::new(),
+        })
+    }
+}
+
+impl Display for WindowedReturns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WindowedReturns({})", self.window)
+    }
+}
+
+impl Indicator for WindowedReturns {
+    fn name(&self) -> String {
+        self.to_string()
+    }
+
+    fn has_inputs(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    fn initialized(&self) -> bool {
+        self.returns.len() == self.window
+    }
+
+    fn handle_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+        let mid = 0.5 * (quote.bid_price.as_f64() + quote.ask_price.as_f64());
+
+        if let Some(prev) = self.anchor {
+            if self.returns.len() == self.window {
+                self.returns.pop_front();
+            }
+            self.returns.push_back(mid - prev);
+        }
+        self.anchor = Some(mid);
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.anchor = None;
+        self.returns.clear();
+    }
+}
+
+impl Feature for WindowedReturns {
+    fn value(&self) -> f64 {
+        self.returns.iter().sum()
+    }
+
+    fn on_roll(&mut self, _root: InstrumentId, _roll: &Transition) {
+        self.anchor = None;
+    }
+}
+
+#[rstest]
+fn a_bounded_warmup_scale_free_feature_is_start_time_invariant_across_a_roll() {
+    const WINDOWED: Declared<WindowedReturnsArgs> = Declared::new("windowed");
+    let tables: IndicatorsConfig = toml::from_str("windowed = { window = 2 }").unwrap();
+    let roll_at = before_gcs_roll();
+    let roll = Transition::after(id(GC), roll_at).unwrap();
+    let replay_from = |start: jiff::Timestamp, quotes: &[(&str, f64, bool)]| {
+        let mut probe = registered_at(start.into());
+        let set = FeatureSet::builder()
+            .feature(&[self::quotes(GC)], WINDOWED, &tables)
+            .build()
+            .unwrap();
+        set.register(&mut probe);
+
+        for &(contract, mid, roll_before) in quotes {
+            if roll_before {
+                set.roll(&roll);
+            }
+            set.handle_quote(&quote(contract, mid)).unwrap();
+        }
+        set.values()
+    };
+
+    // Longer start has two extra early pre-roll quotes; shorter start begins right at warmup depth
+    // (one pre-roll return + roll + one post-roll return = window 2).
+    let full_stream = [
+        (GCZ26, 1980.0, false),
+        (GCZ26, 1995.0, false),
+        (GCZ26, 2000.0, false),
+        (GCZ26, 2010.0, false),
+        (GCG27, 2050.0, true),
+        (GCG27, 2055.0, false),
+    ];
+    let from_warmup = replay_from(roll_at, &full_stream[2..]);
+    let from_earlier = replay_from(roll_at, &full_stream);
+
+    assert_eq!(from_warmup, Some(vec![15.0]));
+    assert_eq!(from_earlier, from_warmup);
+}

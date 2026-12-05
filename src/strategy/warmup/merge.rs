@@ -80,8 +80,8 @@ use super::{
     tick::{Series, Tick},
 };
 use crate::{
-    rolls::front,
-    strategy::requirements::{CatalogSeries, DataRequirements, TickSeries},
+    rolls::{Transition, TransitionTable},
+    strategy::requirements::{CatalogSeries, DataRequirements, SeriesSlice, TickSeries},
 };
 
 /// The most bytes the merge holds across its series (`Tick::size`): 2 GiB.
@@ -167,9 +167,10 @@ impl Merge {
         requested: &[Requested],
         own: &DataRequirements,
         fed: &DataRequirements,
+        start: Timestamp,
         now: Timestamp,
     ) {
-        let fed = fed_series(fed, now);
+        let fed_list = fed_series(fed, start, now);
         let mut merged: Vec<(UUID4, Series)> = requested
             .iter()
             .flat_map(|request| {
@@ -184,11 +185,12 @@ impl Merge {
                     .chain(bars)
                     .map(|series| (request.id, series))
             })
-            .filter(|(_, series)| fed.contains(series))
+            .filter(|(_, series)| fed_list.contains(series))
             .collect();
-        let catalog = own.catalog_series();
-        merged.sort_by_cached_key(|(_, series)| tie_rank(series, &catalog, now));
-        self.queues.start(merged);
+        let slices = own.slices(start, now);
+        merged.sort_by_cached_key(|(_, series)| tie_rank(series, &slices));
+        let transitions = historical_rolls(fed, start, now);
+        self.queues.start(merged, transitions);
         self.read.borrow_mut().clear();
         *self.building.borrow_mut() = requested
             .iter()
@@ -326,47 +328,81 @@ fn ended(cut: Option<Cut>, hold: &Hold) -> anyhow::Result<()> {
     anyhow::bail!("the warmup is incomplete: {cut}")
 }
 
-// Bars use their standard type, and a root's ticks and custom series use its front contract
-// (`rolls::front`, `CustomSeries::at`).
-fn fed_series(fed: &DataRequirements, now: Timestamp) -> Vec<Series> {
+// Bars use their standard type, and a root's ticks and custom series expand across each contract
+// slice over `[start, now]` (`TransitionTable::slices`, `CustomSeries::slices`).
+fn fed_series(fed: &DataRequirements, start: Timestamp, now: Timestamp) -> Vec<Series> {
     let bars = fed
         .bar_types
         .iter()
         .map(|bar_type| Series::Bars(bar_type.standard()));
-    let ticks = fed.ticks.iter().map(|tick| {
-        Series::of(&TickSeries {
-            data: tick.data.clone(),
-            instrument_id: front(tick.instrument_id, now),
-        })
+    let ticks = fed.ticks.iter().flat_map(|tick| {
+        TransitionTable::of(tick.instrument_id, start, now)
+            .slices()
+            .into_iter()
+            .map(move |slice| {
+                Series::of(&TickSeries {
+                    data: tick.data.clone(),
+                    instrument_id: slice.instrument_id,
+                })
+            })
     });
     let custom = fed
         .custom
         .iter()
-        .map(|series| Series::Custom(series.at(now).data_type().clone()));
+        .flat_map(|series| series.slices(start, now))
+        .map(|slice| Series::Custom(slice.series.data_type().clone()));
     bars.chain(ticks).chain(custom).collect()
 }
 
+/// Returns the historical transitions in `(start, now]` for every root read by `fed`, in time
+/// order (breaking same-timestamp ties alphabetically by root id, matching Nautilus' timer-name
+/// alert order `ROLL:<root>@<time>`).
+fn historical_rolls(fed: &DataRequirements, start: Timestamp, now: Timestamp) -> Vec<Transition> {
+    let mut roots = Vec::new();
+    for id in fed
+        .ticks
+        .iter()
+        .map(|tick| tick.instrument_id)
+        .chain(fed.custom.iter().filter_map(|series| series.root()))
+    {
+        if !roots.contains(&id) {
+            roots.push(id);
+        }
+    }
+    let mut transitions: Vec<(Timestamp, String, Transition)> = roots
+        .into_iter()
+        .flat_map(|root| {
+            let name = root.to_string();
+            TransitionTable::of(root, start, now)
+                .transitions()
+                .iter()
+                .copied()
+                .map(move |roll| (roll.time, name.clone(), roll))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    transitions.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    transitions.into_iter().map(|(_, _, roll)| roll).collect()
+}
+
 // Custom data ranks first, because a backtest adds its stream before the catalog's
-// (`backtest::node`), then ticks rank in the order of `catalog` without the harness's bars, then
-// built bars rank last, because the aggregator fires after the data of its instant, and series of
-// one rank keep the order requested.
-fn tie_rank(series: &Series, catalog: &[CatalogSeries], now: Timestamp) -> (u8, usize) {
+// (`backtest::node`), then ticks rank in the slice order a backtest reads them (`own.slices`),
+// then built bars rank last, because the aggregator fires after the data of its instant, and
+// series of one rank keep the order requested. Futures rolls sit after data and bars at their
+// `roll.time - 1ns` alert instant.
+fn tie_rank(series: &Series, slices: &[SeriesSlice]) -> (u8, usize) {
     match series {
         Series::Custom(_) => (0, 0),
         Series::Bars(_) => (2, 0),
+        Series::Rolls => (3, 0),
         ticks => {
-            let at = catalog
+            let at = slices
                 .iter()
-                .position(|source| match source {
-                    CatalogSeries::Ticks(tick) => {
-                        Series::of(&TickSeries {
-                            data: tick.data.clone(),
-                            instrument_id: front(tick.instrument_id, now),
-                        }) == *ticks
-                    }
+                .position(|slice| match &slice.series {
+                    CatalogSeries::Ticks(tick) => Series::of(tick) == *ticks,
                     CatalogSeries::Bars(_) => false,
                 })
-                .expect("a tick series requested is among the catalog series");
+                .expect("a tick series requested is among the catalog slices");
             (1, at)
         }
     }
@@ -390,9 +426,10 @@ impl Queues {
         }
     }
 
-    /// Takes `requests` in the order their ticks go on a tie.
-    fn start(&self, requests: impl IntoIterator<Item = (UUID4, Series)>) {
-        let queues = requests
+    /// Takes `requests` in the order their ticks go on a tie, and any historical `rolls` to emit
+    /// at `roll.time - 1ns` after the data of that instant.
+    fn start(&self, requests: impl IntoIterator<Item = (UUID4, Series)>, rolls: Vec<Transition>) {
+        let mut queues: Vec<Queue> = requests
             .into_iter()
             .map(|(request, series)| Queue {
                 series,
@@ -404,6 +441,21 @@ impl Queues {
                 logged: false,
             })
             .collect();
+
+        if !rolls.is_empty() {
+            queues.push(Queue {
+                series: Series::Rolls,
+                request: UUID4::new(),
+                held: rolls
+                    .into_iter()
+                    .map(|roll| (Tick::Roll(roll), 0))
+                    .collect(),
+                bytes: 0,
+                latest: None,
+                pending: false,
+                logged: false,
+            });
+        }
         *self.state.borrow_mut() = State::Merging(queues);
     }
 
@@ -754,6 +806,7 @@ mod tests {
             Series::Bars(bar_type) => Tick::Bar(Bar::new(
                 *bar_type, price, price, price, price, size, made, at,
             )),
+            Series::Rolls => unreachable!("rolls are scheduled from the calendar"),
         }
     }
 
@@ -925,7 +978,7 @@ mod tests {
             .collect();
 
         let merge = Queues::new(limit);
-        merge.start(merged.clone());
+        merge.start(merged.clone(), vec![]);
         let mut tally = Tally::default();
 
         loop {

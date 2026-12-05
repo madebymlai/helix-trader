@@ -39,8 +39,9 @@
 //! A feature on a futures root (`GC.XCEC`, see `rolls`) reads the contract standing for the root.
 //! `register` sets that contract from the clock (`rolls::front`). The contract's data is matched to
 //! the feature, including custom data keyed by its id (`CustomSeries::on`). `roll` moves the root's
-//! features to the post contract and resets them (`Indicator::reset`). So their windows never mix
-//! two contracts, and decisions wait until the windows refill.
+//! features to the post contract and calls `on_roll`, which defaults to a full `Indicator::reset`
+//! so single-root windows never mix two contracts, while multi-root scale-free indicators can reset
+//! only the rolling root's anchor and keep other roots and historical returns.
 //!
 //! A feature on an option series (`option_series`) reads the trades of every contract in the
 //! series' set, each once, in delivery order with its other series. The set changes as the
@@ -139,7 +140,7 @@ use std::{
     rc::Rc,
 };
 
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{
     actor::{
         DataActor, DataActorNative,
@@ -171,7 +172,7 @@ use crate::{
     strategy::{
         Declaration, Declared, IndicatorArgs, IndicatorsConfig, Series,
         requirements::{CustomSeries, TickSeries},
-        warmup::{BookIndicator, CustomIndicator, Warmup},
+        warmup::{BookIndicator, CustomIndicator, RollIndicator, Warmup},
     },
 };
 
@@ -330,6 +331,16 @@ pub trait Feature: Indicator {
     fn option_set_handler(&mut self) -> Option<&mut dyn OptionSetHandler> {
         None
     }
+
+    /// Handles the roll of `root` from `roll.pre` to `roll.post`, after the feature's active
+    /// contract moves to `roll.post`.
+    ///
+    /// Fires only for futures-root tick and root custom series (not continuous bars, dated
+    /// contracts, or option series), once per feature per transition. Defaults to a full
+    /// `Indicator::reset`.
+    fn on_roll(&mut self, _root: InstrumentId, _roll: &Transition) {
+        self.reset();
+    }
 }
 
 /// A Nautilus indicator that says whether a decision is an event, the only decisions the strategy
@@ -366,6 +377,16 @@ pub trait EventFilter: Indicator {
     /// on an option series with no hook is refused at build.
     fn option_set_handler(&mut self) -> Option<&mut dyn OptionSetHandler> {
         None
+    }
+
+    /// Handles the roll of `root` from `roll.pre` to `roll.post`, after the filter's active
+    /// contract moves to `roll.post`.
+    ///
+    /// Fires only for futures-root tick and root custom series (not continuous bars, dated
+    /// contracts, or option series), once per filter per transition. Defaults to a full
+    /// `Indicator::reset`.
+    fn on_roll(&mut self, _root: InstrumentId, _roll: &Transition) {
+        self.reset();
     }
 }
 
@@ -756,6 +777,7 @@ impl FeatureSet {
             .feeding_ticks(&ticks, Rc::clone(self) as SharedActorIndicator)
             .feeding_books(&ticks, Rc::clone(self) as Rc<dyn BookIndicator>)
             .feeding_custom(&self.custom(), Rc::clone(self) as Rc<dyn CustomIndicator>)
+            .feeding_rolls(Rc::clone(self) as Rc<dyn RollIndicator>)
     }
 
     /// Registers the set on `actor`, from its `on_start`.
@@ -764,13 +786,25 @@ impl FeatureSet {
     /// are not registered with. Temporary until Nautilus holds and orders them: helix-trader#16 and
     /// helix-trader#46.
     pub fn register<A: DataActor + DataActorNative>(self: &Rc<Self>, actor: &mut A) {
+        let now = actor.clock().utc_now();
+        self.register_at(actor, now);
+    }
+
+    /// Registers the set on `actor`, setting each futures root's active contract as of `at`.
+    ///
+    /// Live warmups pass `now - warmup` so historical contract slices are read in order as the
+    /// warmup delivers transitions up to `now`.
+    pub fn register_at<A: DataActor + DataActorNative>(
+        self: &Rc<Self>,
+        actor: &mut A,
+        at: Timestamp,
+    ) {
         *self.cache.borrow_mut() = Some(actor.cache_rc());
         *self.clock.borrow_mut() = Some(actor.clock_rc());
-        let now = actor.clock().utc_now();
 
         for slot in self.slots.borrow_mut().iter_mut() {
             for reading in slot.readings_mut() {
-                reading.contract = front(reading.instrument_id, now);
+                reading.contract = front(reading.instrument_id, at);
             }
         }
     }
@@ -869,6 +903,13 @@ impl CustomIndicator for FeatureSet {
     }
 }
 
+/// The warmup's side of the set for futures rolls (`Warmup::feeding_rolls`).
+impl RollIndicator for FeatureSet {
+    fn handle_roll(&self, roll: &Transition) {
+        self.roll(roll);
+    }
+}
+
 impl Slot {
     /// # Panics
     ///
@@ -949,22 +990,21 @@ impl Slot {
     }
 
     fn roll(&mut self, roll: &Transition) {
-        let mut moved = false;
+        let mut rolled_root = None;
 
         for reading in self.readings_mut() {
             if reading.contract == roll.pre && reading.instrument_id != roll.pre {
                 reading.contract = roll.post;
-                moved = true;
+                rolled_root = Some(reading.instrument_id);
             }
         }
 
-        if moved {
-            self.reset();
+        if let Some(root) = rolled_root {
+            match self {
+                Self::Feature(_, feature) => feature.on_roll(root, roll),
+                Self::EventFilter(_, filter) => filter.on_roll(root, roll),
+            }
         }
-    }
-
-    fn reset(&mut self) {
-        self.indicator_mut().1.reset();
     }
 
     /// The series as they appear in a feature's name and the fingerprint.

@@ -49,7 +49,7 @@ Features live in an ordered `FeatureSet` built with `FeatureSetBuilder` ([`featu
 
 - **Series list**: Declare each feature once (`FeatureSetBuilder::feature`) with the list of series it reads (bars, quotes, trades, depth, deltas, custom series, or option series across any instruments or roots).
 - **Routing**: Features receive updates only for their declared series in Nautilus delivery order (using `Feature::custom_handler` for custom data). TOML tables pass arguments only; Rust code controls feature membership and series.
-- **Rolls**: Series on a futures root read the front contract; at each roll, root series switch to the post-roll contract and the feature resets once, while non-root series remain untouched ([Rolls](../rolls/README.md)).
+- **Rolls**: Series on a futures root read the front contract; at each roll, root series switch to the post-roll contract and call `Feature::on_roll` / `EventFilter::on_roll` once per slot with the rolling root and `Transition` (defaulting to a full `Indicator::reset`), while non-root series remain untouched ([Rolls](../rolls/README.md)).
 - **Requirements and fingerprint**: Declared features and the target ATR determine the series checked against `[data].series`. Adding, removing, or reordering any feature or series changes the dataset fingerprint.
 
 #### Option series
@@ -95,7 +95,7 @@ A decision is eligible only when all three hold (otherwise no dataset row, targe
 
 1. Fresh market data arrived for the traded instrument since the previous grid point (custom data or other instruments do not count).
 2. If an event filter is present, it is initialized and reports an event at this tick.
-3. Every feature is initialized (rolls reset features and event filters until re-initialized on the new contract).
+3. Every feature is initialized (rolls call `on_roll`, which defaults to resetting features and event filters until re-initialized on the new contract).
 
 During backtest and live execution, the model skips new entries while the strategy has an open order or position on the traded instrument; once flat and clear, the next eligible decision can enter.
 
