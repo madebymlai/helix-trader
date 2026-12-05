@@ -13,16 +13,20 @@ Released on TBD (UTC).
 - Fixed option fills keeping a listing CME ended and relisted under the same symbol, such as 234 `OGF27` strikes in February 2025
 - Fixed option fills asking Databento again for empty days and stopping at a gateway 504: each day is kept as a DBN file in the catalog's `databento/`
 - Fixed Ridge meta exploding expected R when an out-of-fold primary draws a tiny slope, and dropped rounding-noise-only columns in Ridge and calibration
+- Fixed LSE fills asking an empty stretch, such as a strike that never traded, once a day on every refill: it is asked in windows doubling up to 32 days
 
 ### Internal Improvements
 
 - Changed the Nautilus pin to `c09af0cc` (0.70.0), Rust to 1.100.1 and `bollard` to 0.22.0, the versions Nautilus takes
 - Added `live::node::turn` and `lse::testing::node_turn`, held by a test while it builds a `LiveNode`: Nautilus now allows one a process
 - Changed the workspace lints to Nautilus': `default_trait_access`, `doc_markdown`, `explicit_deref_methods`, `large_digit_groups` and the semicolon lints
+- Changed CI to skip the rust job when every changed file builds no Rust, such as docs or tooling (`scripts/plan-ci.bash`)
 - Improved option fills to hold each contract's terms and times alone, reading its definition files twice, and to ask the catalog for the contracts read alone
+- Changed LSE's exports to ask a window in one export, halved when LSE refuses it as too wide, the last two UTC days and book or orders hours apart
 
 ### Documentation Updates
 
+- Changed the README banner to the emerald and cyan helix, keeping the previous one as `docs/assets/banner-backup.svg`
 - Changed LSE's documentation snapshot to LSE's docs of 5 December 2026 and documented the free plan's ten-year history window
 - Renamed `docs/documenting-code.md` to `docs/documentation.md` and added README writing and maintenance rules
 - Changed all module, venue, and adapter READMEs to match Nautilus' concise documentation style while preserving technical constraints and references

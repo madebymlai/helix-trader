@@ -105,7 +105,7 @@ A fuzz test feeds an adapter's parser malformed or adversarial bytes; its goal i
 
 ## Running tests
 
-CI runs the suite with `cargo nextest run --workspace --profile ci` and the doc examples with `cargo test --doc --workspace`, as nextest cannot run doctests; doc examples are a maintained test surface. Locally `cargo test` runs both, helix's test binaries passing under either runner; `docs/architecture.md`, "Process constraints", gives the limits of nodes sharing a process.
+CI runs the suite with `cargo nextest run --workspace --profile ci` and the doc examples with `cargo test --doc --workspace`, as nextest cannot run doctests; doc examples are a maintained test surface. Its rust job is skipped when every file a push or pull request changes still exists and builds no Rust, such as docs, Markdown or the pre-commit job's tooling, as [`scripts/plan-ci.bash`](../scripts/plan-ci.bash) lists them. Locally `cargo test` runs both, helix's test binaries passing under either runner; `docs/architecture.md`, "Process constraints", gives the limits of nodes sharing a process.
 
 ## Test style
 

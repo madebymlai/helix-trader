@@ -21,11 +21,11 @@ use lse::{
         AAPL_CALL, AAPL_CALL_MINUTES, AAPL_CALL_TRADES, AAPL_DIVIDENDS, AAPL_FACTORS,
         AAPL_FINANCIAL_REPORTS, AAPL_PUT_2027, AHMA_COMPANY_PROFILES, API_KEY,
         AUGB10Y_SOVEREIGN_YIELDS, CME_API_KEY, DATA_UNAVAILABLE, DATA_UNAVAILABLE_QUOTES,
-        DATA_UNAVAILABLE_TODAY, DATE_NOT_TRADING, EXPORT_TOO_WIDE, GCZ26, GCZ26_BOOK, GCZ26_ORDERS,
-        GCZ26_QUOTES, GCZ26_TRADES, GOLD_FACTORS, GOLD_FUTURES, GOLD_FUTURES_4H, GOLD_SPOT_MINUTES,
-        GOLD_TRADES, HISTORY_LIMIT, LEVEL_REQUIRED_BOOK, LEVEL_REQUIRED_ORDERS, MockLse,
-        MockLseSocket, NASDAQ_API_KEY, NVDA, NVDA_BOOK, NVDA_ORDERS, NVDA_QUOTES, NVDA_TRADES,
-        OGF27_P3500, OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_GCG7, PAIRS_CME_OPTIONS_GCG7_FIRST,
+        DATA_UNAVAILABLE_TODAY, EXPORT_TOO_WIDE, GCZ26, GCZ26_BOOK, GCZ26_ORDERS, GCZ26_QUOTES,
+        GCZ26_TRADES, GOLD_FACTORS, GOLD_FUTURES, GOLD_FUTURES_4H, GOLD_SPOT_MINUTES, GOLD_TRADES,
+        HISTORY_LIMIT, LEVEL_REQUIRED_BOOK, LEVEL_REQUIRED_ORDERS, MockLse, MockLseSocket,
+        NASDAQ_API_KEY, NVDA, NVDA_BOOK, NVDA_ORDERS, NVDA_QUOTES, NVDA_TRADES, OGF27_P3500,
+        OGF27_P3500_TRADES, PAIRS_CME_OPTIONS_GCG7, PAIRS_CME_OPTIONS_GCG7_FIRST,
         PAIRS_CME_OPTIONS_GCG7_REST, PAIRS_CME_OPTIONS_GCG27, PAIRS_GCZ6, PLAN_REQUIRED,
         PLAN_REQUIRED_NASDAQ, REFERENCE_CATALOGUE, REFERENCE_DATA_UNAVAILABLE, Reply, SPX_TICKS,
         SYMBOL_UNKNOWN, SocketAction, TEAM_INSIDER_TRADES, US_CORE_CPI_CALENDAR,
@@ -1011,18 +1011,14 @@ async fn a_stopped_client_connects_again_and_answers_requests() {
     assert_eq!(trades_of(&envelope).data.len(), 6);
 }
 
-/// The 20th's hour is one LSE holds no session of.
 #[tokio::test]
-async fn a_window_over_midnight_is_asked_a_utc_day_at_a_time() {
-    let lse = MockLse::start(vec![
-        Reply::refusal(404, DATE_NOT_TRADING),
-        Reply::file(GOLD_TRADES),
-    ]);
+async fn a_window_over_days_is_one_export() {
+    let lse = MockLse::start(vec![Reply::file(GOLD_TRADES)]);
     let (client, mut events) = connected(&lse, true).await;
 
     client
         .request_trades(trades(
-            "2026-10-20T23:00:00Z",
+            "2026-10-18T23:00:00Z",
             "2026-10-21T00:59:59.999999999Z",
         ))
         .unwrap();
@@ -1030,23 +1026,12 @@ async fn a_window_over_midnight_is_asked_a_utc_day_at_a_time() {
     let envelope = next_envelope(&mut events).await;
     assert_eq!(envelope.failure_reason(), None);
     assert_eq!(trades_of(&envelope).data.len(), 6);
-    let asked: Vec<_> = lse
-        .calls()
-        .iter()
-        .map(|call| {
-            (
-                call.param("from").unwrap().to_string(),
-                call.param("to").unwrap().to_string(),
-            )
-        })
-        .collect();
-    let day = |from: &str, to: &str| (from.to_string(), to.to_string());
+    let [call] = &lse.calls()[..] else {
+        panic!("{:?}", lse.calls())
+    };
     assert_eq!(
-        asked,
-        [
-            day("2026-10-20T23:00:00Z", "2026-10-21T00:00:00Z"),
-            day("2026-10-21T00:00:00Z", "2026-10-21T01:00:00Z"),
-        ]
+        (call.param("from"), call.param("to")),
+        (Some("2026-10-18T23:00:00Z"), Some("2026-10-21T01:00:00Z"))
     );
 }
 
@@ -2089,11 +2074,8 @@ async fn only_whole_candles_are_asked() {
 }
 
 #[tokio::test]
-async fn candles_over_midnight_are_asked_a_utc_day_at_a_time() {
-    let lse = MockLse::start(vec![
-        Reply::refusal(404, DATA_UNAVAILABLE),
-        Reply::refusal(404, DATA_UNAVAILABLE),
-    ]);
+async fn candles_over_midnight_are_one_export() {
+    let lse = MockLse::start(vec![Reply::refusal(404, DATA_UNAVAILABLE)]);
     let (client, mut events) = connected(&lse, true).await;
 
     client
@@ -2106,13 +2088,12 @@ async fn candles_over_midnight_are_asked_a_utc_day_at_a_time() {
 
     let envelope = next_envelope(&mut events).await;
     assert_eq!(envelope.failure_reason(), None);
-    let day = |from: &str, to: &str| (from.to_string(), to.to_string());
     assert_eq!(
         asked_windows(&lse),
-        [
-            day("2026-10-20T23:58:00Z", "2026-10-21T00:00:00Z"),
-            day("2026-10-21T00:00:00Z", "2026-10-21T00:01:00Z"),
-        ]
+        [(
+            "2026-10-20T23:58:00Z".to_string(),
+            "2026-10-21T00:01:00Z".to_string()
+        )]
     );
 }
 

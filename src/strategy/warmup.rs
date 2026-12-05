@@ -183,7 +183,8 @@ use crate::{
     strategy::requirements::{
         CatalogSeries, CustomSeries, DataRequirements, TickSeries, bar_sources,
     },
-    time_range, venues,
+    time_range::{self, Windows},
+    venues,
 };
 
 mod hold;
@@ -788,7 +789,7 @@ where
     A: DataActor + DataActorNative + Debug + 'static,
 {
     let start = now.checked_sub(requirements.warmup)?;
-    let windows = time_range::params(start, now, WINDOW);
+    let windows = time_range::params(start, now, Windows::Every(WINDOW));
     let (continuous_bars, others): (Vec<BarType>, Vec<BarType>) = requirements
         .bar_types
         .iter()
