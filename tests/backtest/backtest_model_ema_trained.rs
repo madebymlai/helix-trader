@@ -477,3 +477,97 @@ fn a_periodic_strategy_with_a_meta_publishes_it_from_its_first_train_and_trades_
         }
     }
 }
+
+/// With `warmup = "4h"`, a backtest starting at an odd hour (21st 01:00Z, where the first grid
+/// tick is a short signal) warms up over `[20th 21:00Z, 21st 01:00Z)`:
+/// - Without a model before the 21st it is not refused at `start - warmup`, and trades at 01:00Z
+///   immediately with warm indicators (12 trades, matching `walk.scores`).
+/// - Even when an earlier model (20th) is valid during `[20th 21:00Z, 21st 01:00Z)` and indicators
+///   initialize 3 hours before `start`, it takes zero trades inside the warmup buffer (still 12).
+#[rstest]
+#[case::model_valid_only_from_start(false)]
+#[case::earlier_model_valid_during_warmup(true)]
+fn a_backtest_warms_up_before_start_without_trading_in_the_warmup_window(
+    #[case] train_earlier: bool,
+) {
+    let catalog = catalog(23);
+    let files = files();
+    let long_warmup = CONFIG.replace("warmup = \"1h\"", "warmup = \"4h\"");
+    assert!(long_warmup.contains("warmup = \"4h\""));
+    std::fs::write(&files.config, long_warmup).unwrap();
+
+    if train_earlier {
+        train_at(&files, catalog.path(), day(20));
+    }
+    train_at(&files, catalog.path(), day(21));
+
+    let start = day(21) + SignedDuration::from_hours(1);
+    let end = day(22) + SignedDuration::from_hours(1);
+    let (succeeded, stdout, stderr) = backtest(&files, catalog.path(), (start, end));
+
+    assert!(succeeded, "{stdout}\n{stderr}");
+    assert!(stdout.contains("Orders: 24\nPositions: 12\n"), "{stdout}");
+    let first_period = section(&stdout, start, day(22));
+
+    for line in [
+        format!("  Model valid from: {}", day(21)),
+        "  Rows: 23".to_string(),
+        "  Trades taken: 12".to_string(),
+    ] {
+        assert!(
+            first_period.lines().any(|l| l == line),
+            "{line}: {first_period}"
+        );
+    }
+    assert!(
+        stdout.contains(&format!(
+            "the model set valid from {} in use from 2026-10-21T01:00:00.01Z",
+            day(21)
+        )),
+        "{stdout}"
+    );
+}
+
+/// Returns the `Return statistics` section of `stdout`.
+fn return_statistics(stdout: &str) -> &str {
+    let (_, rest) = stdout
+        .split_once("Return statistics\n")
+        .unwrap_or_else(|| panic!("no Return statistics section: {stdout}"));
+    rest.split("\n\n").next().unwrap_or(rest)
+}
+
+/// Adding extra flat warmup days before `--start` must not add zero-return days to Nautilus'
+/// daily equity curve or dilute `Return statistics` (`Average (Return)`, `Sharpe`, etc.).
+#[rstest]
+fn a_multi_day_warmup_does_not_dilute_return_statistics() {
+    let catalog = catalog(23);
+    let run_with_warmup = |warmup: &str| {
+        let files = files();
+        let config = CONFIG.replace("warmup = \"1h\"", &format!("warmup = \"{warmup}\""));
+        assert!(config.contains(warmup));
+        std::fs::write(&files.config, config).unwrap();
+        let span = (day(21), day(23));
+        let (ok, out, err) = train_over(&files, catalog.path(), span);
+        assert!(ok, "{out}\n{err}");
+        let start = day(21) + SignedDuration::from_hours(2);
+        let (ok, stdout, stderr) = backtest(&files, catalog.path(), (start, day(23)));
+        assert!(ok, "{stdout}\n{stderr}");
+        stdout
+    };
+
+    let same_day_warmup = run_with_warmup("2h");
+    let multi_day_warmup = run_with_warmup("50h");
+
+    assert!(
+        same_day_warmup.contains("Orders: 46\nPositions: 23\n"),
+        "{same_day_warmup}"
+    );
+    assert!(
+        multi_day_warmup.contains("Orders: 46\nPositions: 23\n"),
+        "{multi_day_warmup}"
+    );
+    assert_eq!(
+        return_statistics(&multi_day_warmup),
+        return_statistics(&same_day_warmup),
+    );
+}

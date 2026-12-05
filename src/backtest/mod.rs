@@ -114,7 +114,48 @@ impl Backtest {
         S: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
     {
         let config = node::run_config(self)?;
-        node::run(config, node::custom_data(self)?, strategy)
+        node::run(config, node::custom_data(self)?, strategy, None)
+    }
+
+    /// Runs `strategy` over `[start - warmup, end]` and reports return statistics from `start`.
+    ///
+    /// The extra `[start - warmup, start)` prefix warms indicators and rolling contracts on the
+    /// replay while the strategy suppresses decisions until `start` (`Mode::Backtest`). Return
+    /// statistics and `returns_series` are computed through Nautilus' `PortfolioAnalyzer` over the
+    /// snapshots starting at `start` (keeping each account's last snapshot at or before `start` as
+    /// its opening equity), so flat warmup days do not dilute daily returns.
+    ///
+    /// When `warmup` is zero, this is identical to [`Self::run`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `warmup` is negative, `start - warmup` underflows or predates the Unix epoch, or `start`
+    ///   is not before `end`.
+    /// - The inputs are inconsistent, the node fails to build or run, or a fill has no preceding
+    ///   quote (see [`Self::run`]).
+    pub fn run_after_warmup<S>(
+        &self,
+        strategy: S,
+        warmup: SignedDuration,
+    ) -> anyhow::Result<Outcome>
+    where
+        S: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
+    {
+        let start = warmup_start(self.start, self.end, warmup)?;
+
+        if warmup.is_zero() {
+            return self.run(strategy);
+        }
+        let mut replay = self.clone();
+        replay.start = start;
+        let config = node::run_config(&replay)?;
+        node::run(
+            config,
+            node::custom_data(&replay)?,
+            strategy,
+            Some(self.start),
+        )
     }
 
     /// Runs `strategy` as `run` does, for what it does alone.
@@ -462,6 +503,28 @@ fn refuse_commission(
     Ok(())
 }
 
+/// Validates `(start, end, warmup)` and returns the replay start `start - warmup`.
+fn warmup_start(
+    start: Timestamp,
+    end: Timestamp,
+    warmup: SignedDuration,
+) -> anyhow::Result<Timestamp> {
+    anyhow::ensure!(
+        !warmup.is_negative(),
+        "warmup {warmup} must not be negative"
+    );
+    anyhow::ensure!(
+        start < end,
+        "backtest start {start} must be before its end {end}"
+    );
+    let replay_start = start.checked_sub(warmup)?;
+    anyhow::ensure!(
+        replay_start >= Timestamp::UNIX_EPOCH,
+        "warmup start {replay_start} is before the Unix epoch"
+    );
+    Ok(replay_start)
+}
+
 #[cfg(test)]
 mod tests {
     use nautilus_common::logging::logger::LoggerConfig;
@@ -761,5 +824,49 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[rstest]
+    #[case::negative_warmup(
+        "2026-10-21T00:00:00Z",
+        "2026-10-22T00:00:00Z",
+        SignedDuration::from_hours(-1),
+        "must not be negative"
+    )]
+    #[case::start_not_before_end(
+        "2026-10-21T00:00:00Z",
+        "2026-10-21T00:00:00Z",
+        SignedDuration::from_hours(1),
+        "must be before its end"
+    )]
+    #[case::before_unix_epoch(
+        "1970-01-01T00:00:00Z",
+        "1970-01-02T00:00:00Z",
+        SignedDuration::from_hours(1),
+        "before the Unix epoch"
+    )]
+    fn warmup_start_rejects_invalid_windows(
+        #[case] start: &str,
+        #[case] end: &str,
+        #[case] warmup: SignedDuration,
+        #[case] expected: &str,
+    ) {
+        let start: Timestamp = start.parse().unwrap();
+        let end: Timestamp = end.parse().unwrap();
+
+        let err = warmup_start(start, end, warmup).unwrap_err();
+
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+
+    #[rstest]
+    fn warmup_start_subtracts_warmup_from_start() {
+        let start: Timestamp = "2026-10-21T02:00:00Z".parse().unwrap();
+        let end: Timestamp = "2026-10-22T02:00:00Z".parse().unwrap();
+
+        assert_eq!(
+            warmup_start(start, end, SignedDuration::from_hours(4)).unwrap(),
+            "2026-10-20T22:00:00Z".parse::<Timestamp>().unwrap(),
+        );
     }
 }

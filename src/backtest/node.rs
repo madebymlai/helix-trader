@@ -15,9 +15,11 @@
 use std::{fmt::Debug, sync::Arc};
 
 use anyhow::Context;
+use jiff::Timestamp;
 use nautilus_analysis::statistics::max_drawdown::MaxDrawdown;
 use nautilus_backtest::{
     config::{BacktestDataConfig, BacktestEngineConfig, BacktestRunConfig, BacktestVenueConfig},
+    engine::BacktestEngine,
     node::BacktestNode,
     result::BacktestResult,
 };
@@ -25,9 +27,11 @@ use nautilus_common::{actor::DataActorNative, component::Component};
 use nautilus_core::{Params, UnixNanos};
 use nautilus_execution::engine::config::ExecutionEngineConfig;
 use nautilus_model::{
+    accounts::AccountAny,
     data::{Data, DataBatch, NautilusDataType, QuoteTick},
     enums::{AccountType, BookType, OmsType},
-    identifiers::Venue,
+    events::PortfolioSnapshot,
+    identifiers::{AccountId, Venue},
     types::Money,
 };
 use nautilus_persistence::{
@@ -315,17 +319,22 @@ pub(super) fn custom_data(backtest: &Backtest) -> anyhow::Result<Vec<Data>> {
 /// `MaxDrawdown` (registered with the portfolio before the run), and the costs of the fills in the
 /// engine's cache. The costs are measured on the quotes the run replayed, which the run reads
 /// again from the catalog (`replayed_quotes`; the other series are not read).
+///
+/// When `report_from` is set, return statistics and `returns_series` are recomputed through
+/// Nautilus' `PortfolioAnalyzer` from each account's snapshots starting at `report_from` (keeping
+/// its last snapshot at or before `report_from` as the opening equity), excluding warmup days.
 pub(super) fn run<S>(
     config: BacktestRunConfig,
     custom: Vec<Data>,
     strategy: S,
+    report_from: Option<Timestamp>,
 ) -> anyhow::Result<Outcome>
 where
     S: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
 {
     on_node(config, custom, strategy, |node| {
         let results = node.run()?;
-        let [result] = <[BacktestResult; 1]>::try_from(results)
+        let [mut result] = <[BacktestResult; 1]>::try_from(results)
             .map_err(|results| anyhow::anyhow!("{} results from one run", results.len()))?;
         let config = &node.configs()[0];
         let quotes = config
@@ -334,8 +343,48 @@ where
             .filter(|data| *data.data_type() == NautilusDataType::QuoteTick)
             .map(|data| replayed_quotes(data, config.start(), config.end()));
         let engine = node.get_engine(RUN_ID).context("no engine for the run")?;
+        if let Some(from) = report_from {
+            recompute_returns_from(&mut result, engine, from);
+        }
         Outcome::new(result, &engine.kernel().cache.borrow(), quotes)
     })
+}
+
+/// Recomputes `result`'s return statistics and `returns_series` from `from` onwards.
+///
+/// Nautilus records daily equity snapshots over the entire replay, including any warmup prefix.
+/// Filtering each account's snapshots with `snapshots_from` and feeding them back into Nautilus'
+/// `PortfolioAnalyzer` drops flat warmup days while keeping the opening equity at `from`.
+fn recompute_returns_from(result: &mut BacktestResult, engine: &BacktestEngine, from: Timestamp) {
+    let account_ids: Vec<AccountId> = engine
+        .kernel()
+        .cache
+        .borrow()
+        .accounts_all_owned()
+        .iter()
+        .map(AccountAny::id)
+        .collect();
+    let portfolio = engine.kernel().portfolio.borrow();
+    let mut analyzer = portfolio.analyzer();
+    let from = UnixNanos::from(from);
+    let snapshots: Vec<PortfolioSnapshot> = account_ids
+        .iter()
+        .flat_map(|id| snapshots_from(portfolio.snapshots(id), from))
+        .collect();
+    analyzer.set_portfolio_returns_from_snapshots(&account_ids, snapshots.iter());
+    let stats = analyzer.statistics();
+    result.stats_returns = stats.returns;
+    result.returns_series = stats.returns_series;
+}
+
+/// Drops an account's warmup snapshots before `from`, keeping the last snapshot at or before
+/// `from` as the opening-equity baseline for `from`'s UTC day plus every snapshot after `from`.
+fn snapshots_from(snapshots: Vec<PortfolioSnapshot>, from: UnixNanos) -> Vec<PortfolioSnapshot> {
+    let split = snapshots.partition_point(|snapshot| snapshot.ts_event <= from);
+    snapshots
+        .into_iter()
+        .skip(split.saturating_sub(1))
+        .collect()
 }
 
 /// Returns the quotes `data` replays in a run from `start` to `end`, in time order.
@@ -921,5 +970,100 @@ mod tests {
                 venue("LSEDGE", OmsType::Hedging, "0.00 EUR"),
             ]
         );
+    }
+
+    fn snapshot_at(ts: &str, is_registration: bool) -> PortfolioSnapshot {
+        let ts = UnixNanos::from(ts.parse::<Timestamp>().unwrap());
+        let mut snapshot = PortfolioSnapshot::new(
+            AccountId::from("ICMARKETS-001"),
+            AccountType::Margin,
+            Some(Currency::USD()),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![Money::from("10000 USD")],
+            Some(Money::from("10000 USD")),
+            false,
+            vec![],
+            vec![],
+            vec![],
+            UUID4::new(),
+            ts,
+            ts,
+        );
+        snapshot.is_registration = is_registration;
+        snapshot
+    }
+
+    #[rstest]
+    #[case::midnight_from_multi_day_warmup(
+        &[
+            ("2026-10-19T00:00:00Z", true),
+            ("2026-10-20T00:00:00Z", false),
+            ("2026-10-21T00:00:00Z", false),
+            ("2026-10-22T00:00:00Z", false),
+            ("2026-10-23T00:00:00Z", false),
+        ],
+        "2026-10-21T00:00:00Z",
+        &["2026-10-21T00:00:00Z", "2026-10-22T00:00:00Z", "2026-10-23T00:00:00Z"],
+    )]
+    #[case::intraday_from_multi_day_warmup(
+        &[
+            ("2026-10-19T02:00:00Z", true),
+            ("2026-10-20T00:00:00Z", false),
+            ("2026-10-21T00:00:00Z", false),
+            ("2026-10-22T00:00:00Z", false),
+            ("2026-10-22T12:00:00Z", false),
+        ],
+        "2026-10-21T02:00:00Z",
+        &["2026-10-21T00:00:00Z", "2026-10-22T00:00:00Z", "2026-10-22T12:00:00Z"],
+    )]
+    #[case::intraday_from_same_day_warmup(
+        &[
+            ("2026-10-21T00:00:00Z", true),
+            ("2026-10-22T00:00:00Z", false),
+        ],
+        "2026-10-21T02:00:00Z",
+        &["2026-10-21T00:00:00Z", "2026-10-22T00:00:00Z"],
+    )]
+    #[case::all_after_from(
+        &[
+            ("2026-10-21T06:00:00Z", true),
+            ("2026-10-22T00:00:00Z", false),
+        ],
+        "2026-10-21T02:00:00Z",
+        &["2026-10-21T06:00:00Z", "2026-10-22T00:00:00Z"],
+    )]
+    #[case::none_after_from(
+        &[
+            ("2026-10-19T00:00:00Z", true),
+            ("2026-10-20T00:00:00Z", false),
+        ],
+        "2026-10-21T00:00:00Z",
+        &["2026-10-20T00:00:00Z"],
+    )]
+    #[case::empty(&[], "2026-10-21T00:00:00Z", &[])]
+    fn snapshots_from_keeps_the_baseline_at_or_before_from_and_everything_after(
+        #[case] input: &[(&str, bool)],
+        #[case] from: &str,
+        #[case] expected: &[&str],
+    ) {
+        let snapshots = input
+            .iter()
+            .map(|(ts, reg)| snapshot_at(ts, *reg))
+            .collect();
+        let from = UnixNanos::from(from.parse::<Timestamp>().unwrap());
+
+        let kept: Vec<UnixNanos> = snapshots_from(snapshots, from)
+            .into_iter()
+            .map(|snapshot| snapshot.ts_event)
+            .collect();
+        let expected: Vec<UnixNanos> = expected
+            .iter()
+            .map(|ts| UnixNanos::from(ts.parse::<Timestamp>().unwrap()))
+            .collect();
+
+        assert_eq!(kept, expected);
     }
 }

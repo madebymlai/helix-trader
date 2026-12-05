@@ -510,7 +510,14 @@ fn traded_from(catalog: &TempDir, models: PathBuf, start: Timestamp) -> (usize, 
         balance: Money::from("100000 USD"),
         ..ic::backtest(catalog)
     };
-    let strategy = ModelEma::new(config, Mode::Backtest { models }).unwrap();
+    let strategy = ModelEma::new(
+        config,
+        Mode::Backtest {
+            models,
+            deciding_from: start,
+        },
+    )
+    .unwrap();
     let outcome = backtest.run(strategy).unwrap();
     (outcome.result.total_orders, outcome.result.total_positions)
 }

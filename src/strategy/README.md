@@ -175,7 +175,7 @@ Leave `oms_type` unset so positions inherit the venue's account mode:
 
 ## Warmup
 
-Live runs fetch historical data at startup to hydrate indicators before processing live streams. Backtests replay only `[start, end]` without warmup, so start early enough for indicators to initialize. Dataset builds automatically prepend feature warmup before the first missing day ([Model dataset builds](../model/README.md#building-datasets)).
+Live runs fetch historical data at startup to hydrate indicators before processing live streams. Plain-strategy backtests replay only `[start, end]` without warmup, so start early enough for indicators to initialize. Model-strategy backtests automatically prepend feature warmup (`[start - warmup, end]`) and suppress decisions before `start`, matching dataset builds ([Model dataset builds](../model/README.md#building-datasets)) and live warmup.
 
 `strategy::warmup::Warmup` manages historical requests and `strategy::subscriptions` starts live subscriptions at the exact timestamp where warmup ends. See [`warmup.rs`](warmup.rs) for request parameters.
 

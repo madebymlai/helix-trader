@@ -115,6 +115,7 @@ use nautilus_common::{
     msgbus::{self, ShareableMessageHandler, switchboard::get_custom_topic},
     timer::TimeEvent,
 };
+use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{BarType, CustomData, NautilusDataType},
     enums::{OrderSide, PriceType},
@@ -146,9 +147,13 @@ use crate::{
 /// Where a handle runs, and so what it does at a decision.
 #[derive(Debug, Clone)]
 pub enum Mode {
-    /// Trades on the models of the store under `models`. The target is the one its dataset runs
-    /// use (`ModelConfig::dataset`).
-    Backtest { models: PathBuf },
+    /// Trades on the models of the store under `models`, suppressing decisions strictly before
+    /// `deciding_from` so a backtest can replay `[deciding_from - warmup, end]` without trading
+    /// inside its warmup buffer. The target is the one its dataset runs use (`ModelConfig::dataset`).
+    Backtest {
+        models: PathBuf,
+        deciding_from: Timestamp,
+    },
     /// As `Backtest`, with a warmup that requests the history up to now (`Warmup::live`) and a
     /// roller that loads each post contract before its roll (`Roller::live`). The node's retrain
     /// actor runs its retrains (`launcher::RetrainActor`). The start refuses to stream more
@@ -253,6 +258,9 @@ pub struct ModelHandle {
     traded: InstrumentId,
     serving: Serving,
     warmup: Rc<Warmup>,
+    /// Earliest decision timestamp (`event.ts_event`) allowed in `Mode::Backtest`, suppressing
+    /// decisions inside the prepended `[deciding_from - warmup, deciding_from)` warmup buffer.
+    deciding_from: Option<UnixNanos>,
     subscriptions: Subscriptions,
     roller: Roller,
     rotator: Rotator,
@@ -319,8 +327,12 @@ impl ModelHandle {
             Mode::Backtest { .. } | Mode::Dataset { .. } => Rotator::replayed(options),
         };
         let delay = warmup::bar_build_delay(&requirements.bar_types);
+        let deciding_from = match mode {
+            Mode::Backtest { deciding_from, .. } => Some(UnixNanos::from(*deciding_from)),
+            Mode::Live { .. } | Mode::Dataset { .. } => None,
+        };
         let serving = match mode {
-            Mode::Backtest { models } | Mode::Live { models, .. } => {
+            Mode::Backtest { models, .. } | Mode::Live { models, .. } => {
                 let models = blueprint.model_store(models)?;
                 Serving::Deciding(Box::new(Deciding {
                     models: RefCell::new(DecidingModels::new(&models)?),
@@ -382,6 +394,7 @@ impl ModelHandle {
             serving,
             subscriptions,
             warmup: Rc::new(warmup),
+            deciding_from,
             roller,
             rotator,
             ticks,
@@ -559,9 +572,11 @@ impl ModelHandle {
     /// Returns the decision to trade at `event`, the decision timer's, for `strategy`, if any
     /// (`decide::decide`).
     ///
-    /// Returns `None` while the warmup is answering, the target's ATR is not initialized, or
-    /// `decide::decide` publishes no row: a stale decision, no event, or cold features. In backtest and live, a working order or open position
-    /// of this strategy on the traded instrument suppresses the entry, not the feature row.
+    /// Returns `None` while the warmup is answering, before a backtest's `deciding_from`, while
+    /// the target's ATR is not initialized, or when `decide::decide` publishes no row: a stale
+    /// decision, no event, or cold features. In backtest and live, a working order or open
+    /// position of this strategy on the traded instrument suppresses the entry, not the feature
+    /// row.
     ///
     /// # Errors
     ///
@@ -579,6 +594,17 @@ impl ModelHandle {
     {
         if self.warmup.is_warming() {
             log::debug!("No decision: the warmup is not answered yet");
+            return Ok(None);
+        }
+
+        if let Some(from) = self.deciding_from
+            && event.ts_event < from
+        {
+            log::debug!(
+                "No decision at {}: before the backtest start {}",
+                Timestamp::from(event.ts_event),
+                Timestamp::from(from)
+            );
             return Ok(None);
         }
 
@@ -911,7 +937,7 @@ mod tests {
         },
         timer::TimeEventCallback,
     };
-    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_core::UUID4;
     use nautilus_indicators::indicator::Indicator;
     use nautilus_model::{
         data::{
@@ -1098,6 +1124,7 @@ mod tests {
             &blueprint_of(features, &config(), requirements()),
             &Mode::Backtest {
                 models: models.to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap()
@@ -1129,6 +1156,7 @@ mod tests {
             &blueprint_of(&features(), &config(), requirements()),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -1182,10 +1210,57 @@ mod tests {
             &blueprint_of(&features, &config(), requirements()),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
         started(&handle, &mut probe);
+
+        assert_eq!(level(decide_now(&handle, &mut probe).unwrap()), Some(r(8)));
+    }
+
+    #[rstest]
+    fn a_backtest_suppresses_decisions_before_deciding_from_even_when_warm_with_a_valid_model() {
+        let models = tempfile::tempdir().unwrap();
+        let features = features();
+        model_store(models.path(), &features, &config())
+            .publish(&model_set_of(
+                &features,
+                &config(),
+                "2026-10-22T00:00:00Z",
+                Predicting::One(Side::Long, 8),
+                None,
+            ))
+            .unwrap();
+        let (mut probe, clock) = registered(at("2026-10-22T11:00:00Z"));
+        let handle = ModelHandle::new(
+            &blueprint_of(&features, &config(), requirements()),
+            &Mode::Backtest {
+                models: models.path().to_path_buf(),
+                deciding_from: at("2026-10-22T12:00:00Z"),
+            },
+        )
+        .unwrap();
+        started(&handle, &mut probe);
+
+        // Warm and valid model at 11:00Z, but strictly before `deciding_from` (12:00Z).
+        assert_eq!(decide_now(&handle, &mut probe).unwrap(), None);
+
+        // At `deciding_from` (12:00Z), fresh quote arrives and the handle decides immediately.
+        clock
+            .borrow_mut()
+            .advance_time(UnixNanos::from(at("2026-10-22T12:00:00Z")), true);
+        let fresh = QuoteTick::new(
+            InstrumentId::from(AUD),
+            Price::from("0.69990"),
+            Price::from("0.70010"),
+            Quantity::from(1),
+            Quantity::from(1),
+            UnixNanos::from(at("2026-10-22T11:30:00Z")),
+            UnixNanos::from(at("2026-10-22T11:30:00Z")),
+        );
+        probe.cache_rc().borrow_mut().add_quote(fresh).unwrap();
+        features.handle_quote(&fresh).unwrap();
 
         assert_eq!(level(decide_now(&handle, &mut probe).unwrap()), Some(r(8)));
     }
@@ -1214,6 +1289,7 @@ mod tests {
             &blueprint_of(&features, &config(), requirements),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -1243,6 +1319,7 @@ mod tests {
     ) -> Rc<ModelHandle> {
         let mode = Mode::Backtest {
             models: models.to_path_buf(),
+            deciding_from: Timestamp::UNIX_EPOCH,
         };
         sides_handle_in(&mode, probe, models, config, primary)
     }
@@ -1765,6 +1842,7 @@ mod tests {
         let (mut probe, _clock) = registered(at("2026-10-22T12:00:00Z"));
         let backtest = Mode::Backtest {
             models: models.path().to_path_buf(),
+            deciding_from: Timestamp::UNIX_EPOCH,
         };
         let handle = sides_handle_in(
             &backtest,
@@ -1804,6 +1882,7 @@ mod tests {
             &blueprint_of(&features, &config(), requirements()),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -2072,6 +2151,7 @@ mod tests {
             &blueprint_of(&features, &config(), requirements()),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -2117,6 +2197,7 @@ mod tests {
             &blueprint_of(&features, &config(), requirements),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -2178,7 +2259,10 @@ mod tests {
     }
 
     fn backtest(models: PathBuf) -> Mode {
-        Mode::Backtest { models }
+        Mode::Backtest {
+            models,
+            deciding_from: Timestamp::UNIX_EPOCH,
+        }
     }
 
     fn dataset(_models: PathBuf) -> Mode {
@@ -2279,6 +2363,7 @@ mod tests {
             &blueprint_of(&features, &config, requirements()),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -2464,6 +2549,7 @@ mod tests {
             &blueprint_of(&features, config, requirements()),
             &Mode::Backtest {
                 models: models.to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap()
@@ -2512,6 +2598,7 @@ mod tests {
             &blueprint_of(&features(), &config(), requirements()),
             &Mode::Backtest {
                 models: file.clone(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         );
 
@@ -2580,6 +2667,7 @@ mod tests {
             &blueprint_of(&features, config, reading_eur(eur)),
             &Mode::Backtest {
                 models: models.to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap()
@@ -2955,6 +3043,7 @@ mod tests {
             &blueprint_of(&features, &config(), requirements),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -3096,6 +3185,7 @@ mod tests {
         let subscribed = bars_subscribed_at_start(
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
             &[
                 "AUD/USD.SIM-1-HOUR-MID-INTERNAL",
@@ -3389,6 +3479,7 @@ mod tests {
             &blueprint_of(&features, &config(), requirements),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -3593,6 +3684,7 @@ mod tests {
             &blueprint_of(&features(), &config(), requirements),
             &Mode::Backtest {
                 models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
