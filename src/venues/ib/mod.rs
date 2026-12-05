@@ -6,7 +6,7 @@
 //!
 //! Temporary: IB's data client answers without a `DataResponseEnvelope`, so Nautilus writes none
 //! of IB's answers back, and `IbHistory::fill` fetches and writes them itself. Once
-//! nautilus_trader#5472 is fixed, IB fills through the node as LSE and IC do (see
+//! `nautilus_trader#5472` is fixed, IB fills through the node as LSE and IC do (see
 //! `catalog::NodeFill`), and `fill` and `data` go: helix-trader#4
 //! (<https://github.com/madebymlai/helix-trader/issues/4>).
 //!
@@ -183,7 +183,7 @@ impl IbHistory {
 
     /// Fills `catalog` with `slices` of series IB serves (`serves`) and holds (`check_held`).
     ///
-    /// Temporary until nautilus_trader#5472 is fixed. Then IB fills through the node.
+    /// Temporary until `nautilus_trader#5472` is fixed. Then IB fills through the node.
     ///
     /// # Errors
     ///
@@ -538,7 +538,7 @@ async fn connected(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Served {
     Bars(BarType),
-    /// BID_ASK ticks as quotes, TRADES ticks as trades.
+    /// `BID_ASK` ticks as quotes, TRADES ticks as trades.
     Ticks(IbHistoricalTickType, InstrumentId),
 }
 
@@ -657,7 +657,7 @@ struct SmallBarRequest {
 /// - Fewer than six requests for one contract, exchange and price within two seconds.
 /// - No more than 60 requests within ten minutes.
 ///
-/// IB counts a BID_ASK request twice. Nautilus asks for BID and ASK bars apart, so each counts
+/// IB counts a `BID_ASK` request twice. Nautilus asks for BID and ASK bars apart, so each counts
 /// once.
 #[derive(Debug, Default)]
 struct SmallBarPacing {
@@ -856,7 +856,7 @@ fn second_of(at: Timestamp) -> anyhow::Result<Timestamp> {
 /// - An answer with nothing older than its cursor.
 ///
 /// The adapter sends one request over the whole window as one request between its bounds
-/// (nautilus_trader#5621). That took 1,164 s for a year of minute bars, against 60 s (measured
+/// (`nautilus_trader#5621`). That took 1,164 s for a year of minute bars, against 60 s (measured
 /// 2026-11-08). Temporary, as IB's fill: it goes with it (helix-trader issue #4).
 async fn walk_back(
     start: Timestamp,

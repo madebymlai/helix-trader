@@ -47,7 +47,7 @@ LSE serves no instrument definitions, so `request_instrument` always fails namin
 
 ## Not served
 
-- **Greeks (`data=greeks`)**: Computed post-hoc twice daily with no live stream, making historical replay lookahead-prone or stale. Use Nautilus' `GreeksCalculator` instead ([Nautilus Greeks docs](https://github.com/nautechsystems/nautilus_trader/blob/067cfa2022336651a674e0d28a08ab4dd6e64cc6/docs/concepts/greeks.md); note its Black-76 default assumes zero carry unless a yield curve or dividend yield is supplied).
+- **Greeks (`data=greeks`)**: Computed post-hoc twice daily with no live stream, making historical replay lookahead-prone or stale. Use Nautilus' `GreeksCalculator` instead ([Nautilus Greeks docs](https://github.com/nautechsystems/nautilus_trader/blob/c09af0cc46a627ebab1f16725307c98640ce32c9/docs/concepts/greeks.md); note its Black-76 default assumes zero carry unless a yield curve or dividend yield is supplied).
 - **Options chain (`/v3/options/chain`)**: Current snapshot only with no historical dates; `LseRow` requests with `source = "options_chain"` fail locally.
 - **Options flow (`/v3/options/flow`)**: Trades duplicate `OPRA` tick slices, Greeks duplicate `data=greeks`, and other fields derive from the trade/symbol (only the OPRA participant letter has no Nautilus trade field).
 
@@ -211,7 +211,7 @@ Run adapter tests with:
 cargo test -p lse
 ```
 
-Protocol parsing and symbol logic live in `src`; public client/factory integration tests and Nautilus [data testing spec](https://github.com/nautechsystems/nautilus_trader/blob/067cfa2022336651a674e0d28a08ab4dd6e64cc6/docs/developer_guide/spec_data_testing.md) cases (`DataTester`) live in `tests/integration` against mock peers replaying [`test_data/`](test_data/README.md). Gated live tests live in the root crate (`NAUTILUS_LSE_RUN=1`).
+Protocol parsing and symbol logic live in `src`; public client/factory integration tests and Nautilus [data testing spec](https://github.com/nautechsystems/nautilus_trader/blob/c09af0cc46a627ebab1f16725307c98640ce32c9/docs/developer_guide/spec_data_testing.md) cases (`DataTester`) live in `tests/integration` against mock peers replaying [`test_data/`](test_data/README.md). Gated live tests live in the root crate (`NAUTILUS_LSE_RUN=1`).
 
 ### Captured and documented-only
 

@@ -38,6 +38,16 @@ pub use self::{
 mod exchange;
 mod socket;
 
+/// Waits for the process's live node to be free, for a test that builds one.
+///
+/// Nautilus allows one `LiveNode` a process (`LiveNode::acquire_process`), and `cargo test` runs a
+/// binary's tests on parallel threads. A test holds the turn until its node is dropped.
+pub async fn node_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    static NODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    NODE.lock().await
+}
+
 /// `GOLD` in `futures`, tick slice over `[2026-10-21T10:00:00Z, 10:00:01Z)`: six trades.
 pub const GOLD_TRADES: &[u8] = include_bytes!("../test_data/export_gold_futures_tick.parquet");
 /// LSE's catalogue of its reference collections (`/v3/reference`).

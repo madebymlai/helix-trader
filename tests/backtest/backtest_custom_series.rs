@@ -109,6 +109,7 @@ fn us10y_type() -> DataType {
 /// Fills the catalog in `dir` with the rows known from 00:00 on the 10th to 00:00 on the 13th,
 /// through the node on the 16th.
 fn fill_bond_yields(dir: &Path) {
+    let _turn = helix_trader::live::node::turn();
     let catalog = ParquetDataCatalog::new(dir, None, None, None, None);
     let requests = missing_custom(
         &catalog,

@@ -45,7 +45,7 @@ The default Nautilus fill model adds no slippage:
 
 Without `--latency`, order commands reach the simulated venue immediately, so market orders fill on the triggering quote. Passing `--latency <duration>` (for example, `150ms`) applies Nautilus' `StaticLatencyModel` with that base delay to every submit, modify, and cancel command (`backtest::Latency`):
 
-- Delayed commands process at the first settlement point at or after arrival (see Nautilus' [execution flow](https://github.com/nautechsystems/nautilus_trader/blob/067cfa2022336651a674e0d28a08ab4dd6e64cc6/docs/concepts/backtesting/execution-flow.md#latency-delayed-commands)).
+- Delayed commands process at the first settlement point at or after arrival (see Nautilus' [execution flow](https://github.com/nautechsystems/nautilus_trader/blob/c09af0cc46a627ebab1f16725307c98640ce32c9/docs/concepts/backtesting/execution-flow.md#latency-delayed-commands)).
 - Market orders fill on the first quote at or after `send_time + latency` (or on the last quote at the next timer if no quote arrives).
 - Only outbound order commands are delayed; fills and venue events return immediately.
 - One latency value applies to all venues in the run.
@@ -80,7 +80,7 @@ Each simulated venue uses the position mode of its live broker (`venues::oms_typ
 Trades are sized on account equity converted into the traded instrument's P&L currency using `[trade].conversions` (see [Strategy orders and sizing](../strategy/README.md#orders-and-positions)). Before running, `backtest` rejects:
 
 - **Unreachable P&L currency**: A balance currency with no conversion path to a traded instrument's P&L currency (checked via Nautilus' exchange-rate path search). Without `conversions`, the balance currency must match every traded instrument's P&L currency.
-- **Multi-currency mismatch**: On brokers without a base currency (IB, OKX), a balance currency different from a traded instrument's P&L currency. Nautilus' `update_balance_multi_currency` only books losses and commissions in currencies the account already holds while still booking gains ([upstream note](https://github.com/nautechsystems/nautilus_trader/blob/067cfa2022336651a674e0d28a08ab4dd6e64cc6/crates/portfolio/src/manager.rs#L1160-L1166)). For example, backtest `GLBX` gold through IB with a USD balance.
+- **Multi-currency mismatch**: On brokers without a base currency (IB, OKX), a balance currency different from a traded instrument's P&L currency. Nautilus' `update_balance_multi_currency` only books losses and commissions in currencies the account already holds while still booking gains ([upstream note](https://github.com/nautechsystems/nautilus_trader/blob/c09af0cc46a627ebab1f16725307c98640ce32c9/crates/portfolio/src/manager.rs#L1160-L1166)). For example, backtest `GLBX` gold through IB with a USD balance.
 - **Unbookable commission**: A non-zero commission currency the simulated account cannot book (on IB/OKX, any currency other than the balance currency; on cTrader, any currency with no conversion path on the traded venue into the balance currency).
 
 A model strategy's `[model].dataset` balance passes the same reachability check before any dataset build, though brokers without a base currency only enforce the P&L-currency match on the backtest `--balance`.

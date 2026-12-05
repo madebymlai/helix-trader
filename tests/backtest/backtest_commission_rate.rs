@@ -1,4 +1,4 @@
-//! Tests a commission rate on the EMA's time exit (backtest_ema_time_exit.rs). Each fill is charged
+//! Tests a commission rate on the EMA's time exit (`backtest_ema_time_exit.rs`). Each fill is charged
 //! the rate on its value, and the report shows the costs.
 //!
 //! The run buys 10 at 620.65 and sells at 624.85, so the fills are worth 6,206.50 and 6,248.50 EUR.

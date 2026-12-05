@@ -18,7 +18,7 @@ default-members = [".", "crates/ctrader", "crates/lse"]
 [workspace.package]
 version = "0.4.0"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 license = "Apache-2.0"
 
 # The Nautilus pin, one for the workspace, so that every crate builds
@@ -34,32 +34,32 @@ ctrader = { path = "crates/ctrader" }
 jiff = { version = "0.2", features = ["serde"] }
 log = "0.4"
 lse = { path = "crates/lse" }
-nautilus-analysis = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
-nautilus-backtest = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
-nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
-nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
-nautilus-data = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
+nautilus-analysis = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
+nautilus-backtest = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
+nautilus-common = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
+nautilus-core = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
+nautilus-data = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
 # Keep Nautilus' 64-bit prices, as for nautilus-okx.
-nautilus-databento = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6", default-features = false }
-nautilus-execution = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
-nautilus-indicators = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
-nautilus-infrastructure = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
-nautilus-interactive-brokers = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6", default-features = false }
-nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
-nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
-nautilus-network = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
+nautilus-databento = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9", default-features = false }
+nautilus-execution = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
+nautilus-indicators = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
+nautilus-infrastructure = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
+nautilus-interactive-brokers = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9", default-features = false }
+nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
+nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
+nautilus-network = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
 # Keep Nautilus' 64-bit prices: the crate's default turns on 128-bit prices
 # (high-precision) for the whole build.
-nautilus-okx = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6", default-features = false }
-nautilus-persistence = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
-nautilus-portfolio = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
-nautilus-risk = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
-nautilus-serialization = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
+nautilus-okx = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9", default-features = false }
+nautilus-persistence = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
+nautilus-portfolio = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
+nautilus-risk = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
+nautilus-serialization = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
 # Nautilus' testers (`DataTester`), without its datasets.
-nautilus-testkit = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6", default-features = false, features = [
+nautilus-testkit = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9", default-features = false, features = [
   "testers",
 ] }
-nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "067cfa2022336651a674e0d28a08ab4dd6e64cc6" }
+nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader", rev = "c09af0cc46a627ebab1f16725307c98640ce32c9" }
 # Fixtures and cases for every crate's tests (`#[rstest]`), as Nautilus'.
 rstest = { version = "0.29.0", default-features = false }
 rust_decimal = "1"
@@ -104,7 +104,6 @@ needless_update = "warn"
 
 # Code simplification
 redundant_closure = "warn"
-# redundant_closure_for_method_calls = "warn" # Pending adapter cleanup; pedantic crates already enable it
 collapsible_if = "warn"
 collapsible_else_if = "warn"
 useless_conversion = "warn"
@@ -153,13 +152,15 @@ ref_as_ptr = "warn"
 
 # Style/idioms
 use_self = "warn"
-# default_trait_access = "warn" # TODO: Enable (~170 warnings)
+default_trait_access = "warn"
 redundant_field_names = "warn"
 match_like_matches_macro = "warn"
 manual_map = "warn"
 bool_to_int_with_if = "warn"
 explicit_iter_loop = "warn"
 uninlined_format_args = "warn"
+semicolon_inside_block = "warn" # Multi-line blocks only, see clippy.toml
+semicolon_outside_block = "warn" # Single-line blocks only, see clippy.toml
 
 # Pedantic (explicitness and clarity)
 borrow_as_ptr = "warn"
@@ -190,6 +191,9 @@ manual_assert = "warn"
 items_after_statements = "warn"
 ignored_unit_patterns = "warn"
 if_not_else = "warn"
+large_digit_groups = "warn"
+doc_markdown = "warn"
+explicit_deref_methods = "warn"
 
 # Security and robustness
 disallowed_methods = "warn"
@@ -233,6 +237,7 @@ if_let_mutex = "warn"
 # Shared allowances, also generated after source pedantic opt-ins by
 # scripts/update-clippy-allowances.py because attributes override Cargo flags.
 redundant_else = "allow" # Sometimes explicit else blocks improve readability
+redundant_closure_for_method_calls = "allow" # Sometimes a closure is more readable than a method path
 single_match_else = "allow" # Match can be clearer than if-let-else for some patterns
 manual_let_else = "allow" # Match can be clearer than let-else for some patterns
 or_fun_call = "allow" # Used consistently for display with map_or("None".to_string(), ...)
@@ -305,7 +310,7 @@ anyhow.workspace = true
 # rows and the custom data of the backtest tests.
 arrow.workspace = true
 # The version and features of Nautilus' IB gateway.
-bollard = { version = "0.21.1", default-features = false, features = [
+bollard = { version = "0.22.0", default-features = false, features = [
   "http",
   "pipe",
 ] }

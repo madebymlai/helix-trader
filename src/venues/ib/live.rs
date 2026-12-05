@@ -309,10 +309,10 @@ fn ib_symbol(id: InstrumentId) -> anyhow::Result<String> {
 
 /// IB's book as Nautilus' IB data client streams it (`venues::book_format`).
 ///
-/// - L2_MBP deltas, the rows of IB's market depth by position.
+/// - `L2_MBP` deltas, the rows of IB's market depth by position.
 /// - On SMART depth the rows are by posting exchange, so an update can move a row to another price
 ///   (`subscribe_book_deltas`, `data/core.rs:1249`, `:1301-1306`; `data/streams.rs:1952-2027`).
-/// - An L3_MBO subscription streams nothing (`core.rs:1262-1268`).
+/// - An `L3_MBO` subscription streams nothing (`core.rs:1262-1268`).
 /// - There are no depth snapshots (`common/src/clients/data.rs:171-174`).
 /// - A deltas subscription with no depth asks for 20 rows a side (`core.rs:1299`).
 pub(in crate::venues) const BOOK: BookFormat = BookFormat {
@@ -337,7 +337,7 @@ const KEPT_UP_TO_DATE: SignedDuration = SignedDuration::from_secs(5);
 ///   - 5 seconds is streamed as real-time bars (`:1166`).
 ///   - Other sizes are streamed as historical bars kept up to date (`data/streams.rs:817-821`,
 ///     `KEPT_UP_TO_DATE`).
-/// - L2_MBP book deltas (`BOOK`).
+/// - `L2_MBP` book deltas (`BOOK`).
 ///
 /// The client streams no book depth. Nautilus' `DataClient` default logs "Handler not implemented"
 /// (`common/src/clients/data.rs:171-174`).

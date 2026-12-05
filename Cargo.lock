@@ -10,9 +10,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "ahash"
-version = "0.8.13"
+version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fca89247609239eeb6915e6991111866b92d7b31025e69302bbf430cc4d2c38"
+checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
@@ -235,7 +235,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "atoi",
- "base64 0.23.1",
+ "base64",
  "chrono",
  "comfy-table",
  "half",
@@ -505,12 +505,6 @@ dependencies = [
 
 [[package]]
 name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
-
-[[package]]
-name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -555,9 +549,9 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "blake3"
-version = "1.8.7"
+version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
 dependencies = [
  "arrayvec",
  "cc",
@@ -577,11 +571,11 @@ dependencies = [
 
 [[package]]
 name = "bollard"
-version = "0.21.1"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbe8358268799ebb3e4df23cb9d47f4c72bbc4f5247e2fa6a1bf7b6c0baea220"
+checksum = "15e55379e4474f36e3dae9b8521923f1ccdb14c54c473d373d8232bff36b4e55"
 dependencies = [
- "base64 0.22.1",
+ "base64",
  "bollard-stubs",
  "bytes",
  "futures-core",
@@ -594,6 +588,7 @@ dependencies = [
  "hyper-util",
  "hyperlocal",
  "log",
+ "percent-encoding",
  "pin-project-lite",
  "serde",
  "serde_derive",
@@ -604,14 +599,13 @@ dependencies = [
  "tokio-util",
  "tower-service",
  "url",
- "winapi",
 ]
 
 [[package]]
 name = "bollard-stubs"
-version = "1.53.1-rc.29.3.1"
+version = "1.57.0-rc.29.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce412eb6f7096743011dc3cb5c674caeb24ced61d8c498fe07cf7998a4fea889"
+checksum = "4edd6528266409ad65492caf727ef923b58159296bbae0d95907a978d418b102"
 dependencies = [
  "serde",
  "serde_json",
@@ -915,9 +909,12 @@ dependencies = [
 
 [[package]]
 name = "constant_time_eq"
-version = "0.4.2"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "core-foundation"
@@ -1502,7 +1499,7 @@ dependencies = [
  "arrow",
  "arrow-buffer",
  "arrow-select",
- "base64 0.23.1",
+ "base64",
  "chrono",
  "chrono-tz",
  "datafusion-common",
@@ -2204,9 +2201,9 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "h2"
-version = "0.4.20"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2328,9 +2325,9 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "http"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
 dependencies = [
  "bytes",
  "itoa",
@@ -2388,9 +2385,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.12.0"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
+checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2443,7 +2440,7 @@ version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "futures-channel",
  "futures-util",
@@ -3065,8 +3062,8 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "nautilus-analysis"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3079,8 +3076,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-backtest"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3111,8 +3108,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-common"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3136,7 +3133,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "strum",
- "sysinfo 0.40.4",
+ "sysinfo 0.40.5",
  "thiserror 2.0.21",
  "tokio",
  "toml",
@@ -3147,8 +3144,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-core"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3170,8 +3167,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-cryptography"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "log",
  "rustls",
@@ -3180,8 +3177,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-data"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3203,8 +3200,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-databento"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3235,8 +3232,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-execution"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3261,8 +3258,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-indicators"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "anyhow",
  "arraydeque",
@@ -3273,14 +3270,14 @@ dependencies = [
 
 [[package]]
 name = "nautilus-infrastructure"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
  "async-stream",
  "async-trait",
- "base64 0.23.1",
+ "base64",
  "bytes",
  "derive_builder",
  "futures",
@@ -3303,8 +3300,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-interactive-brokers"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3337,8 +3334,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-live"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3371,8 +3368,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-macros"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3381,8 +3378,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-model"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3413,13 +3410,13 @@ dependencies = [
 
 [[package]]
 name = "nautilus-network"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
  "aws-lc-rs",
- "base64 0.23.1",
+ "base64",
  "bon",
  "bytes",
  "dashmap",
@@ -3460,8 +3457,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-okx"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3469,7 +3466,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "aws-lc-rs",
- "base64 0.23.1",
+ "base64",
  "bon",
  "dashmap",
  "derive_builder",
@@ -3499,8 +3496,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-persistence"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3529,8 +3526,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-portfolio"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3548,8 +3545,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-risk"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "bon",
@@ -3568,8 +3565,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-serialization"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "anyhow",
  "arrow",
@@ -3587,8 +3584,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-system"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3608,14 +3605,14 @@ dependencies = [
  "parking_lot 0.13.0",
  "serde",
  "serde_json",
- "sysinfo 0.40.4",
+ "sysinfo 0.40.5",
  "ustr",
 ]
 
 [[package]]
 name = "nautilus-testkit"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3638,8 +3635,8 @@ dependencies = [
 
 [[package]]
 name = "nautilus-trading"
-version = "0.69.0"
-source = "git+https://github.com/nautechsystems/nautilus_trader?rev=067cfa2022336651a674e0d28a08ab4dd6e64cc6#067cfa2022336651a674e0d28a08ab4dd6e64cc6"
+version = "0.70.0"
+source = "git+https://github.com/nautechsystems/nautilus_trader?rev=c09af0cc46a627ebab1f16725307c98640ce32c9#c09af0cc46a627ebab1f16725307c98640ce32c9"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3917,7 +3914,7 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "arrow-select",
- "base64 0.23.1",
+ "base64",
  "brotli",
  "bytes",
  "chrono",
@@ -4507,7 +4504,7 @@ version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "futures-core",
  "futures-util",
@@ -4577,18 +4574,18 @@ dependencies = [
 
 [[package]]
 name = "rstest"
-version = "0.29.0"
+version = "0.29.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1493d41b35c0ca33433425bd25fc76f9595f2d6031727bc54a86317d73974f05"
+checksum = "ddccc32d6bd1be19116efd2c550447d9bfc8f1751afa298ca10b97cf843dbcc7"
 dependencies = [
  "rstest_macros",
 ]
 
 [[package]]
 name = "rstest_macros"
-version = "0.29.0"
+version = "0.29.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05c7b2f315394a42e73034681345115eaa5ee454617c3f7bf802dab2a5c02f6c"
+checksum = "25018259fbc1cbcb0d01b5b3bc2296c1bbe2e20d0e72efe81dde11e860b7e3b4"
 dependencies = [
  "cfg-if",
  "glob",
@@ -5019,7 +5016,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a4c1d672d3e2a594a681273179516d8c93c9e29844c49791acb06866d2b71bc"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "bytes",
  "fastrand",
  "futures-core",
@@ -5157,9 +5154,9 @@ dependencies = [
 
 [[package]]
 name = "sysinfo"
-version = "0.40.4"
+version = "0.40.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e80749408e2d8bec0ffa303012cf4e1b3b355f4a09087b4fdf7473680f6a2de"
+checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
 dependencies = [
  "libc",
  "memchr",
@@ -5407,9 +5404,9 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "1.2.2+spec-1.1.0"
+version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5426cb1b964690d913f6c5c1a1ae0b42f428ec506bb4d452876d7a209c9bca3b"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap",
  "serde_core",
@@ -5443,9 +5440,9 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.1.6+spec-1.1.0"
+version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6769c452d71ba30696c6b37770c439a9cc9110f47f7d5cdbeda79840ef5ea31"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]

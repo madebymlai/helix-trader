@@ -532,6 +532,7 @@ fn fill_slices(
 /// Runs `node` into `dir`, and fails the test unless it ends within a minute, as `NodeFill` sets no
 /// deadline of its own.
 fn run(node: NodeFill, dir: &Path) -> anyhow::Result<()> {
+    let _turn = helix_trader::live::node::turn();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

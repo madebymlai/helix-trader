@@ -61,7 +61,7 @@ const DAY: SignedDuration = SignedDuration::from_hours(24);
 
 /// The book format the adapter's data client streams and serves (`venues::book_format`).
 ///
-/// Deltas come from an L3_MBO book, with orders at Level 3 by id. The book type a subscription
+/// Deltas come from an `L3_MBO` book, with orders at Level 3 by id. The book type a subscription
 /// names does not matter (`subscribe_book_deltas`, `crates/lse/src/data.rs:601-605`, reads none;
 /// `request_book_deltas`, `:781`). Depth snapshots are ten levels a side, Level 2, the only depth
 /// the client serves. Any other depth fails, naming it (`subscribe_book_depth`, `:556-566`;
@@ -400,6 +400,7 @@ mod tests {
             let peer = databento.expect("Databento asked for a definition");
             DatabentoHistory::with_base_url(&format!("db-{}", "0".repeat(29)), peer.url())
         };
+        let _turn = crate::live::node::turn();
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -27,7 +27,7 @@ use lse::{
         GOLD_FUTURES, MockExchangeStream, MockLse, MockLseSocket, NASDAQ_API_KEY,
         NASDAQ_NVDA_L1_DOCUMENTED, NASDAQ_NVDA_L2_DOCUMENTED, NASDAQ_NVDA_L3_DOCUMENTED, NVDA,
         NVDA_BOOK, NVDA_ORDERS, PAIRS_ESZ6, PAIRS_GCZ6, Reply, aapl_call, data_ws_answer,
-        dbn_frames, esz26, frames, gcz26, gold_futures, held, nvda, sent,
+        dbn_frames, esz26, frames, gcz26, gold_futures, held, node_turn, nvda, sent,
     },
 };
 use nautilus_common::{
@@ -83,6 +83,7 @@ async fn the_data_tester_receives_lse_s_quotes_and_ends_their_subscription_on_st
         .base_url_ws_data(socket.url().to_string())
         .stream_ids(vec![gold])
         .build();
+    let _turn = node_turn().await;
     let mut node = LiveNodeBuilder::from_config(config)
         .unwrap()
         .with_name("LSE-TESTER")
@@ -191,6 +192,7 @@ async fn the_data_tester_receives_an_option_s_trades_from_its_chain_and_ends_it_
         .base_url_ws_data(socket.url().to_string())
         .stream_ids(vec![call])
         .build();
+    let _turn = node_turn().await;
     let mut node = LiveNodeBuilder::from_config(config)
         .unwrap()
         .with_name("LSE-TESTER")
@@ -440,6 +442,7 @@ async fn an_actor_receives_lse_s_book_deltas_and_depth_of_a_contract(
         save_state: false,
         ..Default::default()
     };
+    let _turn = node_turn().await;
     let mut node = LiveNodeBuilder::from_config(config)
         .unwrap()
         .with_name("LSE-BOOK-HISTORY")
@@ -541,6 +544,7 @@ async fn the_data_tester_receives_an_instrument_s_quotes_and_trades_from_lse(
         .can_unsubscribe(true)
         .build()
         .unwrap();
+    let _turn = node_turn().await;
     let mut node = tester_node(definition, config(&lse, &stream), dir.path(), tester);
     let quotes: Rc<RefCell<Vec<QuoteTick>>> = Rc::default();
     let trades: Rc<RefCell<Vec<TradeTick>>> = Rc::default();
@@ -691,6 +695,7 @@ async fn the_data_tester_receives_a_contract_s_book_depth_from_lse(
         .can_unsubscribe(true)
         .build()
         .unwrap();
+    let _turn = node_turn().await;
     let mut node = tester_node(
         streamed.definition(),
         streamed.config(&lse, Some(&stream)),
@@ -754,6 +759,7 @@ async fn the_data_tester_receives_a_contract_s_book_deltas_from_lse(#[case] stre
         .can_unsubscribe(true)
         .build()
         .unwrap();
+    let _turn = node_turn().await;
     let mut node = tester_node(
         streamed.definition(),
         streamed.config(&lse, Some(&stream)),

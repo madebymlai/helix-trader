@@ -461,6 +461,8 @@ fn run_answering(
     failure: Option<&'static str>,
     limits: StreamLimits,
 ) -> Ran {
+    // Before the clock is read: the expiries are seconds away
+    let _turn = helix_trader::live::node::turn();
     let now = get_atomic_clock_realtime().get_time_ns();
     let front = UnixNanos::from(now.as_u64() + 3_000_000_000);
     let next = UnixNanos::from(front.as_u64() + DAY_NS);
