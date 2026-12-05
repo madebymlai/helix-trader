@@ -26,6 +26,7 @@ Released on TBD (UTC).
 
 ### Documentation Updates
 
+- Changed the root README workflow snippet to fit within GitHub's code block width without horizontal scrolling
 - Changed the README banner to the emerald and cyan helix, keeping the previous one as `docs/assets/banner-backup.svg`
 - Changed LSE's documentation snapshot to LSE's docs of 5 December 2026 and documented the free plan's ten-year history window
 - Renamed `docs/documenting-code.md` to `docs/documentation.md` and added README writing and maintenance rules
