@@ -1,6 +1,6 @@
 //! Tests a strategy that declares book deltas as a tick series and custom data as a custom series,
 //! beside IC's gold quotes (`common::ic`). The run replays CME gold's deltas and `Imbalance`s
-//! (`common::glbx`) from the catalog to the probe's handlers, in time order with the quotes. It
+//! (`common::xcec`) from the catalog to the probe's handlers, in time order with the quotes. It
 //! replays nothing else the catalog stores. A strategy handing each imbalance to a feature of its
 //! last value (`LastValue`) reads it there. A model strategy's dataset run hands a feature both
 //! through its data hooks.
@@ -34,7 +34,7 @@ use nautilus_trading::{
 };
 use rstest::rstest;
 
-use crate::common::{dataset, features::tables, glbx, ic};
+use crate::common::{dataset, features::tables, ic, xcec};
 
 #[derive(Debug, Clone, PartialEq)]
 enum Got {
@@ -62,10 +62,10 @@ nautilus_strategy!(Probe);
 
 impl DataActor for Probe {
     fn on_start(&mut self) -> anyhow::Result<()> {
-        let gold = InstrumentId::from(glbx::INSTRUMENT_ID);
+        let gold = InstrumentId::from(xcec::INSTRUMENT_ID);
         self.subscribe_quotes(InstrumentId::from(ic::INSTRUMENT_ID), None, None);
         self.subscribe_book_deltas(gold, BookType::L3_MBO, None, None, false, None);
-        self.subscribe_data(glbx::imbalance_type(), None, None);
+        self.subscribe_data(xcec::imbalance_type(), None, None);
         Ok(())
     }
 
@@ -84,7 +84,7 @@ impl DataActor for Probe {
         let imbalance = data
             .data
             .as_any()
-            .downcast_ref::<glbx::Imbalance>()
+            .downcast_ref::<xcec::Imbalance>()
             .expect("an imbalance");
         let got = Got::Imbalance(imbalance.value, imbalance.ts_init);
         self.got.borrow_mut().push(got);
@@ -104,7 +104,7 @@ nautilus_strategy!(Reader);
 impl DataActor for Reader {
     fn on_start(&mut self) -> anyhow::Result<()> {
         Rc::clone(&self.features).register(self);
-        self.subscribe_data(glbx::imbalance_type(), None, None);
+        self.subscribe_data(xcec::imbalance_type(), None, None);
         Ok(())
     }
 
@@ -117,9 +117,9 @@ impl DataActor for Reader {
 
 fn catalog() -> tempfile::TempDir {
     let dir = ic::catalog();
-    glbx::store(dir.path());
-    glbx::store_deltas(dir.path());
-    glbx::store_imbalances(dir.path());
+    xcec::store(dir.path());
+    xcec::store_deltas(dir.path());
+    xcec::store_imbalances(dir.path());
     dir
 }
 
@@ -151,7 +151,7 @@ fn tick(data: NautilusDataType, instrument_id: &str) -> TickSeries {
 }
 
 fn imbalances() -> CustomSeries {
-    CustomSeries::new(glbx::IMBALANCE, glbx::INSTRUMENT_ID.to_string(), None).unwrap()
+    CustomSeries::new(xcec::IMBALANCE, xcec::INSTRUMENT_ID.to_string(), None).unwrap()
 }
 
 fn at(time: &str) -> UnixNanos {
@@ -173,7 +173,7 @@ fn declared_deltas_and_custom_data_of_the_run_reach_the_handlers_in_time_order()
         &catalog,
         vec![
             tick(NautilusDataType::QuoteTick, ic::INSTRUMENT_ID),
-            tick(NautilusDataType::OrderBookDelta, glbx::INSTRUMENT_ID),
+            tick(NautilusDataType::OrderBookDelta, xcec::INSTRUMENT_ID),
         ],
         vec![imbalances()],
     );
@@ -213,7 +213,7 @@ fn deltas_and_custom_data_the_strategy_does_not_declare_are_not_replayed() {
 #[rstest]
 fn a_feature_of_the_last_imbalance_reads_each_replayed_imbalance() {
     let catalog = catalog();
-    let features = glbx::last_imbalance(&imbalances());
+    let features = xcec::last_imbalance(&imbalances());
     let read = Rc::new(RefCell::new(Vec::new()));
     let reader = Reader {
         core: StrategyCore::new(StrategyConfig {
@@ -279,7 +279,7 @@ impl CustomHandler for Arrivals {
         let imbalance = data
             .data
             .as_any()
-            .downcast_ref::<glbx::Imbalance>()
+            .downcast_ref::<xcec::Imbalance>()
             .ok_or_else(|| anyhow::anyhow!("{} is no imbalance", data.data_type))?;
         let got = Got::Imbalance(imbalance.value, imbalance.ts_init);
         ARRIVED.with_borrow_mut(|arrived| arrived.push(got));

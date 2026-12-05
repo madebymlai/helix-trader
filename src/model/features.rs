@@ -36,7 +36,7 @@
 //! A feature of the latest point of a custom series is a `LastValue`, declared from its table as any
 //! other feature: its value is a read (`ReadCustom`) of the latest point its custom handler got.
 //!
-//! A feature on a futures root (`GC.GLBX`, see `rolls`) reads the contract standing for the root.
+//! A feature on a futures root (`GC.XCEC`, see `rolls`) reads the contract standing for the root.
 //! `register` sets that contract from the clock (`rolls::front`). The contract's data is matched to
 //! the feature, including custom data keyed by its id (`CustomSeries::on`). `roll` moves the root's
 //! features to the post contract and resets them (`Indicator::reset`). So their windows never mix

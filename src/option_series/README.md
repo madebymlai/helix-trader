@@ -8,16 +8,16 @@ This module is venue-agnostic; contract naming and capabilities come from `OPTIO
 
 In `[data].series`, `option_underlying` replaces `instrument_id` so the entry is treated strictly as an option series:
 
-- **Futures root** (listed in the roll calendar, e.g., `GC.GLBX`): Tracks options whose underlying is any dated contract of that root.
+- **Futures root** (listed in the roll calendar, e.g., `GC.XCEC`): Tracks options whose underlying is any dated contract of that root.
 - **Direct underlying** (e.g., `SPX.OPRA` or `SPXW.OPRA`): Tracks options directly on that underlying.
 
 An option's underlying is the value written by Nautilus' Databento decoder. On OPRA, Databento sets the underlying to the option root itself, so `SPX.OPRA` (monthlies) and `SPXW.OPRA` (weeklies) are separate series; listing product `SPXW` under `SPX.OPRA` is rejected (verified on captured definitions in [`tests.rs`](tests.rs)).
 
-Config validation rejects entries with empty or duplicate `products`, missing or zero `expiries`, invalid keys, unsupported venues, or data kinds other than `trades` (both `GLBX` and `OPRA` serve option trades only; see [LSE](../venues/lse/README.md)).
+Config validation rejects entries with empty or duplicate `products`, missing or zero `expiries`, invalid keys, unsupported venues, or data kinds other than `trades` (both the CME Group venues and `OPRA` serve option trades only; see [LSE](../venues/lse/README.md)).
 
 Products must be listed explicitly because Databento parent symbology queries one product at a time (e.g., `OG.OPT`) rather than all products on an underlying:
 
-- **`GLBX`**: Product code precedes the month code and two-digit year (`OG1F27 C3700` -> `OG1`).
+- **CME Group venues** (`XCME`, `XCBT`, `XNYM`, `XCEC`): Product code precedes the month code and two-digit year (`OG1F27 C3700` -> `OG1`).
 - **`OPRA`**: Product is the OCC root in the first six characters (`SPXW  261218C06000000` -> `SPXW`).
 
 ## Contract set
@@ -61,7 +61,7 @@ When multiple definitions exist for the same contract, the contract counts from 
 `fill-catalog` populates option series in two phases (`venues::fill_history`):
 
 1. **Definitions**: Fetches each product's definitions from Databento first so contracts listed prior to the fill window count from their earliest definition regardless of fill order (see [Databento option definitions](../venues/databento/README.md#option-definitions)).
-2. **Trades**: Computes active contract and backing-future slices from the catalog (`DataRequirements::option_slices`) and fills each contract's trades over its active slices through the node fill (LSE for `GLBX` and `OPRA`, an empty stretch in growing windows; see [LSE fill windows](../venues/lse/README.md#fill-windows-and-quotas)).
+2. **Trades**: Computes active contract and backing-future slices from the catalog (`DataRequirements::option_slices`) and fills each contract's trades over its active slices through the node fill (LSE for the CME Group venues and `OPRA`, an empty stretch in growing windows; see [LSE fill windows](../venues/lse/README.md#fill-windows-and-quotas)).
 
 Products with no definitions or wrong underlyings fail before the node starts. Standard resume and quota rules apply ([Catalog](../catalog/README.md#fill-paths)), with three option-specific behaviors:
 
@@ -71,9 +71,9 @@ Products with no definitions or wrong underlyings fail before the node starts. S
 
 ## Live
 
-Live runs fetch option definitions from the venue's live definitions client (`venues::option_definitions`, IB for `GLBX` and `OPRA`; see [IB option series](../venues/ib/README.md#option-series)).
+Live runs fetch option definitions from the venue's live definitions client (`venues::option_definitions`, IB for the CME Group venues and `OPRA`; see [IB option series](../venues/ib/README.md#option-series)).
 
-At startup, a model strategy requests definitions (`Rotator::live`, `Rotator::request`). Once the response arrives (`ModelHandle::on_data_response`), Helix computes initial sets, runs catalog-first warmup for active contracts and backing futures, and subscribes to live trades on LSE (`GLBX` at CME Level 1; `OPRA` via underlying chains; see [LSE live](../venues/lse/README.md#option-series)). Decisions wait until warmup finishes.
+At startup, a model strategy requests definitions (`Rotator::live`, `Rotator::request`). Once the response arrives (`ModelHandle::on_data_response`), Helix computes initial sets, runs catalog-first warmup for active contracts and backing futures, and subscribes to live trades on LSE (CME Group venues at CME Level 1; `OPRA` via underlying chains; see [LSE live](../venues/lse/README.md#option-series)). Decisions wait until warmup finishes.
 
 ### Start failures
 
@@ -102,6 +102,6 @@ Two minor backtest-vs-live differences remain for newly listed intraday strikes 
 
 Live IB definitions and catalog Databento definitions must agree on ID, strike, right, expiry, underlying, and multiplier (pinned by `drift_ib_and_databento_define_an_option_alike`):
 
-- **`GLBX` options**: Exact match at the pinned Nautilus revision.
+- **CME Group options**: Exact match at the pinned Nautilus revision, IB's ID keyed under its exchange's MIC (`convert_exchange_to_mic_venue`) and Databento's under its definition's exchange (`use_exchange_as_venue`).
 - **`OPRA` equity options**: Match except expiry timestamp: IB uses session close (21:15 UTC for `AAPL`) while Databento uses last trade (21:00 UTC), shifting live rotation by 15 minutes during a zero-trade window.
 - **`OPRA` index options**: Incompatible: IB assigns `SPXW` options to `^SPX` while Databento assigns them to `SPXW` (see [IB option series](../venues/ib/README.md#option-series)).

@@ -2,7 +2,7 @@
 
 Interactive Brokers (IB) is the default provider for every venue without a dedicated row in the [routing table](../mod.rs), handling definitions, history, live data, and execution.
 
-IB also executes orders and supplies live contract definitions for `GLBX`, `XNAS` (mapped to IB's `NASDAQ`), and `OPRA`, while catalog definitions come from [Databento](../databento/README.md) and market history/live feeds come from [LSE](../lse/README.md). On a live node, IB's data client receives explicit venue routes for IB-data venues and IB's execution client acts as the default order route ([Live routing](../../live/README.md#startup-and-routing)).
+IB also executes orders and supplies live contract definitions for the CME Group venues (`XCME`, `XCBT`, `XNYM`, `XCEC`, mapped to IB's `CME`, `CBOT`, `NYMEX`, and `COMEX`), `XNAS` (mapped to IB's `NASDAQ`), and `OPRA`, while catalog definitions come from [Databento](../databento/README.md) and market history/live feeds come from [LSE](../lse/README.md). On a live node, IB's data client receives explicit venue routes for IB-data venues and IB's execution client acts as the default order route ([Live routing](../../live/README.md#startup-and-routing)).
 
 See [Catalog](../../catalog/README.md) for shared fill semantics and [Live](../../live/README.md) for node startup, Redis, and recovery.
 
@@ -44,7 +44,7 @@ Expired futures resolve via explicit contracts with `includeExpired`. Historical
 
 ## Instrument IDs
 
-IB's simplified instrument IDs use the exchange as venue. Configure explicit MIC mappings when aligning with external data sources: automatic exchange-to-MIC mapping gives CME Group exchanges their operating MICs (`XCME`, `XCBT`, `XNYM`, `XCEC`) rather than Databento's `GLBX`, and picks NYBOT's, EBS', and TASE's MIC in no set order ([Instrument identity](../../catalog/README.md#instrument-identity)).
+IB's simplified instrument IDs keep the venue of the ID a contract is loaded by. A contract IB's clients load otherwise, such as an option chain's or a fill's contract that was not loaded, takes its exchange's MIC (`convert_exchange_to_mic_venue`, set on history and both live clients): `COMEX` becomes `XCEC`, as Databento and LSE key CME Group contracts. Nautilus maps each CME Group exchange to one MIC (`exchange_to_mic_venue`) and each MIC back to its exchange (`VENUE_MEMBERS`). Other IB exchanges with a MIC take it too (`NYSE` becomes `XNYS`); one without keeps its name (`IDEALPRO`). See [Instrument identity](../../catalog/README.md#instrument-identity).
 
 ## Account and gateway
 
@@ -70,7 +70,7 @@ Gateway constraints:
 
 ### Orders
 
-IB accounts are netting. Nautilus' IB execution adapter rejects `reduce_only` and `post_only` flags, so trades on IB-executed venues (including `GLBX`, `XNAS`, and `OPRA`) omit both flags on bracket exits and time closes in both backtest and live (`strategy::orders`).
+IB accounts are netting. Nautilus' IB execution adapter rejects `reduce_only` and `post_only` flags, so trades on IB-executed venues (including the CME Group venues, `XNAS`, and `OPRA`) omit both flags on bracket exits and time closes in both backtest and live (`strategy::orders`).
 
 ### Equity
 
@@ -103,11 +103,11 @@ Live preflight validates subscriptions against [`ib::streams`](live.rs):
 
 ## Option series
 
-Live `GLBX` and `OPRA` option series fetch definitions from IB's data client (`venues::option_definitions`; requires an IB account). See [Option series live](../../option_series/README.md#live) for rotation and Databento parity.
+Live CME Group and `OPRA` option series fetch definitions from IB's data client (`venues::option_definitions`; requires an IB account). See [Option series live](../../option_series/README.md#live) for rotation and Databento parity.
 
-- **Requests**: `ib::option_definitions` ([`live.rs`](live.rs)) calls `request_instruments` with `build_options_chain` and `force_instrument_update` at startup and 15 minutes before each midnight UTC refresh. Futures roots query IB's continuous future (exchanges listed in `GLBX_EXCHANGES`; unknown products fail preflight) plus a second `build_futures_chain` request so backing dated futures are cached alongside options. `OPRA` underlyings query stocks on `SMART` (indexes are not supported).
+- **Requests**: `ib::option_definitions` ([`live.rs`](live.rs)) calls `request_instruments` with `build_options_chain` and `force_instrument_update` at startup and 15 minutes before each midnight UTC refresh. Futures roots query IB's continuous future on the exchange of the root's MIC (`possible_exchanges_for_venue`), dated futures that future, plus a second `build_futures_chain` request so backing dated futures are cached alongside options. `OPRA` underlyings query stocks on `SMART` (indexes are not supported).
 - **Chain window**: Starts at `35 * (expiries + 1)` days and doubles up to 366 days if fewer expiries return ([`rotator.rs`](../../option_series/rotator.rs)). An unlisted product triggers up to four expanding requests before startup fails.
-- **Venue mapping**: `ib::option_venues` maps each underlying's IB symbol to `GLBX` or `OPRA` via `symbol_to_mic_venue` so contract IDs match Databento format. Nautilus writes each loaded contract under the venue of the longest mapped prefix of its IB symbol (`symbol_mic_venue`), so series whose symbols only start alike each keep their own venue (`GC.GLBX` alongside `G.OPRA`). Preflight rejects one IB symbol on two venues (`GC.GLBX` alongside `GC.OPRA`), and an IB instrument whose longest matching series prefix is on another venue (`GCI.NYSE` alongside `GC.GLBX`).
+- **Venue mapping**: `ib::option_venues` maps each underlying's IB symbol to its series' venue via `symbol_to_mic_venue`, which Nautilus checks before the exchange, so contract IDs match Databento format: a CME Group series' MIC, the one its exchange converts to (`convert_exchange_to_mic_venue`), and `OPRA` for an `OPRA` series, as IB lists its options on `SMART`. Nautilus writes each loaded contract under the venue of the longest mapped prefix of its IB symbol (`symbol_mic_venue`), so series whose symbols only start alike each keep their own venue (`GC.XCEC` alongside `G.OPRA`). Preflight rejects one IB symbol on two venues (`GC.XCEC` alongside `GC.OPRA`), and an IB instrument whose longest matching series prefix is on another venue (`GCI.NYSE` alongside `G.OPRA`).
 
 ## Tests
 

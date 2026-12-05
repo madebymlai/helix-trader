@@ -174,7 +174,7 @@ pub const PAIRS_CME_OPTIONS_OGF7_P3500: &str =
 pub const OGF27_P3500_TRADES: &[u8] =
     include_bytes!("../test_data/export_ogf7_p3500_trades.parquet");
 /// The option of `PAIRS_CME_OPTIONS_OGF7_P3500`, as Nautilus' Databento decoder writes its id.
-pub const OGF27_P3500: &str = "OGF27 P3500.GLBX";
+pub const OGF27_P3500: &str = "OGF27 P3500.XCEC";
 /// The expiry of `OGF27_P3500`, as LSE and Databento give it.
 pub const OGF27_EXPIRY: &str = "2026-12-28T18:30:00Z";
 
@@ -206,10 +206,10 @@ pub const OG3Z26_C3700_TRADES: &[u8] =
     include_bytes!("../test_data/export_og3z6_c3700_trades.parquet");
 /// The options of `OG3Z26_C3700_TRADES` and of its put, as Nautilus' Databento decoder writes
 /// their ids.
-pub const OG3Z26_C3700: &str = "OG3Z26 C3700.GLBX";
-pub const OG3Z26_P3700: &str = "OG3Z26 P3700.GLBX";
+pub const OG3Z26_C3700: &str = "OG3Z26 C3700.XCEC";
+pub const OG3Z26_P3700: &str = "OG3Z26 P3700.XCEC";
 
-/// The pair id LSE gives GCZ6 of 2026, `GCZ26.GLBX`.
+/// The pair id LSE gives GCZ6 of 2026, `GCZ26.XCEC`.
 pub const GCZ26_PAIR_ID: u64 = 4_000_000_002;
 /// The trades and quotes of GCZ6 of 2026 by pair id.
 pub const GCZ26_TRADES: &[u8] = include_bytes!("../test_data/export_gcz6_trades.parquet");
@@ -225,7 +225,7 @@ pub const LEVEL_REQUIRED_ORDERS: &str =
     include_str!("../test_data/refusal_level_required_orders.json");
 
 /// The CME contract of `GCZ26_TRADES`.
-pub const GCZ26: &str = "GCZ26.GLBX";
+pub const GCZ26: &str = "GCZ26.XCEC";
 
 /// AAPL's 355 call of 20 November 2026 (`AAPL 261120C00355000` in `us_options`): trades, and
 /// 1-minute candles from 14:30 to 14:33. There is none at 14:34, for want of a trade.
@@ -364,7 +364,7 @@ pub fn gold_spot() -> InstrumentAny {
     )
 }
 
-/// GCZ6 of 2026 as Databento defines it, `GCZ26.GLBX`, as Nautilus' Databento client wrote it
+/// GCZ6 of 2026 as Databento defines it, `GCZ26.XCEC`, as Nautilus' Databento client wrote it
 /// into a catalog.
 #[must_use]
 pub fn gcz26() -> InstrumentAny {
@@ -425,7 +425,7 @@ pub fn ogf27_p3500() -> InstrumentAny {
     )
 }
 
-/// ESZ6 of 2026, `ESZ26.GLBX`, the contract of `CME_ESZ6_DOCUMENTED`.
+/// ESZ6 of 2026, `ESZ26.XCME`, the contract of `CME_ESZ6_DOCUMENTED`.
 ///
 /// It was listed on 17 September 2021 as `PAIRS_ESZ6` lists it. Trading ends on the third Friday
 /// of December 2026 at 09:30 New York.

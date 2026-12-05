@@ -15,7 +15,7 @@ use nautilus_model::{
 
 use crate::{
     common::{
-        consts::{LSEDGE_VENUE, LseExchange, OPRA_VENUE},
+        consts::{CmeGroupVenue, LSEDGE_VENUE, LseExchange, OPRA_VENUE},
         symbol::LseSymbol,
     },
     http::{query::CandleWidth, rows::RowSource},
@@ -28,7 +28,7 @@ use crate::{
 /// for bars.
 ///
 /// It runs the checks a request runs before LSE is asked:
-/// - Quotes, trades, book depths and book deltas of an `LSEDGE`, `GLBX`, `XNAS` or `OPRA`
+/// - Quotes, trades, book depths and book deltas of an `LSEDGE`, CME Group, `XNAS` or `OPRA`
 ///   instrument. The exception is the trades of an `LSEDGE` index, whose ticks are quotes.
 /// - Bars of an `LSEDGE` series or `OPRA` contract, built from LSE's candles (`CandleWidth::of`).
 ///
@@ -57,8 +57,9 @@ pub fn serves(series: &(NautilusDataType, String)) -> anyhow::Result<()> {
     let venue = id.venue;
     anyhow::ensure!(
         venue == *LSEDGE_VENUE || venue == *OPRA_VENUE || LseExchange::of_venue(venue).is_some(),
-        "LSE serves nothing of {id}: {venue} is none of its venues, {LSEDGE}, GLBX, XNAS and \
+        "LSE serves nothing of {id}: {venue} is none of its venues, {LSEDGE}, {}, XNAS and \
          OPRA",
+        CmeGroupVenue::named(),
         LSEDGE = *LSEDGE_VENUE
     );
 
@@ -194,7 +195,7 @@ mod tests {
     #[rstest]
     #[case::of_an_lsedge_series("GOLD-FUTURES.LSEDGE")]
     #[case::of_an_lsedge_index("SPX-INDICES.LSEDGE")]
-    #[case::of_a_cme_globex_contract("GCZ26.GLBX")]
+    #[case::of_a_cme_globex_contract("GCZ26.XCEC")]
     #[case::of_a_nasdaq_stock("NVDA.XNAS")]
     #[case::of_an_option_contract("AAPL  261120C00355000.OPRA")]
     fn other_data_of_an_instrument_is_refused_naming_the_data_and_the_series(

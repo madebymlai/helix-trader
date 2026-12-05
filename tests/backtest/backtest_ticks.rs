@@ -1,7 +1,7 @@
 //! Tests a strategy that declares tick series and no bar types.
 //!
 //! The run replays exactly the declared series: IC's gold quotes (`common::ic`) and CME gold's
-//! trades and book depth (`common::glbx`). It replays nothing else the catalog stores, which spans
+//! trades and book depth (`common::xcec`). It replays nothing else the catalog stores, which spans
 //! 08:00 to 12:00. The run covers `[09:00, 12:00]`.
 
 use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
@@ -20,7 +20,7 @@ use nautilus_trading::{
 };
 use rstest::rstest;
 
-use crate::common::{glbx, ic};
+use crate::common::{ic, xcec};
 
 type Got = (NautilusDataType, InstrumentId, UnixNanos);
 
@@ -34,7 +34,7 @@ nautilus_strategy!(TickProbe);
 
 impl DataActor for TickProbe {
     fn on_start(&mut self) -> anyhow::Result<()> {
-        for id in [ic::INSTRUMENT_ID, glbx::INSTRUMENT_ID].map(InstrumentId::from) {
+        for id in [ic::INSTRUMENT_ID, xcec::INSTRUMENT_ID].map(InstrumentId::from) {
             self.subscribe_quotes(id, None, None);
             self.subscribe_trades(id, None, None);
             self.subscribe_book_depth(
@@ -82,8 +82,8 @@ impl DataActor for TickProbe {
 
 fn catalog() -> tempfile::TempDir {
     let dir = ic::catalog();
-    glbx::store(dir.path());
-    glbx::store_trades(dir.path());
+    xcec::store(dir.path());
+    xcec::store_trades(dir.path());
     dir
 }
 
@@ -134,8 +134,8 @@ fn a_strategy_declaring_ticks_and_no_bar_types_gets_the_declared_ticks_of_the_ru
         &catalog,
         vec![
             tick(NautilusDataType::QuoteTick, ic::INSTRUMENT_ID),
-            tick(NautilusDataType::TradeTick, glbx::INSTRUMENT_ID),
-            tick(NautilusDataType::OrderBookDepth, glbx::INSTRUMENT_ID),
+            tick(NautilusDataType::TradeTick, xcec::INSTRUMENT_ID),
+            tick(NautilusDataType::OrderBookDepth, xcec::INSTRUMENT_ID),
         ],
     );
 
@@ -147,11 +147,11 @@ fn a_strategy_declaring_ticks_and_no_bar_types_gets_the_declared_ticks_of_the_ru
 
     // Not the trade of 08:45 or the snapshot of 08:30
     assert_eq!(
-        times(&got, &NautilusDataType::TradeTick, glbx::INSTRUMENT_ID),
+        times(&got, &NautilusDataType::TradeTick, xcec::INSTRUMENT_ID),
         [at("09:10:00"), at("11:50:00")]
     );
     assert_eq!(
-        times(&got, &NautilusDataType::OrderBookDepth, glbx::INSTRUMENT_ID),
+        times(&got, &NautilusDataType::OrderBookDepth, xcec::INSTRUMENT_ID),
         [at("09:00:30"), at("10:15:00"), at("11:45:00")]
     );
 
@@ -166,16 +166,16 @@ fn a_series_the_catalog_stores_but_the_strategy_does_not_declare_is_not_replayed
         &catalog,
         vec![
             tick(NautilusDataType::QuoteTick, ic::INSTRUMENT_ID),
-            tick(NautilusDataType::TradeTick, glbx::INSTRUMENT_ID),
+            tick(NautilusDataType::TradeTick, xcec::INSTRUMENT_ID),
         ],
     );
 
     assert_eq!(
-        times(&got, &NautilusDataType::OrderBookDepth, glbx::INSTRUMENT_ID),
+        times(&got, &NautilusDataType::OrderBookDepth, xcec::INSTRUMENT_ID),
         Vec::<UnixNanos>::new()
     );
     assert_eq!(
-        times(&got, &NautilusDataType::TradeTick, glbx::INSTRUMENT_ID),
+        times(&got, &NautilusDataType::TradeTick, xcec::INSTRUMENT_ID),
         [at("09:10:00"), at("11:50:00")]
     );
     assert_eq!(got.len(), 360 + 2);

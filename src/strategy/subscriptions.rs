@@ -16,7 +16,7 @@
 //! Nautilus keeps one subscription per bar type and actor (`DataActorCore::subscribe_bars`). A bar
 //! type given twice is therefore subscribed once, including the target's ATR bar type
 //! (`TargetSetter::atr_bar_type`). Bars are subscribed per venue: Nautilus routes a list of bar
-//! types to the client of their one venue. Bars on a futures root (`GC.GLBX`) in a backtest are
+//! types to the client of their one venue. Bars on a futures root (`GC.XCEC`) in a backtest are
 //! Nautilus' continuous bars (`rolls::ContinuousBars`). Each bar type gets one subscription, with
 //! the root's `continuous_future_*` params, which Nautilus takes per bar type.
 //!
@@ -54,10 +54,10 @@
 //! - A series of a type with no row, or a row with no live data source, names no client live
 //!   either, and a live start refuses it (`venues::streams_custom`).
 //!
-//! A custom series on a root (`GC.GLBX`) is read on the contract standing for it, keyed by the
+//! A custom series on a root (`GC.XCEC`) is read on the contract standing for it, keyed by the
 //! contract's id. It moves at each roll as the root's tick series do, except for a data type
 //! another series still reads at the roll. Any other custom series, including a contract's
-//! (`GCZ26.GLBX`), stands for itself. A strategy's `on_data` gets its rows but subscribes to none
+//! (`GCZ26.XCEC`), stands for itself. A strategy's `on_data` gets its rows but subscribes to none
 //! itself.
 
 use std::{collections::BTreeMap, fmt::Debug};
@@ -548,7 +548,7 @@ mod tests {
         let (mut probe, clock, commands) = registered(at(start));
         subscriptions.start(&mut probe, at(start));
         let mut time = at(start);
-        while let Some(roll) = Transition::after(id("GC.GLBX"), time)
+        while let Some(roll) = Transition::after(id("GC.XCEC"), time)
             && roll.time <= at(end)
         {
             let alert = roll.time - SignedDuration::from_nanos(1);
@@ -566,8 +566,8 @@ mod tests {
         use NautilusDataType as D;
 
         let sent = rolled_beside(
-            ticks(&[(D::TradeTick, "GC.GLBX")]),
-            &[(D::TradeTick, id("GCZ26.GLBX"))],
+            ticks(&[(D::TradeTick, "GC.XCEC")]),
+            &[(D::TradeTick, id("GCZ26.XCEC"))],
             "2026-11-20T00:00:00Z",
             "2026-11-27T00:00:00Z",
         );
@@ -575,8 +575,8 @@ mod tests {
         assert_eq!(
             sent,
             [
-                Sent::Subscribe(D::TradeTick, id("GCZ26.GLBX")),
-                Sent::Subscribe(D::TradeTick, id("GCG27.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("GCZ26.XCEC")),
+                Sent::Subscribe(D::TradeTick, id("GCG27.XCEC")),
             ]
         );
     }
@@ -587,7 +587,7 @@ mod tests {
 
         let sent = rolled(
             ticks(&[
-                (D::TradeTick, "GCZ26.GLBX"),
+                (D::TradeTick, "GCZ26.XCEC"),
                 (D::QuoteTick, "XAUUSD.ICMARKETS"),
             ]),
             "2026-08-10T14:30:00Z",
@@ -597,7 +597,7 @@ mod tests {
         assert_eq!(
             sent,
             [
-                Sent::Subscribe(D::TradeTick, id("GCZ26.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("GCZ26.XCEC")),
                 Sent::Subscribe(D::QuoteTick, id("XAUUSD.ICMARKETS")),
             ]
         );
@@ -612,9 +612,9 @@ mod tests {
 
         let sent = rolled(
             ticks(&[
-                (D::TradeTick, "GC.GLBX"),
-                (D::OrderBookDepth, "GC.GLBX"),
-                (D::TradeTick, "GCZ26.GLBX"),
+                (D::TradeTick, "GC.XCEC"),
+                (D::OrderBookDepth, "GC.XCEC"),
+                (D::TradeTick, "GCZ26.XCEC"),
             ]),
             "2026-08-10T14:30:00Z",
             "2026-12-01T00:00:00Z",
@@ -623,11 +623,11 @@ mod tests {
         assert_eq!(
             sent,
             [
-                Sent::Subscribe(D::TradeTick, id("GCZ26.GLBX")),
-                Sent::Subscribe(D::OrderBookDepth, id("GCZ26.GLBX")),
-                Sent::Unsubscribe(D::OrderBookDepth, id("GCZ26.GLBX")),
-                Sent::Subscribe(D::TradeTick, id("GCG27.GLBX")),
-                Sent::Subscribe(D::OrderBookDepth, id("GCG27.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("GCZ26.XCEC")),
+                Sent::Subscribe(D::OrderBookDepth, id("GCZ26.XCEC")),
+                Sent::Unsubscribe(D::OrderBookDepth, id("GCZ26.XCEC")),
+                Sent::Subscribe(D::TradeTick, id("GCG27.XCEC")),
+                Sent::Subscribe(D::OrderBookDepth, id("GCG27.XCEC")),
             ]
         );
     }
@@ -709,7 +709,7 @@ mod tests {
         let subscriptions = Subscriptions::new(
             vec![],
             vec![],
-            vec![lse_yields("US10Y"), imbalances("GCZ26.GLBX")],
+            vec![lse_yields("US10Y"), imbalances("GCZ26.XCEC")],
         )
         .live();
         let (mut probe, _, commands) = registered(at("2026-08-10T14:30:00Z"));
@@ -723,15 +723,15 @@ mod tests {
                 Some(ClientId::from("LSE"))
             )]
         );
-        assert_eq!(imbalance_subscribers("GCZ26.GLBX"), 1);
+        assert_eq!(imbalance_subscribers("GCZ26.XCEC"), 1);
     }
 
     #[rstest]
     fn a_live_roll_moves_a_roots_custom_series_naming_the_same_client() {
-        let subscriptions = Subscriptions::new(vec![], vec![], vec![lse_yields("GC.GLBX")]).live();
+        let subscriptions = Subscriptions::new(vec![], vec![], vec![lse_yields("GC.XCEC")]).live();
         let start = at("2026-08-10T14:30:00Z");
         let (mut probe, clock, commands) = registered(start);
-        let roll = Transition::after(id("GC.GLBX"), start).unwrap();
+        let roll = Transition::after(id("GC.XCEC"), start).unwrap();
 
         subscriptions.start(&mut probe, start);
         let alert = roll.time - SignedDuration::from_nanos(1);
@@ -742,9 +742,9 @@ mod tests {
         assert_eq!(
             custom_sent(&commands),
             [
-                SentCustom::Subscribe(lse_yields_type("GCZ26.GLBX"), lse),
-                SentCustom::Unsubscribe(lse_yields_type("GCZ26.GLBX"), lse),
-                SentCustom::Subscribe(lse_yields_type("GCG27.GLBX"), lse),
+                SentCustom::Subscribe(lse_yields_type("GCZ26.XCEC"), lse),
+                SentCustom::Unsubscribe(lse_yields_type("GCZ26.XCEC"), lse),
+                SentCustom::Subscribe(lse_yields_type("GCG27.XCEC"), lse),
             ]
         );
     }
@@ -760,7 +760,7 @@ mod tests {
         let subscriptions = Subscriptions::new(vec![], vec![], custom);
         let start = at("2026-08-10T14:30:00Z");
         let (mut probe, clock, commands) = registered(start);
-        let roll = Transition::after(id("GC.GLBX"), start).unwrap();
+        let roll = Transition::after(id("GC.XCEC"), start).unwrap();
         let counts = || {
             identifiers
                 .iter()
@@ -781,20 +781,20 @@ mod tests {
     /// roll into GCG27. No subscription names a client either time.
     #[rstest]
     #[case::of_a_root_moved_at_its_roll(
-        vec![imbalances("GC.GLBX")],
-        &["GC.GLBX", "GCZ26.GLBX", "GCG27.GLBX"],
+        vec![imbalances("GC.XCEC")],
+        &["GC.XCEC", "GCZ26.XCEC", "GCG27.XCEC"],
         vec![0, 1, 0],
         vec![0, 0, 1]
     )]
     #[case::kept_while_another_reads_it_on_the_pre_contract(
-        vec![imbalances("GC.GLBX"), imbalances("GCZ26.GLBX")],
-        &["GCZ26.GLBX", "GCG27.GLBX"],
+        vec![imbalances("GC.XCEC"), imbalances("GCZ26.XCEC")],
+        &["GCZ26.XCEC", "GCG27.XCEC"],
         vec![1, 0],
         vec![1, 1]
     )]
     #[case::of_no_root_never_moved(
-        vec![imbalances("GCZ26.GLBX"), imbalances("US10Y")],
-        &["GCZ26.GLBX", "US10Y", "GCG27.GLBX"],
+        vec![imbalances("GCZ26.XCEC"), imbalances("US10Y")],
+        &["GCZ26.XCEC", "US10Y", "GCG27.XCEC"],
         vec![1, 1, 0],
         vec![1, 1, 0]
     )]
@@ -836,7 +836,7 @@ mod tests {
             vec![BarType::from("XAUUSD.ICMARKETS-1-HOUR-MID-INTERNAL")],
             ticks(&[
                 (D::QuoteTick, "EURUSD.ICMARKETS"),
-                (D::TradeTick, "GC.GLBX"),
+                (D::TradeTick, "GC.XCEC"),
             ]),
             vec![],
         );
@@ -853,12 +853,12 @@ mod tests {
     fn a_roll_subscribes_the_post_contract_from_the_time_of_the_roll() {
         let subscriptions = Subscriptions::new(
             vec![],
-            ticks(&[(NautilusDataType::TradeTick, "GC.GLBX")]),
+            ticks(&[(NautilusDataType::TradeTick, "GC.XCEC")]),
             vec![],
         );
         let (mut probe, clock, commands) = registered(at("2026-08-10T14:30:00Z"));
         subscriptions.start(&mut probe, at("2026-08-10T14:30:00Z"));
-        let roll = Transition::after(id("GC.GLBX"), at("2026-08-10T14:30:00Z")).unwrap();
+        let roll = Transition::after(id("GC.XCEC"), at("2026-08-10T14:30:00Z")).unwrap();
         let alert = roll.time - SignedDuration::from_nanos(1);
         clock.borrow_mut().advance_time(alert.into(), true);
 
@@ -935,15 +935,15 @@ mod tests {
     #[rstest]
     #[case::streamed_by_its_venue(
         &[
-            (NautilusDataType::OrderBookDelta, "GCZ26.GLBX"),
-            (NautilusDataType::OrderBookDepth, "GCZ26.GLBX"),
+            (NautilusDataType::OrderBookDelta, "GCZ26.XCEC"),
+            (NautilusDataType::OrderBookDepth, "GCZ26.XCEC"),
             (NautilusDataType::OrderBookDelta, "ESZ26.CME"),
             (NautilusDataType::OrderBookDelta, "BTC-USDT-SWAP.OKX"),
             (NautilusDataType::OrderBookDepth, "BTC-USDT-SWAP.OKX"),
         ],
         &[
-            ("GCZ26.GLBX", NautilusDataType::OrderBookDelta, BookType::L3_MBO, None),
-            ("GCZ26.GLBX", NautilusDataType::OrderBookDepth, BookType::L2_MBP, Some(10)),
+            ("GCZ26.XCEC", NautilusDataType::OrderBookDelta, BookType::L3_MBO, None),
+            ("GCZ26.XCEC", NautilusDataType::OrderBookDepth, BookType::L2_MBP, Some(10)),
             ("ESZ26.CME", NautilusDataType::OrderBookDelta, BookType::L2_MBP, None),
             ("BTC-USDT-SWAP.OKX", NautilusDataType::OrderBookDelta, BookType::L2_MBP, None),
             ("BTC-USDT-SWAP.OKX", NautilusDataType::OrderBookDepth, BookType::L2_MBP, Some(5)),
@@ -1015,7 +1015,7 @@ mod tests {
     fn gold_options(products: &[&str]) -> OptionSeries {
         OptionSeries::new(
             NautilusDataType::TradeTick,
-            id("GC.GLBX"),
+            id("GC.XCEC"),
             products
                 .iter()
                 .map(|code| OptionProduct::new(code).unwrap())
@@ -1032,8 +1032,8 @@ mod tests {
         let (start, end) = (at("2026-12-27T00:00:00Z"), at("2026-12-31T00:00:00Z"));
         let (mut probe, clock, commands) = registered(start);
         for (option, underlying, expiry) in [
-            ("OGF27 C3700.GLBX", "GCG27", "2026-12-28T18:30:00Z"),
-            ("OGG27 C3700.GLBX", "GCJ27", "2027-01-26T18:30:00Z"),
+            ("OGF27 C3700.XCEC", "GCG27", "2026-12-28T18:30:00Z"),
+            ("OGG27 C3700.XCEC", "GCJ27", "2027-01-26T18:30:00Z"),
         ] {
             probe
                 .cache_rc()
@@ -1070,12 +1070,12 @@ mod tests {
         assert_eq!(
             sent,
             [
-                Sent::Subscribe(D::TradeTick, id("OGF27 C3700.GLBX")),
-                Sent::Subscribe(D::TradeTick, id("GCG27.GLBX")),
-                Sent::Unsubscribe(D::TradeTick, id("OGF27 C3700.GLBX")),
-                Sent::Unsubscribe(D::TradeTick, id("GCG27.GLBX")),
-                Sent::Subscribe(D::TradeTick, id("OGG27 C3700.GLBX")),
-                Sent::Subscribe(D::TradeTick, id("GCJ27.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("OGF27 C3700.XCEC")),
+                Sent::Subscribe(D::TradeTick, id("GCG27.XCEC")),
+                Sent::Unsubscribe(D::TradeTick, id("OGF27 C3700.XCEC")),
+                Sent::Unsubscribe(D::TradeTick, id("GCG27.XCEC")),
+                Sent::Subscribe(D::TradeTick, id("OGG27 C3700.XCEC")),
+                Sent::Subscribe(D::TradeTick, id("GCJ27.XCEC")),
             ]
         );
     }
@@ -1088,18 +1088,18 @@ mod tests {
 
         let sent = rotated_on_their_futures(&Subscriptions::new(
             vec![],
-            ticks(&[(D::TradeTick, "GC.GLBX")]),
+            ticks(&[(D::TradeTick, "GC.XCEC")]),
             vec![],
         ));
 
         assert_eq!(
             sent,
             [
-                Sent::Subscribe(D::TradeTick, id("GCG27.GLBX")),
-                Sent::Subscribe(D::TradeTick, id("OGF27 C3700.GLBX")),
-                Sent::Unsubscribe(D::TradeTick, id("OGF27 C3700.GLBX")),
-                Sent::Subscribe(D::TradeTick, id("OGG27 C3700.GLBX")),
-                Sent::Subscribe(D::TradeTick, id("GCJ27.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("GCG27.XCEC")),
+                Sent::Subscribe(D::TradeTick, id("OGF27 C3700.XCEC")),
+                Sent::Unsubscribe(D::TradeTick, id("OGF27 C3700.XCEC")),
+                Sent::Subscribe(D::TradeTick, id("OGG27 C3700.XCEC")),
+                Sent::Subscribe(D::TradeTick, id("GCJ27.XCEC")),
             ]
         );
     }
@@ -1115,14 +1115,14 @@ mod tests {
         let (start, end) = (at("2026-12-27T00:00:00Z"), at("2026-12-31T00:00:00Z"));
         let subscriptions = Subscriptions::new(
             vec![],
-            ticks(&[(D::TradeTick, "OG1F27 C3700.GLBX")]),
+            ticks(&[(D::TradeTick, "OG1F27 C3700.XCEC")]),
             vec![],
         );
         let (mut probe, clock, commands) = registered(start);
         for (option, expiry) in [
-            ("OGF27 C3700.GLBX", "2026-12-28T18:30:00Z"),
-            ("OG1F27 C3700.GLBX", "2026-12-30T18:30:00Z"),
-            ("OGG27 C3700.GLBX", "2027-01-26T18:30:00Z"),
+            ("OGF27 C3700.XCEC", "2026-12-28T18:30:00Z"),
+            ("OG1F27 C3700.XCEC", "2026-12-30T18:30:00Z"),
+            ("OGG27 C3700.XCEC", "2027-01-26T18:30:00Z"),
         ] {
             probe
                 .cache_rc()
@@ -1149,11 +1149,11 @@ mod tests {
         assert_eq!(
             sent(&commands),
             [
-                Sent::Subscribe(D::TradeTick, id("OG1F27 C3700.GLBX")),
-                Sent::Subscribe(D::TradeTick, id("OGF27 C3700.GLBX")),
-                Sent::Subscribe(D::TradeTick, id("GCG27.GLBX")),
-                Sent::Unsubscribe(D::TradeTick, id("OGF27 C3700.GLBX")),
-                Sent::Subscribe(D::TradeTick, id("OGG27 C3700.GLBX")),
+                Sent::Subscribe(D::TradeTick, id("OG1F27 C3700.XCEC")),
+                Sent::Subscribe(D::TradeTick, id("OGF27 C3700.XCEC")),
+                Sent::Subscribe(D::TradeTick, id("GCG27.XCEC")),
+                Sent::Unsubscribe(D::TradeTick, id("OGF27 C3700.XCEC")),
+                Sent::Subscribe(D::TradeTick, id("OGG27 C3700.XCEC")),
             ]
         );
     }

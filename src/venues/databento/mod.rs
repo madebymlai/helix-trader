@@ -1,5 +1,6 @@
 //! Fills Databento definitions for three kinds of instruments:
-//! - `GLBX`: CME Globex (`GLBX.MDP3`).
+//! - CME Group's, on CME Globex (`GLBX.MDP3`), each under its exchange's MIC (`XCME`, `XCBT`,
+//!   `XNYM`, `XCEC`), as IB's and LSE's clients key them (`EXCHANGE_AS_VENUE`).
 //! - `XNAS`: Nasdaq TotalView (`XNAS.ITCH`).
 //! - `OPRA`: US options (`OPRA.PILLAR`).
 //!
@@ -56,7 +57,7 @@ const PUBLISHERS: &str = concat!(
     "/src/venues/databento/publishers.json"
 );
 
-/// Databento's historical API, for the definitions of `GLBX`, `XNAS` and `OPRA` instruments.
+/// Databento's historical API, for the definitions of CME Group, `XNAS` and `OPRA` instruments.
 #[derive(Debug)]
 pub struct DatabentoHistory {
     metadata: DatabentoHistoricalClient,
@@ -137,7 +138,7 @@ impl DatabentoHistory {
             anyhow::ensure!(
                 matches!(request.data, FillData::Instrument(_))
                     && Row::of(venue).definitions == DefinitionsSource::Databento,
-                "Databento gives the definitions of GLBX, XNAS and OPRA instruments here, not \
+                "Databento gives the definitions of CME Group, XNAS and OPRA instruments here, not \
                  {request}"
             );
             let dataset = self
@@ -295,15 +296,8 @@ impl DatabentoHistory {
         for (file, mut wanted) in by_file {
             let path = &definitions.read[file];
 
-            for instrument in definitions
-                .loader
-                .read_definition_records(path, false, None)
-                .with_context(|| format!("reading {}", path.display()))?
-            {
-                if let InstrumentAny::OptionContract(contract) =
-                    instrument.with_context(|| format!("decoding {}", path.display()))?
-                    && wanted.remove(&(contract.id, contract.ts_init))
-                {
+            for contract in read_options(&mut definitions.loader, path)? {
+                if wanted.remove(&(contract.id, contract.ts_init)) {
                     batch.push(InstrumentAny::OptionContract(contract));
                 }
             }
@@ -359,19 +353,7 @@ impl DatabentoHistory {
         if !path.exists() {
             self.download(dataset, &request, &path).await?;
         }
-        let mut contracts = Vec::new();
-
-        for instrument in definitions
-            .loader
-            .read_definition_records(&path, false, None)
-            .with_context(|| format!("reading {}", path.display()))?
-        {
-            if let InstrumentAny::OptionContract(contract) =
-                instrument.with_context(|| format!("decoding {}", path.display()))?
-            {
-                contracts.push(contract);
-            }
-        }
+        let contracts = read_options(&mut definitions.loader, &path)?;
         log::info!("{request}: {} option definitions", contracts.len());
         Ok(contracts)
     }
@@ -749,22 +731,52 @@ fn day_of(time: UnixNanos) -> Timestamp {
         .timestamp()
 }
 
-// `GLBX` instruments sit on `GLBX`, not on their exchanges' MICs, as IB maps them
+/// Whether Nautilus' Databento client and loader key a `GLBX.MDP3` instrument by the MIC of its
+/// definition's exchange (`use_exchange_as_venue`), `GCZ26.XCEC` rather than `GCZ26.XCEC`, as
+/// IB's client (`convert_exchange_to_mic_venue`) and LSE's key it.
+const EXCHANGE_AS_VENUE: bool = true;
+
 fn config(api_key: &str) -> DatabentoDataClientConfig {
-    DatabentoDataClientConfig::new(api_key, PathBuf::from(PUBLISHERS), false, true)
+    DatabentoDataClientConfig::new(api_key, PathBuf::from(PUBLISHERS), EXCHANGE_AS_VENUE, true)
 }
 
 /// Returns Nautilus' map from venues to the datasets its client asks:
 /// - `XNAS` to `XNAS.ITCH`, the venue's first publisher.
 /// - `OPRA` to `OPRA.PILLAR`, the venue of its consolidated publisher.
-/// - `GLBX` to `GLBX.MDP3`, a default Nautilus adds.
+/// - CME Group's MICs (`XCME`, `XCBT`, `XNYM`, `XCEC`) to `GLBX.MDP3`, defaults Nautilus adds
+///   (`apply_default_venue_dataset_mappings`).
 ///
 /// # Errors
 ///
 /// Returns an error if the map of publishers is unreadable.
-fn datasets() -> anyhow::Result<DatabentoDataLoader> {
+pub(crate) fn datasets() -> anyhow::Result<DatabentoDataLoader> {
     DatabentoDataLoader::new(Some(PathBuf::from(PUBLISHERS)))
         .context("reading Databento's publishers")
+}
+
+/// Returns the option contracts the DBN file at `path` defines, in its order, each under the venue
+/// Nautilus' Databento client gives it (`EXCHANGE_AS_VENUE`).
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or a record decoded.
+pub(crate) fn read_options(
+    loader: &mut DatabentoDataLoader,
+    path: &Path,
+) -> anyhow::Result<Vec<OptionContract>> {
+    let mut contracts = Vec::new();
+
+    for instrument in loader
+        .read_definition_records(path, EXCHANGE_AS_VENUE, None)
+        .with_context(|| format!("reading {}", path.display()))?
+    {
+        if let InstrumentAny::OptionContract(contract) =
+            instrument.with_context(|| format!("decoding {}", path.display()))?
+        {
+            contracts.push(contract);
+        }
+    }
+    Ok(contracts)
 }
 
 /// Returns the exclusive end of `range`.
@@ -848,7 +860,7 @@ mod tests {
 
     fn definition(from: &str, to: &str) -> FillRequest {
         FillRequest {
-            data: FillData::Instrument(InstrumentId::from("GCZ26.GLBX")),
+            data: FillData::Instrument(InstrumentId::from("GCZ26.XCEC")),
             from: ts(from),
             to: ts(to),
         }
@@ -942,25 +954,14 @@ mod tests {
     /// Databento's definition of `id` in `captured` (`test_data/`), as Nautilus' decoder gives it.
     fn captured(file: &str, id: &str) -> OptionContract {
         let manifest = env!("CARGO_MANIFEST_DIR");
-        datasets()
-            .unwrap()
-            .load_instruments(
-                std::path::Path::new(&format!("{manifest}/src/venues/databento/test_data/{file}")),
-                false,
-                false,
-                None,
-            )
-            .unwrap()
-            .into_iter()
-            .find_map(|instrument| match instrument {
-                InstrumentAny::OptionContract(contract)
-                    if contract.id == InstrumentId::from(id) =>
-                {
-                    Some(contract)
-                }
-                _ => None,
-            })
-            .unwrap()
+        read_options(
+            &mut datasets().unwrap(),
+            Path::new(&format!("{manifest}/src/venues/databento/test_data/{file}")),
+        )
+        .unwrap()
+        .into_iter()
+        .find(|contract| contract.id == InstrumentId::from(id))
+        .unwrap()
     }
 
     /// Whether Databento defines `venue`'s listed contracts on `day`, a midnight UTC: on every
@@ -1021,7 +1022,7 @@ mod tests {
 
     /// A contract listed before a window counts from its start, whatever its venue's stamp and
     /// the window's start: OPRA's definitions are stamped as its session opens, a start past
-    /// midnight misses GLBX's snapshot that day, a weekend has no snapshot, and OPRA defines
+    /// midnight misses GLBX.MDP3's snapshot that day, a weekend has no snapshot, and OPRA defines
     /// nothing on Thanksgiving. 25 November 2026 is a Wednesday.
     #[rstest]
     #[case::opra_from_a_midnight(OPRA_SPX, "2026-11-26T00:00:00Z")]
@@ -1030,10 +1031,10 @@ mod tests {
     #[case::opra_after_thanksgiving_from_mid_day(OPRA_SPX, "2026-11-27T12:00:00Z")]
     #[case::opra_from_a_weekend(OPRA_SPX, "2026-11-29T00:00:00Z")]
     #[case::opra_from_a_monday(OPRA_SPX, "2026-11-30T00:00:00Z")]
-    #[case::glbx_from_a_midnight(GLBX_OG3, "2026-11-25T00:00:00Z")]
-    #[case::glbx_from_mid_day(GLBX_OG3, "2026-11-25T12:00:00Z")]
-    #[case::glbx_after_thanksgiving(GLBX_OG3, "2026-11-27T00:00:00Z")]
-    #[case::glbx_from_a_weekend(GLBX_OG3, "2026-11-28T12:00:00Z")]
+    #[case::xcec_from_a_midnight(XCEC_OG3, "2026-11-25T00:00:00Z")]
+    #[case::xcec_from_mid_day(XCEC_OG3, "2026-11-25T12:00:00Z")]
+    #[case::xcec_after_thanksgiving(XCEC_OG3, "2026-11-27T00:00:00Z")]
+    #[case::xcec_from_a_weekend(XCEC_OG3, "2026-11-28T12:00:00Z")]
     #[tokio::test]
     async fn a_contract_listed_before_a_window_is_defined_in_time_for_its_start(
         #[case] (file, id, underlying, product): (&str, &str, &str, &str),
@@ -1067,7 +1068,7 @@ mod tests {
         "2026-11-27T00:00:00Z",
         &["2026-11-26T00:00:00Z", "2026-11-25T00:00:00Z"]
     )]
-    #[case::glbx_after_thanksgiving(GLBX_OG3, "2026-11-27T00:00:00Z", &["2026-11-26T00:00:00Z"])]
+    #[case::xcec_after_thanksgiving(XCEC_OG3, "2026-11-27T00:00:00Z", &["2026-11-26T00:00:00Z"])]
     #[case::opra_from_a_monday(OPRA_SPX, "2026-11-30T00:00:00Z", &["2026-11-27T00:00:00Z"])]
     #[tokio::test]
     async fn the_definitions_are_asked_back_to_the_first_day_databento_defines_contracts_on(
@@ -1126,23 +1127,13 @@ mod tests {
     /// relisted it on GCG7 as another instrument, defined first at 12:02 on 2 March.
     fn relisted() -> Vec<OptionContract> {
         let manifest = env!("CARGO_MANIFEST_DIR");
-        datasets()
-            .unwrap()
-            .load_instruments(
-                std::path::Path::new(&format!(
-                    "{manifest}/src/venues/databento/test_data/definition_ogf7_c2725_relisted.dbn.zst"
-                )),
-                false,
-                false,
-                None,
-            )
-            .unwrap()
-            .into_iter()
-            .map(|instrument| match instrument {
-                InstrumentAny::OptionContract(contract) => contract,
-                other => panic!("{other:?}"),
-            })
-            .collect()
+        read_options(
+            &mut datasets().unwrap(),
+            Path::new(&format!(
+                "{manifest}/src/venues/databento/test_data/definition_ogf7_c2725_relisted.dbn.zst"
+            )),
+        )
+        .unwrap()
     }
 
     const ENDED_LISTING: &str = "2025-02-25T23:35:27.34758185Z";
@@ -1214,7 +1205,7 @@ mod tests {
 
         let err = first_definitions(contracts, &[stored]).unwrap_err();
 
-        assert!(err.to_string().contains("OGF27 C2725.GLBX"), "{err}");
+        assert!(err.to_string().contains("OGF27 C2725.XCEC"), "{err}");
     }
 
     /// A fill of the days before a stored relisting reads the listing CME ended, and stores none
@@ -1249,26 +1240,27 @@ mod tests {
         "SPX.OPRA",
         "SPX",
     );
-    const GLBX_OG3: (&str, &str, &str, &str) = (
+    const XCEC_OG3: (&str, &str, &str, &str) = (
         "definition_og3z6_c3700_p3700.dbn.zst",
-        "OG3Z26 C3700.GLBX",
-        "GC.GLBX",
+        "OG3Z26 C3700.XCEC",
+        "GC.XCEC",
         "OG3",
     );
 
-    /// GLBX's history comes from LSE, and IB defines XCEC's instruments.
+    /// A CME Group venue's history comes from LSE, and IB defines the instruments of a venue
+    /// without a row, CME Globex's `GLBX` among them.
     #[rstest]
-    #[case::a_series_of_glbx(
-        FillData::Trades(InstrumentId::from("GCZ26.GLBX")),
-        "the trades of GCZ26.GLBX"
+    #[case::a_series_of_a_cme_group_venue(
+        FillData::Trades(InstrumentId::from("GCZ26.XCEC")),
+        "the trades of GCZ26.XCEC"
     )]
     #[case::a_series_of_another_venue(
-        FillData::Trades(InstrumentId::from("GCZ26.XCEC")),
-        "GCZ26.XCEC"
+        FillData::Trades(InstrumentId::from("GCZ26.COMEX")),
+        "GCZ26.COMEX"
     )]
-    #[case::a_definition_of_another_venue(
-        FillData::Instrument(InstrumentId::from("GCZ26.XCEC")),
-        "GCZ26.XCEC"
+    #[case::a_definition_of_cme_globex(
+        FillData::Instrument(InstrumentId::from("GCZ26.GLBX")),
+        "GCZ26.GLBX"
     )]
     #[tokio::test]
     async fn a_request_databento_does_not_serve_is_refused_before_any_request(
@@ -1285,5 +1277,38 @@ mod tests {
         let err = history.within_datasets(&[request]).await.unwrap_err();
 
         assert!(err.to_string().contains(named), "{err}");
+    }
+
+    /// Pins that Nautilus' Databento loader maps each CME Group MIC to `GLBX.MDP3`
+    /// (`apply_default_venue_dataset_mappings`, `loader.rs`), which publishers.json lists under
+    /// `GLBX` alone. Helix sets no `venue_dataset_map`: `within_datasets`, `available_end` and
+    /// Databento's client find a CME Group venue's dataset by it.
+    #[rstest]
+    #[case::cme("ESZ26.XCME")]
+    #[case::cbot("ZNH27.XCBT")]
+    #[case::nymex("CLZ26.XNYM")]
+    #[case::comex("GCZ26.XCEC")]
+    #[tokio::test]
+    async fn drift_a_definition_on_a_cme_group_venue_is_asked_of_cme_globex_s_dataset(
+        #[case] id: &str,
+    ) {
+        let databento = testing::MockDatabento::start();
+        let history =
+            DatabentoHistory::with_base_url(&format!("db-{}", "0".repeat(29)), databento.url())
+                .unwrap();
+        let request = FillRequest {
+            data: FillData::Instrument(InstrumentId::from(id)),
+            from: ts("2026-10-26T00:00:00Z"),
+            to: ts("2026-10-26T12:00:00Z"),
+        };
+
+        history.within_datasets(&[request]).await.unwrap();
+
+        let datasets: Vec<Option<String>> = databento
+            .calls()
+            .iter()
+            .map(|call| call.param("dataset").map(ToString::to_string))
+            .collect();
+        assert_eq!(datasets, [Some("GLBX.MDP3".to_string())]);
     }
 }

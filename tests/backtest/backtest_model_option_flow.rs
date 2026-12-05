@@ -3,7 +3,7 @@
 //!
 //! The catalog holds IC's gold quoted every minute, CME gold's February future GCG27 with one
 //! trade at 3750.00 at 10:00 on Monday 14 December 2026, and OG's January 3700 call
-//! (`OGF27 C3700.GLBX`, on GCG27, expiring at 18:30 on 28 December), defined from 1 December, its
+//! (`OGF27 C3700.XCEC`, on GCG27, expiring at 18:30 on 28 December), defined from 1 December, its
 //! nearest expiry. The option series reads GCG27's trades, the future its member sits on. The call trades bought, two contracts
 //! at 87.1, at 11:00, and sold, one at 92.3, at 15:00.
 //!
@@ -47,7 +47,7 @@ const CONFIG: &str = r#"
     [data]
     series = [
         { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
-        { data = "trades", option_underlying = "GC.GLBX", products = ["OG"], expiries = 1 },
+        { data = "trades", option_underlying = "GC.XCEC", products = ["OG"], expiries = 1 },
     ]
     warmup = "6h"
 
@@ -71,8 +71,8 @@ const CONFIG: &str = r#"
     learner = { kind = "fake" }
 "#;
 
-const GCG27: &str = "GCG27.GLBX";
-const CALL: &str = "OGF27 C3700.GLBX";
+const GCG27: &str = "GCG27.XCEC";
+const CALL: &str = "OGF27 C3700.XCEC";
 
 fn on_the_14th(time: &str) -> Timestamp {
     ts(&format!("2026-12-14T{time}Z"))
@@ -244,7 +244,7 @@ mod on_october_s_future {
         [data]
         series = [
             { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
-            { data = "trades", option_underlying = "GC.GLBX", products = ["OG"], expiries = 2 },
+            { data = "trades", option_underlying = "GC.XCEC", products = ["OG"], expiries = 2 },
         ]
         warmup = "6h"
 
@@ -268,9 +268,9 @@ mod on_october_s_future {
         learner = { kind = "fake" }
     "#;
 
-    const GCV26: &str = "GCV26.GLBX";
-    const SEPTEMBER_CALL: &str = "OGU26 C3400.GLBX";
-    const OCTOBER_PUT: &str = "OGV26 P3300.GLBX";
+    const GCV26: &str = "GCV26.XCEC";
+    const SEPTEMBER_CALL: &str = "OGU26 C3400.XCEC";
+    const OCTOBER_PUT: &str = "OGV26 P3300.XCEC";
 
     fn start() -> Timestamp {
         ts("2026-07-29T00:00:00Z")

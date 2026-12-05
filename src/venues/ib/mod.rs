@@ -40,7 +40,10 @@ use nautilus_interactive_brokers::{
         shared_client::{self, SharedClientHandle},
         symbology::Symbology,
     },
-    config::{InteractiveBrokersDataClientConfig, MarketDataType},
+    config::{
+        InteractiveBrokersDataClientConfig, InteractiveBrokersInstrumentProviderConfig,
+        MarketDataType,
+    },
     data::{
         convert::{
             IbPriceConverter, bar_type_to_ib_bar_size, ib_timestamp_to_unix_nanos,
@@ -888,15 +891,26 @@ async fn walk_back(
 
 // Uses the full session, not regular trading hours, because IB's first regular-hours bar of a day
 // is partial (13:30-14:00 UTC for ES) but the adapter stamps it at open + bar size, half an hour
-// after its close. `convert_exchange_to_mic_venue` is never set: it names a CME Group contract by
-// its operating MIC (XCME, XCBT, XNYM or XCEC), never the GLBX helix keys it under, as Databento
-// does, and still picks NYBOT's, EBS' and TASE's venue among several in no set order.
+// after its close
 fn data_client_config(gateway: IbGateway) -> InteractiveBrokersDataClientConfig {
     InteractiveBrokersDataClientConfig {
         host: gateway.host,
         port: gateway.port,
         client_id: gateway.client_id,
         use_regular_trading_hours: false,
+        instrument_provider: instrument_provider(),
+        ..Default::default()
+    }
+}
+
+/// The instrument provider of history and of both live clients. A contract loaded by its id keeps
+/// the id's venue. One loaded otherwise, a chain's or an unloaded contract's, takes its exchange's
+/// MIC (`convert_exchange_to_mic_venue`), as Databento's and LSE's clients key a CME Group
+/// contract: `GCZ26.XCEC`, not `GCZ26.COMEX`. IB's adapter maps each CME Group exchange to one MIC
+/// (`exchange_to_mic_venue`), and each MIC back to its exchange (`VENUE_MEMBERS`).
+fn instrument_provider() -> InteractiveBrokersInstrumentProviderConfig {
+    InteractiveBrokersInstrumentProviderConfig {
+        convert_exchange_to_mic_venue: true,
         ..Default::default()
     }
 }

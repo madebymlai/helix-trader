@@ -27,7 +27,7 @@
 #   definition over the run is refused: add it for a span that holds one.
 series = [
   { data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } },
-  { data = "trades", option_underlying = "GC.GLBX", products = [
+  { data = "trades", option_underlying = "GC.XCEC", products = [
     "OG",
     "OG1",
     "OG2",

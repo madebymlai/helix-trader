@@ -199,19 +199,19 @@ mod tests {
         // GCQ26 trades days before the roll, not on its eve, and GCZ26 does not trade on the
         // roll's day.
         let pre = [
-            trade("GCQ26.GLBX", "2026-07-24T10:00Z", "3980.00"),
-            trade("GCQ26.GLBX", "2026-07-27T10:00Z", "3985.00"),
+            trade("GCQ26.XCEC", "2026-07-24T10:00Z", "3980.00"),
+            trade("GCQ26.XCEC", "2026-07-27T10:00Z", "3985.00"),
         ];
         let post = [
-            trade("GCZ26.GLBX", "2026-08-03T10:00Z", "4040.00"),
-            trade("GCZ26.GLBX", "2026-08-04T10:00Z", "4045.00"),
+            trade("GCZ26.XCEC", "2026-08-03T10:00Z", "4040.00"),
+            trade("GCZ26.XCEC", "2026-08-04T10:00Z", "4045.00"),
         ];
         catalog.write_to_parquet(&pre, None, None, None).unwrap();
         catalog.write_to_parquet(&post, None, None, None).unwrap();
 
         let continuous = ContinuousBars::read(
             dir.path(),
-            &[BarType::from("GC.GLBX-1-MINUTE-LAST-INTERNAL")],
+            &[BarType::from("GC.XCEC-1-MINUTE-LAST-INTERNAL")],
             at("2026-07-24T00:00Z"),
             at("2026-08-07T00:00Z"),
             ContinuousFutureAdjustmentType::BackwardSpread,
@@ -219,14 +219,14 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            continuous.params(InstrumentId::from("GC.GLBX")).unwrap(),
+            continuous.params(InstrumentId::from("GC.XCEC")).unwrap(),
             [
                 (
                     "continuous_future_transitions".to_string(),
                     json!([{
                         "transition_time_ns": 1_785_283_200_000_000_000_u64,
-                        "pre_instrument_id": "GCQ26.GLBX",
-                        "post_instrument_id": "GCZ26.GLBX",
+                        "pre_instrument_id": "GCQ26.XCEC",
+                        "post_instrument_id": "GCZ26.XCEC",
                         "pre_price": "3985.00",
                         "post_price": "4040.00",
                     }])
@@ -245,14 +245,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let catalog = ParquetDataCatalog::new(dir.path(), None, None, None, None);
         let pre = [
-            trade("GCQ26.GLBX", "2026-07-24T10:00Z", "3980.00"),
-            trade("GCQ26.GLBX", "2026-07-27T10:00Z", "3985.00"),
+            trade("GCQ26.XCEC", "2026-07-24T10:00Z", "3980.00"),
+            trade("GCQ26.XCEC", "2026-07-27T10:00Z", "3985.00"),
         ];
         catalog.write_to_parquet(&pre, None, None, None).unwrap();
 
         let err = ContinuousBars::read(
             dir.path(),
-            &[BarType::from("GC.GLBX-1-MINUTE-LAST-INTERNAL")],
+            &[BarType::from("GC.XCEC-1-MINUTE-LAST-INTERNAL")],
             at("2026-07-24T00:00Z"),
             at("2026-08-07T00:00Z"),
             ContinuousFutureAdjustmentType::BackwardSpread,
@@ -261,7 +261,7 @@ mod tests {
 
         let err = format!("{err:#}");
         assert!(
-            err.contains("GCZ26.GLBX in its slice [2026-07-29T00:00:00Z, 2026-08-07T00:00:00Z]"),
+            err.contains("GCZ26.XCEC in its slice [2026-07-29T00:00:00Z, 2026-08-07T00:00:00Z]"),
             "{err}"
         );
     }
@@ -279,7 +279,7 @@ mod tests {
 
     #[rstest]
     fn bars_on_a_plain_instrument_read_nothing() {
-        let continuous = read("GCZ26.GLBX-1-MINUTE-LAST-INTERNAL").unwrap();
+        let continuous = read("GCZ26.XCEC-1-MINUTE-LAST-INTERNAL").unwrap();
         assert_eq!(continuous, ContinuousBars::default());
     }
 
@@ -288,14 +288,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = ContinuousBars::read(
             dir.path(),
-            &[BarType::from("GC.GLBX-1-MINUTE-LAST-INTERNAL")],
+            &[BarType::from("GC.XCEC-1-MINUTE-LAST-INTERNAL")],
             at("2026-08-03T00:00Z"),
             at("2026-08-07T00:00Z"),
             ContinuousFutureAdjustmentType::BackwardSpread,
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("no roll of GC.GLBX"), "{err}");
-        assert!(err.contains("GCZ26.GLBX"), "{err}");
+        assert!(err.contains("no roll of GC.XCEC"), "{err}");
+        assert!(err.contains("GCZ26.XCEC"), "{err}");
     }
 }

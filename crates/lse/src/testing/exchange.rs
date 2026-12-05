@@ -74,7 +74,7 @@ pub const CME_SYMBOL_UNAVAILABLE: &str =
     include_str!("../../test_data/cme_close_symbol_unavailable.json");
 
 /// The contract of `CME_ESZ6_DOCUMENTED` under Databento's id.
-pub const ESZ26: &str = "ESZ26.GLBX";
+pub const ESZ26: &str = "ESZ26.XCME";
 
 /// NVDA's sessions of Nasdaq TotalView at Levels 1, 2 and 3 in the `json` encoding.
 ///

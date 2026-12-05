@@ -6,14 +6,14 @@
 //!
 //! - TC-D01, the venue's instruments. The node's catalog answers it, as LSE publishes no
 //!   definitions.
-//! - TC-D21, historical quotes of `GCZ26.GLBX`, CME Globex's Level 1. The derived series' quotes
+//! - TC-D21, historical quotes of `GCZ26.XCEC`, CME Globex's Level 1. The derived series' quotes
 //!   fail with LSE's refusal, as LSE serves their past as timeframes alone.
-//! - TC-D31, historical trades of gold futures and `GCZ26.GLBX`. Gold spot's trades fail with
+//! - TC-D31, historical trades of gold futures and `GCZ26.XCEC`. Gold spot's trades fail with
 //!   LSE's refusal, as a commodity has no stored trades.
 //! - TC-D41, historical bars: gold spot's 1-minute candles.
 //! - From a second tester, TC-D20 (gold futures' quotes on data-ws) and TC-D70 (their
 //!   subscription ended on stop).
-//! - From a third, TC-D20 and TC-D30 (`GCZ26.GLBX`'s quotes and trades on LSE's CME stream, with
+//! - From a third, TC-D20 and TC-D30 (`GCZ26.XCEC`'s quotes and trades on LSE's CME stream, with
 //!   only its opening quote while CME is closed), and TC-D70.
 //!
 //! The adapter streams no other kind, so every other subscription case is skipped. The window is a
@@ -24,7 +24,7 @@
 //!
 //! Required credential environment variables, from the environment or `.env`:
 //! - `LSE_API_KEY`, for the derived series
-//! - `LSE_CME_API_KEY`, a CME Group plan's key, for `GCZ26.GLBX`.
+//! - `LSE_CME_API_KEY`, a CME Group plan's key, for `GCZ26.XCEC`.
 
 use lse::{
     LseDataClientConfig, LseDataClientFactory,

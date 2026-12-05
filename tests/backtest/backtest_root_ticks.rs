@@ -1,6 +1,6 @@
 //! Tests a model strategy's features on a futures root's ticks.
 //!
-//! The root is GC.GLBX (`common::rolls`). It rolls from GCQ26.GLBX to GCZ26.GLBX at 00:00 UTC on
+//! The root is GC.XCEC (`common::rolls`). It rolls from GCQ26.XCEC to GCZ26.XCEC at 00:00 UTC on
 //! 29 July 2026. The strategy trades IC's gold, quoted at 30 s past each minute from 22:00 to 02:00
 //! at mid 4000.10, which makes each decision fresh. A dataset run from 23:00 to 01:00 decides every
 //! 15 minutes.

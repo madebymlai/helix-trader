@@ -89,15 +89,15 @@ use rstest::rstest;
 
 mod options;
 
-const GCZ26: &str = "GCZ26.GLBX";
+const GCZ26: &str = "GCZ26.XCEC";
 
 /// The CME E-mini S&P 500 future for December 2026, whose history source is IB, which serves its
-/// own minute bars, unlike GLBX and LSE (`venues::serves`).
+/// own minute bars, unlike XCEC and LSE (`venues::serves`).
 const ESZ26: &str = "ESZ26.CME";
 
 const COMPOSITE: &str = "ESZ26.CME-1-HOUR-LAST-INTERNAL@1-MINUTE-EXTERNAL";
 
-const MID_MINUTES: &str = "GCZ26.GLBX-1-MINUTE-MID-INTERNAL";
+const MID_MINUTES: &str = "GCZ26.XCEC-1-MINUTE-MID-INTERNAL";
 
 const ES_MID_MINUTES: &str = "ESZ26.CME-1-MINUTE-MID-INTERNAL";
 
@@ -777,7 +777,7 @@ fn run(
                 Box::new(FakeConfig),
                 RoutingConfig {
                     default: false,
-                    venues: Some(vec!["GLBX".to_string(), "CME".to_string()]),
+                    venues: Some(vec!["XCEC".to_string(), "CME".to_string()]),
                 },
             )
             .unwrap()
@@ -1310,7 +1310,7 @@ fn a_feature_on_two_series_reads_their_history_in_time_order_however_it_arrives(
 }
 
 /// GCZ26's one-second bars, which a warmup builds from its trades.
-const LAST_SECONDS: &str = "GCZ26.GLBX-1-SECOND-LAST-INTERNAL";
+const LAST_SECONDS: &str = "GCZ26.XCEC-1-SECOND-LAST-INTERNAL";
 
 /// The venue answers the trades at once and the quotes after 1.5 s each, so the trades' bars are
 /// built while the quotes' request is pending, and Nautilus' aggregator goes live on the live
@@ -1859,7 +1859,7 @@ fn an_lsedge_definition_the_cache_lacks_comes_from_the_catalog_before_lse_stream
                 Box::new(FakeConfig),
                 RoutingConfig {
                     default: false,
-                    venues: Some(vec!["GLBX".to_string()]),
+                    venues: Some(vec!["XCEC".to_string()]),
                 },
             )
             .unwrap()
@@ -1971,14 +1971,14 @@ impl DataActor for GlbxStreaming {
     }
 }
 
-/// The LSE client is routed GLBX, beside another client on no venue, as IB's is.
+/// The LSE client is routed XCME, beside another client on no venue, as IB's is.
 ///
 /// The mock CME stream replays LSE's documented ESZ6, and LSE holds no history for the two days
 /// asked (`404 data-unavailable`). The other client is asked nothing. Neither is made the default
 /// route, as on the live node: Nautilus' node builder makes the first client on no venue it
 /// registers the default, in no set order, and refuses another made the default after it.
 #[rstest]
-fn glbx_data_comes_from_lse_s_cme_stream_routed_glbx_beside_another_client() {
+fn xcme_data_comes_from_lse_s_cme_stream_routed_xcme_beside_another_client() {
     let dir = tempfile::tempdir().unwrap();
     let stream = Rc::new(lse::testing::MockExchangeStream::cme(|_, _| {
         lse::testing::held(
@@ -2057,7 +2057,7 @@ fn glbx_data_comes_from_lse_s_cme_stream_routed_glbx_beside_another_client() {
                 Box::new(lse),
                 RoutingConfig {
                     default: false,
-                    venues: Some(vec!["GLBX".to_string()]),
+                    venues: Some(vec!["XCME".to_string()]),
                 },
             )
             .unwrap()
@@ -2137,7 +2137,7 @@ fn glbx_data_comes_from_lse_s_cme_stream_routed_glbx_beside_another_client() {
     let other = other.borrow();
     assert!(
         other.asked.is_empty() && other.live.is_empty(),
-        "the other client was asked of GLBX: {:?} {:?}",
+        "the other client was asked of XCME: {:?} {:?}",
         other.asked,
         other.live
     );
@@ -2364,7 +2364,7 @@ mod model_handle {
                     Box::new(FakeConfig),
                     RoutingConfig {
                         default: false,
-                        venues: Some(vec!["GLBX".to_string()]),
+                        venues: Some(vec!["XCEC".to_string()]),
                     },
                 )
                 .unwrap()

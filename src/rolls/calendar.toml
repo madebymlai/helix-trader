@@ -2,7 +2,7 @@
 # build time (see calendar.rs). An instrument id listed as a root rolls; any
 # other id is a plain instrument.
 #
-# root:   the product's root id, symbol and data venue (GC.GLBX), the form
+# root:   the product's root id, symbol and data venue (GC.XCEC), the form
 #         Nautilus uses for a continuous future's target.
 # contract: the symbol of each dated contract, on the root's venue, as a
 #         template: {month} the month code, {y} the year's last digit, {yy}
@@ -25,7 +25,7 @@
 # first notice day. Rolling two before, we roll before the volume leaves.
 # October (V) is skipped: GC.v.0 never fronts it.
 [[product]]
-root = "GC.GLBX"
+root = "GC.XCEC"
 contract = "GC{month}{yy}"
 months = ["G", "J", "M", "Q", "Z"]
 roll = "last-business-day-before-delivery-month"

@@ -1,7 +1,7 @@
 //! The sockets for the instruments the data client streams, and LSE's exchange streams.
 //!
 //! The sockets carry the quotes of `LSEDGE` series and the trades of `OPRA` contracts. LSE's CME
-//! stream carries the `GLBX` contracts. Its Nasdaq stream carries the `XNAS` stocks (see
+//! stream carries the CME Group contracts. Its Nasdaq stream carries the `XNAS` stocks (see
 //! `exchange`).
 //!
 //! `open` turns one connection into a socket (see `LseSymbol::stream` and `OpraContract::stream`).
@@ -31,7 +31,7 @@ use nautilus_core::{collections::AtomicMap, time::AtomicTime};
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
     data::{Data, DataType, NautilusDataType},
-    identifiers::{InstrumentId, Venue},
+    identifiers::InstrumentId,
 };
 
 use super::{
@@ -41,7 +41,7 @@ use super::{
 };
 use crate::{
     common::{
-        consts::{LSE_API_KEY, LSEDGE_VENUE, LseExchange, LseSocket, OPRA_VENUE},
+        consts::{CmeGroupVenue, LSE_API_KEY, LSEDGE_VENUE, LseExchange, LseSocket, OPRA_VENUE},
         credential::LseCredential,
         symbol::{LseInstrument, OpraContract},
     },
@@ -91,16 +91,16 @@ impl LseStreams {
     ///
     /// Each instrument uses one key:
     /// - `LSEDGE` series, `OPRA` contracts and `OPRA` underlyings' chains use `credential`.
-    /// - `GLBX` contracts and the options of `GLBX` underlyings use `cme` (looked up in
+    /// - CME Group contracts and the options of CME Group underlyings use `cme` (looked up in
     ///   `listings`).
     /// - `XNAS` stocks use `nasdaq`.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - An instrument is neither an `LSEDGE` series, an `OPRA` contract, a `GLBX` contract nor an
-    ///   `XNAS` stock.
-    /// - An option underlying is under neither `OPRA` nor `GLBX`.
+    /// - An instrument is neither an `LSEDGE` series, an `OPRA` contract, a CME Group contract nor
+    ///   an `XNAS` stock.
+    /// - An option underlying is under neither `OPRA` nor a CME Group venue.
     /// - An instrument is a series of a market with no socket here.
     /// - An instrument or an option underlying is streamed with no key of its product.
     pub(super) fn new(
@@ -149,14 +149,14 @@ impl LseStreams {
         for &underlying in &config.option_underlyings {
             if underlying.venue == *OPRA_VENUE {
                 chained.push(underlying);
-            } else if underlying.venue == Venue::GLBX() {
+            } else if CmeGroupVenue::of(underlying.venue).is_some() {
                 cme_options.push(underlying);
             } else {
                 anyhow::bail!(
                     "the options of {underlying} stream on none of LSE's streams: it streams \
-                     options of underlyings under {OPRA} and {GLBX}",
+                     options of underlyings under {OPRA} and those under {}",
+                    CmeGroupVenue::named(),
                     OPRA = *OPRA_VENUE,
-                    GLBX = Venue::GLBX()
                 );
             }
         }
@@ -448,8 +448,8 @@ impl LseStreams {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - `id` is not a `GLBX` contract, an `XNAS` stock or an `OPRA` contract of a chain the client
-    ///   streams (LSE's sockets stream a series' ticks as quotes).
+    /// - `id` is not a CME Group contract, an `XNAS` stock or an `OPRA` contract of a chain the
+    ///   client streams (LSE's sockets stream a series' ticks as quotes).
     /// - Its socket is not open.
     /// - `cache` has no definition of it.
     pub(super) fn subscribe_trades(
@@ -486,8 +486,8 @@ impl LseStreams {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - `id` is not a `GLBX` contract, an `XNAS` stock or an `OPRA` contract of a chain the client
-    ///   streams.
+    /// - `id` is not a CME Group contract, an `XNAS` stock or an `OPRA` contract of a chain the
+    ///   client streams.
     /// - Its socket is not open.
     pub(super) fn unsubscribe_trades(&self, id: InstrumentId) -> anyhow::Result<()> {
         if let Some(exchange) = LseExchange::of_venue(id.venue) {
@@ -511,7 +511,7 @@ impl LseStreams {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - `id` is neither a `GLBX` contract nor an `XNAS` stock.
+    /// - `id` is neither a CME Group contract nor an `XNAS` stock.
     /// - `ExchangeStreams::subscribe` fails.
     pub(super) fn subscribe_book_depth(
         &mut self,
@@ -528,7 +528,7 @@ impl LseStreams {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - `id` is neither a `GLBX` contract nor an `XNAS` stock.
+    /// - `id` is neither a CME Group contract nor an `XNAS` stock.
     /// - `id` is not subscribed.
     pub(super) fn unsubscribe_book_depth(&self, id: InstrumentId) -> anyhow::Result<()> {
         self.exchange(booked(id, &NautilusDataType::OrderBookDepth)?)
@@ -541,7 +541,7 @@ impl LseStreams {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - `id` is neither a `GLBX` contract nor an `XNAS` stock.
+    /// - `id` is neither a CME Group contract nor an `XNAS` stock.
     /// - `ExchangeStreams::subscribe` fails.
     pub(super) fn subscribe_book_deltas(
         &mut self,
@@ -558,7 +558,7 @@ impl LseStreams {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - `id` is neither a `GLBX` contract nor an `XNAS` stock.
+    /// - `id` is neither a CME Group contract nor an `XNAS` stock.
     /// - `id` is not subscribed.
     pub(super) fn unsubscribe_book_deltas(&self, id: InstrumentId) -> anyhow::Result<()> {
         self.exchange(booked(id, &NautilusDataType::OrderBookDelta)?)
@@ -646,8 +646,8 @@ impl LseStreams {
 /// The client streams:
 /// - An `LSEDGE` series' quotes.
 /// - An `OPRA` contract's trades.
-/// - A `GLBX` contract's or an `XNAS` stock's quotes, trades, book depth and book deltas. A rolled
-///   root's go on its contracts.
+/// - A CME Group contract's or an `XNAS` stock's quotes, trades, book depth and book deltas. A
+///   rolled root's go on its contracts.
 ///
 /// A live run checks before anything connects, so no subscription the client cannot serve fails
 /// after the node has started. An error names the series and what LSE streams instead.
@@ -703,7 +703,8 @@ fn check_stream(data: &NautilusDataType, id: InstrumentId) -> anyhow::Result<()>
             "LSE streams no trades of {id}: its sockets' ticks of a series are quotes (a \
              futures tick's price is its bid); read its quotes, or bars built from them, priced \
              BID, ASK or MID; it streams the trades of US option contracts, under OPRA, of CME \
-             Globex contracts, under GLBX, and of Nasdaq TotalView stocks, under XNAS"
+             Globex contracts, under {}, and of Nasdaq TotalView stocks, under XNAS",
+            CmeGroupVenue::named()
         ),
         D::QuoteTick if venue == *OPRA_VENUE => anyhow::bail!(
             "LSE streams no quotes of {id}: its US options feed carries trades alone; read its \
@@ -712,9 +713,10 @@ fn check_stream(data: &NautilusDataType, id: InstrumentId) -> anyhow::Result<()>
         D::OrderBookDepth | D::OrderBookDelta if venue == *LSEDGE_VENUE || venue == *OPRA_VENUE => {
             anyhow::bail!(
                 "LSE streams no book of {id}: its sockets stream a series' ticks alone; it \
-                 streams the book of CME Globex contracts, under GLBX, and of Nasdaq TotalView \
+                 streams the book of CME Globex contracts, under {}, and of Nasdaq TotalView \
                  stocks, under XNAS, Level 2's ten levels a side as depth and Level 3's orders \
-                 as deltas"
+                 as deltas",
+                CmeGroupVenue::named()
             )
         }
         _ if exchange || venue == *LSEDGE_VENUE || venue == *OPRA_VENUE => anyhow::bail!(
@@ -729,7 +731,8 @@ fn check_stream(data: &NautilusDataType, id: InstrumentId) -> anyhow::Result<()>
         ),
         _ => anyhow::bail!(
             "LSE streams nothing of {id}: {venue} is none of the venues it streams, {LSEDGE}, \
-             GLBX, XNAS and OPRA",
+             {}, XNAS and OPRA",
+            CmeGroupVenue::named(),
             LSEDGE = *LSEDGE_VENUE
         ),
     }
@@ -739,7 +742,8 @@ fn check_stream(data: &NautilusDataType, id: InstrumentId) -> anyhow::Result<()>
 ///
 /// # Errors
 ///
-/// Returns an error if `id` is neither a `GLBX` contract nor an `XNAS` stock (see `check_stream`).
+/// Returns an error if `id` is neither a CME Group contract nor an `XNAS` stock (see
+/// `check_stream`).
 ///
 /// # Panics
 ///
@@ -772,11 +776,11 @@ mod tests {
     #[rstest]
     #[case::a_series_quotes(Data::QuoteTick, "GOLD-FUTURES.LSEDGE")]
     #[case::an_option_s_trades(Data::TradeTick, "AAPL  261120C00355000.OPRA")]
-    #[case::a_contract_s_quotes(Data::QuoteTick, "GCZ26.GLBX")]
-    #[case::a_contract_s_trades(Data::TradeTick, "GCZ26.GLBX")]
-    #[case::a_contract_s_depth(Data::OrderBookDepth, "GCZ26.GLBX")]
-    #[case::a_contract_s_deltas(Data::OrderBookDelta, "GCZ26.GLBX")]
-    #[case::a_root_s_trades(Data::TradeTick, "GC.GLBX")]
+    #[case::a_contract_s_quotes(Data::QuoteTick, "GCZ26.XCEC")]
+    #[case::a_contract_s_trades(Data::TradeTick, "GCZ26.XCEC")]
+    #[case::a_contract_s_depth(Data::OrderBookDepth, "GCZ26.XCEC")]
+    #[case::a_contract_s_deltas(Data::OrderBookDelta, "GCZ26.XCEC")]
+    #[case::a_root_s_trades(Data::TradeTick, "GC.XCEC")]
     #[case::a_stock_s_quotes(Data::QuoteTick, "NVDA.XNAS")]
     #[case::a_stock_s_deltas(Data::OrderBookDelta, "NVDA.XNAS")]
     fn a_series_lse_streams_passes(#[case] data: Data, #[case] identifier: &str) {
@@ -784,21 +788,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_contract_s_bars(Data::Bar, "GCZ26.GLBX-1-MINUTE-LAST-EXTERNAL", &["INTERNAL"])]
+    #[case::a_contract_s_bars(Data::Bar, "GCZ26.XCEC-1-MINUTE-LAST-EXTERNAL", &["INTERNAL"])]
     #[case::a_series_bars(Data::Bar, "GOLD-FUTURES.LSEDGE-1-MINUTE-LAST-EXTERNAL", &["INTERNAL"])]
     #[case::a_series_trades(Data::TradeTick, "GOLD-FUTURES.LSEDGE", &["quotes"])]
     #[case::an_option_s_quotes(Data::QuoteTick, "AAPL  261120C00355000.OPRA", &["trades"])]
-    #[case::a_series_book(Data::OrderBookDepth, "GOLD-FUTURES.LSEDGE", &["GLBX"])]
-    #[case::an_option_s_book(Data::OrderBookDelta, "AAPL  261120C00355000.OPRA", &["GLBX"])]
+    #[case::a_series_book(Data::OrderBookDepth, "GOLD-FUTURES.LSEDGE", &["XCEC"])]
+    #[case::an_option_s_book(Data::OrderBookDelta, "AAPL  261120C00355000.OPRA", &["XCME"])]
     #[case::a_contract_s_mark_prices(
         Data::MarkPriceUpdate,
-        "GCZ26.GLBX",
+        "GCZ26.XCEC",
         &["quotes", "trades", "book depth", "book deltas"]
     )]
     #[case::another_venue(
         Data::QuoteTick,
         "SXR8.IBIS",
-        &["LSEDGE", "GLBX", "XNAS", "OPRA"]
+        &["LSEDGE", "XCME", "XCBT", "XNYM", "XCEC", "XNAS", "OPRA"]
     )]
     fn a_series_lse_does_not_stream_is_refused_naming_it(
         #[case] data: Data,

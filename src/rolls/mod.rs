@@ -4,7 +4,7 @@
 //! sources take dated contracts only. This module builds that table for any instrument id over a
 //! span, from the roll calendar (`calendar.toml`).
 //!
-//! An id listed there as a product root (`GC.GLBX`) rolls through its contracts (`GCQ26.GLBX`,
+//! An id listed there as a product root (`GC.XCEC`) rolls through its contracts (`GCQ26.XCEC`,
 //! ...). Any other id is a plain instrument, with no transitions and one slice on itself.
 //!
 //! Callers use the slices and never branch on an id, with two exceptions:
@@ -84,7 +84,7 @@ impl Transition {
 /// Returns the root in the roll calendar that `contract` stands for at some time.
 ///
 /// The contract can be from any year, in one of its product's liquid months, on the root's venue.
-/// `GCZ26.GLBX` stands for `GC.GLBX`.
+/// `GCZ26.XCEC` stands for `GC.XCEC`.
 #[must_use]
 pub fn root_of(contract: InstrumentId) -> Option<InstrumentId> {
     calendar::root_of(contract)
@@ -93,7 +93,7 @@ pub fn root_of(contract: InstrumentId) -> Option<InstrumentId> {
 /// Returns the root in the roll calendar that `contract` is a dated contract of, in any month.
 ///
 /// This is symbology alone: the contract's symbol is the root's contract template filled with any
-/// futures month code and year, on the root's venue. `GCV26.GLBX` is a contract of `GC.GLBX`
+/// futures month code and year, on the root's venue. `GCV26.XCEC` is a contract of `GC.XCEC`
 /// though GC never rolls through October (`root_of`).
 #[must_use]
 pub fn dated_root_of(contract: InstrumentId) -> Option<InstrumentId> {
@@ -179,7 +179,7 @@ mod tests {
     use super::*;
 
     fn gc() -> InstrumentId {
-        InstrumentId::from("GC.GLBX")
+        InstrumentId::from("GC.XCEC")
     }
 
     fn id(s: &str) -> InstrumentId {
@@ -216,11 +216,11 @@ mod tests {
         assert_eq!(
             table.transitions(),
             [
-                transition("2026-01-28T00:00Z", "GCG26.GLBX", "GCJ26.GLBX"),
-                transition("2026-03-27T00:00Z", "GCJ26.GLBX", "GCM26.GLBX"),
-                transition("2026-05-27T00:00Z", "GCM26.GLBX", "GCQ26.GLBX"),
-                transition("2026-07-29T00:00Z", "GCQ26.GLBX", "GCZ26.GLBX"),
-                transition("2026-11-26T00:00Z", "GCZ26.GLBX", "GCG27.GLBX"),
+                transition("2026-01-28T00:00Z", "GCG26.XCEC", "GCJ26.XCEC"),
+                transition("2026-03-27T00:00Z", "GCJ26.XCEC", "GCM26.XCEC"),
+                transition("2026-05-27T00:00Z", "GCM26.XCEC", "GCQ26.XCEC"),
+                transition("2026-07-29T00:00Z", "GCQ26.XCEC", "GCZ26.XCEC"),
+                transition("2026-11-26T00:00Z", "GCZ26.XCEC", "GCG27.XCEC"),
             ]
         );
     }
@@ -230,7 +230,7 @@ mod tests {
         let table = TransitionTable::of(gc(), at("2026-12-15T00:00Z"), at("2027-02-15T00:00Z"));
         assert_eq!(
             table.transitions(),
-            [transition("2027-01-27T00:00Z", "GCG27.GLBX", "GCJ27.GLBX")]
+            [transition("2027-01-27T00:00Z", "GCG27.XCEC", "GCJ27.XCEC")]
         );
     }
 
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(
             table.slices(),
             [slice(
-                "GCZ26.GLBX",
+                "GCZ26.XCEC",
                 at("2026-07-29T00:00Z"),
                 at("2026-08-31T00:00Z")
             )]
@@ -249,12 +249,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::before_a_transition_its_pre_contract(before("2026-07-29T00:00Z"), "GCQ26.GLBX")]
-    #[case::at_a_transition_its_post_contract(at("2026-07-29T00:00Z"), "GCZ26.GLBX")]
-    #[case::after_a_transition_its_post_contract(at("2026-08-10T14:30Z"), "GCZ26.GLBX")]
+    #[case::before_a_transition_its_pre_contract(before("2026-07-29T00:00Z"), "GCQ26.XCEC")]
+    #[case::at_a_transition_its_post_contract(at("2026-07-29T00:00Z"), "GCZ26.XCEC")]
+    #[case::after_a_transition_its_post_contract(at("2026-08-10T14:30Z"), "GCZ26.XCEC")]
     #[case::before_the_span_the_first_transition_s_pre_contract(
         at("2026-01-02T00:00Z"),
-        "GCQ26.GLBX"
+        "GCQ26.XCEC"
     )]
     fn the_contract_at_a_time_is_the_one_the_transitions_leave_in_front(
         #[case] time: Timestamp,
@@ -269,22 +269,22 @@ mod tests {
         "2026-05-01T00:00Z",
         "2026-08-15T12:00Z",
         vec![
-            slice("GCM26.GLBX", at("2026-05-01T00:00Z"), before("2026-05-27T00:00Z")),
-            slice("GCQ26.GLBX", at("2026-05-27T00:00Z"), before("2026-07-29T00:00Z")),
-            slice("GCZ26.GLBX", at("2026-07-29T00:00Z"), at("2026-08-15T12:00Z")),
+            slice("GCM26.XCEC", at("2026-05-01T00:00Z"), before("2026-05-27T00:00Z")),
+            slice("GCQ26.XCEC", at("2026-05-27T00:00Z"), before("2026-07-29T00:00Z")),
+            slice("GCZ26.XCEC", at("2026-07-29T00:00Z"), at("2026-08-15T12:00Z")),
         ],
     )]
     #[case::without_rolls(
         "2026-08-31T00:00Z",
         "2026-10-23T00:00Z",
-        vec![slice("GCZ26.GLBX", at("2026-08-31T00:00Z"), at("2026-10-23T00:00Z"))],
+        vec![slice("GCZ26.XCEC", at("2026-08-31T00:00Z"), at("2026-10-23T00:00Z"))],
     )]
     #[case::with_a_roll_at_its_end(
         "2026-07-01T00:00Z",
         "2026-07-29T00:00Z",
         vec![
-            slice("GCQ26.GLBX", at("2026-07-01T00:00Z"), before("2026-07-29T00:00Z")),
-            slice("GCZ26.GLBX", at("2026-07-29T00:00Z"), at("2026-07-29T00:00Z")),
+            slice("GCQ26.XCEC", at("2026-07-01T00:00Z"), before("2026-07-29T00:00Z")),
+            slice("GCZ26.XCEC", at("2026-07-29T00:00Z"), at("2026-07-29T00:00Z")),
         ],
     )]
     fn the_slices_of_a_span_end_1_ns_before_each_transition(
@@ -298,8 +298,8 @@ mod tests {
 
     #[rstest]
     #[case::a_cfd("XAUUSD.ICMARKETS")]
-    #[case::a_contract("GCZ26.GLBX")]
-    #[case::a_continuous_series("GC.v.0.GLBX")]
+    #[case::a_contract("GCZ26.XCEC")]
+    #[case::a_continuous_series("GC.v.0.XCEC")]
     fn an_id_without_a_calendar_entry_is_one_slice_on_itself(#[case] plain: &str) {
         let table =
             TransitionTable::of(id(plain), at("2026-01-01T00:00Z"), at("2026-12-31T00:00Z"));
@@ -316,17 +316,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::december_26("GCZ26.GLBX", Some("GC.GLBX"))]
-    #[case::february_27("GCG27.GLBX", Some("GC.GLBX"))]
-    #[case::august_99("GCQ99.GLBX", Some("GC.GLBX"))]
-    #[case::an_illiquid_month("GCV26.GLBX", None)]
-    #[case::the_root("GC.GLBX", None)]
-    #[case::a_one_digit_year("GCZ6.GLBX", None)]
-    #[case::a_three_digit_year("GCZ026.GLBX", None)]
+    #[case::december_26("GCZ26.XCEC", Some("GC.XCEC"))]
+    #[case::february_27("GCG27.XCEC", Some("GC.XCEC"))]
+    #[case::august_99("GCQ99.XCEC", Some("GC.XCEC"))]
+    #[case::an_illiquid_month("GCV26.XCEC", None)]
+    #[case::the_root("GC.XCEC", None)]
+    #[case::a_one_digit_year("GCZ6.XCEC", None)]
+    #[case::a_three_digit_year("GCZ026.XCEC", None)]
     #[case::another_venue("GCZ26.XCME", None)]
-    #[case::a_lowercase_month("GCz26.GLBX", None)]
-    #[case::another_product("SIZ26.GLBX", None)]
-    #[case::a_continuous_series("GC.v.0.GLBX", None)]
+    #[case::a_lowercase_month("GCz26.XCEC", None)]
+    #[case::another_product("SIZ26.XCEC", None)]
+    #[case::a_continuous_series("GC.v.0.XCEC", None)]
     #[case::a_cfd("XAUUSD.ICMARKETS", None)]
     fn only_a_contract_of_a_liquid_month_of_any_year_stands_for_its_root(
         #[case] contract: &str,
@@ -337,19 +337,19 @@ mod tests {
 
     /// Symbology alone: any futures month code, unlike `root_of`.
     #[rstest]
-    #[case::december_26("GCZ26.GLBX", Some("GC.GLBX"))]
-    #[case::february_27("GCG27.GLBX", Some("GC.GLBX"))]
-    #[case::august_99("GCQ99.GLBX", Some("GC.GLBX"))]
-    #[case::october_26_which_gc_never_rolls_through("GCV26.GLBX", Some("GC.GLBX"))]
-    #[case::september_26("GCU26.GLBX", Some("GC.GLBX"))]
-    #[case::a_letter_of_no_month("GCA26.GLBX", None)]
-    #[case::the_root("GC.GLBX", None)]
-    #[case::a_one_digit_year("GCZ6.GLBX", None)]
-    #[case::a_three_digit_year("GCZ026.GLBX", None)]
+    #[case::december_26("GCZ26.XCEC", Some("GC.XCEC"))]
+    #[case::february_27("GCG27.XCEC", Some("GC.XCEC"))]
+    #[case::august_99("GCQ99.XCEC", Some("GC.XCEC"))]
+    #[case::october_26_which_gc_never_rolls_through("GCV26.XCEC", Some("GC.XCEC"))]
+    #[case::september_26("GCU26.XCEC", Some("GC.XCEC"))]
+    #[case::a_letter_of_no_month("GCA26.XCEC", None)]
+    #[case::the_root("GC.XCEC", None)]
+    #[case::a_one_digit_year("GCZ6.XCEC", None)]
+    #[case::a_three_digit_year("GCZ026.XCEC", None)]
     #[case::another_venue("GCZ26.XCME", None)]
-    #[case::a_lowercase_month("GCz26.GLBX", None)]
-    #[case::another_product("SIZ26.GLBX", None)]
-    #[case::a_continuous_series("GC.v.0.GLBX", None)]
+    #[case::a_lowercase_month("GCz26.XCEC", None)]
+    #[case::another_product("SIZ26.XCEC", None)]
+    #[case::a_continuous_series("GC.v.0.XCEC", None)]
     #[case::a_cfd("XAUUSD.ICMARKETS", None)]
     fn a_contract_of_any_month_of_any_year_is_a_dated_contract_of_its_root(
         #[case] contract: &str,
@@ -362,19 +362,19 @@ mod tests {
     #[case::a_time_before_it(
         gc(),
         at("2026-07-28T12:00Z"),
-        Some(transition("2026-07-29T00:00Z", "GCQ26.GLBX", "GCZ26.GLBX"))
+        Some(transition("2026-07-29T00:00Z", "GCQ26.XCEC", "GCZ26.XCEC"))
     )]
     #[case::a_transition_the_one_after_it(
         gc(),
         at("2026-07-29T00:00Z"),
-        Some(transition("2026-11-26T00:00Z", "GCZ26.GLBX", "GCG27.GLBX"))
+        Some(transition("2026-11-26T00:00Z", "GCZ26.XCEC", "GCG27.XCEC"))
     )]
     #[case::the_last_nanosecond_before_a_roll_that_roll(
         gc(),
         before("2026-07-29T00:00Z"),
-        Some(transition("2026-07-29T00:00Z", "GCQ26.GLBX", "GCZ26.GLBX"))
+        Some(transition("2026-07-29T00:00Z", "GCQ26.XCEC", "GCZ26.XCEC"))
     )]
-    #[case::an_id_without_a_calendar_entry_none(id("GCZ26.GLBX"), at("2026-07-28T12:00Z"), None)]
+    #[case::an_id_without_a_calendar_entry_none(id("GCZ26.XCEC"), at("2026-07-28T12:00Z"), None)]
     fn the_transition_after_a_time_is_the_next_roll_of_its_root(
         #[case] id: InstrumentId,
         #[case] time: Timestamp,
@@ -391,29 +391,29 @@ mod tests {
     #[case::a_time_between_rolls_the_earlier_roll(
         gc(),
         at("2026-08-10T14:30Z"),
-        Some(transition("2026-07-29T00:00Z", "GCQ26.GLBX", "GCZ26.GLBX"))
+        Some(transition("2026-07-29T00:00Z", "GCQ26.XCEC", "GCZ26.XCEC"))
     )]
     #[case::a_roll_exactly_at_its_time_that_roll(
         gc(),
         at("2026-07-29T00:00Z"),
-        Some(transition("2026-07-29T00:00Z", "GCQ26.GLBX", "GCZ26.GLBX"))
+        Some(transition("2026-07-29T00:00Z", "GCQ26.XCEC", "GCZ26.XCEC"))
     )]
     #[case::the_nanosecond_after_a_roll_that_roll(
         gc(),
         just_after("2026-07-29T00:00Z"),
-        Some(transition("2026-07-29T00:00Z", "GCQ26.GLBX", "GCZ26.GLBX"))
+        Some(transition("2026-07-29T00:00Z", "GCQ26.XCEC", "GCZ26.XCEC"))
     )]
     #[case::the_last_nanosecond_before_a_roll_the_roll_before(
         gc(),
         before("2026-07-29T00:00Z"),
-        Some(transition("2026-05-27T00:00Z", "GCM26.GLBX", "GCQ26.GLBX"))
+        Some(transition("2026-05-27T00:00Z", "GCM26.XCEC", "GCQ26.XCEC"))
     )]
     #[case::the_first_roll_of_a_year_the_last_roll_of_the_year_before(
         gc(),
         at("2026-01-27T12:00Z"),
-        Some(transition("2025-11-26T00:00Z", "GCZ25.GLBX", "GCG26.GLBX"))
+        Some(transition("2025-11-26T00:00Z", "GCZ25.XCEC", "GCG26.XCEC"))
     )]
-    #[case::an_id_without_a_calendar_entry_none(id("GCZ26.GLBX"), at("2026-08-10T14:30Z"), None)]
+    #[case::an_id_without_a_calendar_entry_none(id("GCZ26.XCEC"), at("2026-08-10T14:30Z"), None)]
     fn the_transition_before_a_time_is_the_last_roll_of_its_root_up_to_it(
         #[case] id: InstrumentId,
         #[case] time: Timestamp,
@@ -439,10 +439,10 @@ mod tests {
     /// Databento's GC.v.0 switches over the stored span, 2026-01-26 to 2026-10-23, on the day the
     /// expiration in the stored daily definitions moves to the next contract.
     const DATABENTO_SWITCHES: [(&str, &str, &str); 4] = [
-        ("2026-01-30", "GCG26.GLBX", "GCJ26.GLBX"),
-        ("2026-03-30", "GCJ26.GLBX", "GCM26.GLBX"),
-        ("2026-05-29", "GCM26.GLBX", "GCQ26.GLBX"),
-        ("2026-07-31", "GCQ26.GLBX", "GCZ26.GLBX"),
+        ("2026-01-30", "GCG26.XCEC", "GCJ26.XCEC"),
+        ("2026-03-30", "GCJ26.XCEC", "GCM26.XCEC"),
+        ("2026-05-29", "GCM26.XCEC", "GCQ26.XCEC"),
+        ("2026-07-31", "GCQ26.XCEC", "GCZ26.XCEC"),
     ];
 
     fn weekdays_after(from: civil::Date, to: civil::Date) -> usize {

@@ -7,9 +7,9 @@
 //! - Gold spot candles as 1-minute bars (`XAU/USD-COMMODITIES.LSEDGE`), a series LSE serves only as
 //!   candles.
 //! - Five minutes of the S&P 500's values as quotes (`SPX-INDICES.LSEDGE`).
-//! - The trades and quotes of GCZ6 (`GCZ26.GLBX`) from LSE's CME Globex.
+//! - The trades and quotes of GCZ6 (`GCZ26.XCEC`) from LSE's CME Globex.
 //! - On Wednesday 25 November 2026, the trades of OG's 3500 put of January 2027
-//!   (`OGF27 P3500.GLBX`) from LSE's CME Globex, and the option series of gold's third Friday
+//!   (`OGF27 P3500.XCEC`) from LSE's CME Globex, and the option series of gold's third Friday
 //!   weekly OG3 at its nearest expiry, its contracts' definitions from Databento by product.
 //! - The trades and 1-minute bars of AAPL's 355 call of 20 November 2026 from LSE's US options
 //!   (`AAPL  261120C00355000.OPRA`).
@@ -61,9 +61,9 @@ const GOLD: &str = "GOLD-FUTURES.LSEDGE";
 const US10Y: &str = "US10Y-FUTURES.LSEDGE";
 const GOLD_SPOT: &str = "XAU/USD-COMMODITIES.LSEDGE";
 const SPX: &str = "SPX-INDICES.LSEDGE";
-const GCZ26: &str = "GCZ26.GLBX";
+const GCZ26: &str = "GCZ26.XCEC";
 const AAPL_CALL: &str = "AAPL  261120C00355000.OPRA";
-const OGF27_P3500: &str = "OGF27 P3500.GLBX";
+const OGF27_P3500: &str = "OGF27 P3500.XCEC";
 
 fn lse_rows(source: &str, symbol: &str) -> CustomSeries {
     let metadata = nautilus_core::Params::new(
@@ -538,7 +538,7 @@ async fn a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento
     let dir = tempfile::tempdir().unwrap();
     let series = OptionSeries::new(
         NautilusDataType::TradeTick,
-        InstrumentId::from("GC.GLBX"),
+        InstrumentId::from("GC.XCEC"),
         vec![OptionProduct::new("OG3").unwrap()],
         NonZeroUsize::MIN,
     )
@@ -602,7 +602,7 @@ async fn a_day_of_an_option_series_fills_from_lse_its_definitions_from_databento
     );
     let call: Vec<_> = trades
         .iter()
-        .filter(|t| t.instrument_id == InstrumentId::from("OG3Z26 C3700.GLBX"))
+        .filter(|t| t.instrument_id == InstrumentId::from("OG3Z26 C3700.XCEC"))
         .map(|t| (t.price, t.size, t.aggressor_side))
         .collect();
     assert_eq!(

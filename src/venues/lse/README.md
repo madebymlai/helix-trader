@@ -4,21 +4,21 @@
 
 ## Venues and keys
 
-| Venue    | Instruments                           | Definitions                         | History and live | Execution             | Environment key                       |
-| -------- | ------------------------------------- | ----------------------------------- | ---------------- | --------------------- | ------------------------------------- |
-| `LSEDGE` | LSE derived series                    | Manual catalog only                 | LSE              | None (data-only)      | `LSE_API_KEY`                         |
-| `GLBX`   | CME Globex futures/options (L1 to L3) | [Databento](../databento/README.md) | LSE              | [IB](../ib/README.md) | `LSE_CME_API_KEY` (CME Group plan)    |
-| `XNAS`   | Nasdaq TotalView equities (L1 to L3)  | Databento                           | LSE              | IB                    | `LSE_NASDAQ_API_KEY` (Nasdaq plan)    |
-| `OPRA`   | US equity/index options               | Databento                           | LSE              | IB                    | `LSE_API_KEY` (included on free plan) |
+| Venue                          | Instruments                           | Definitions                         | History and live | Execution             | Environment key                       |
+| ------------------------------ | ------------------------------------- | ----------------------------------- | ---------------- | --------------------- | ------------------------------------- |
+| `LSEDGE`                       | LSE derived series                    | Manual catalog only                 | LSE              | None (data-only)      | `LSE_API_KEY`                         |
+| `XCME`, `XCBT`, `XNYM`, `XCEC` | CME Globex futures/options (L1 to L3) | [Databento](../databento/README.md) | LSE              | [IB](../ib/README.md) | `LSE_CME_API_KEY` (CME Group plan)    |
+| `XNAS`                         | Nasdaq TotalView equities (L1 to L3)  | Databento                           | LSE              | IB                    | `LSE_NASDAQ_API_KEY` (Nasdaq plan)    |
+| `OPRA`                         | US equity/index options               | Databento                           | LSE              | IB                    | `LSE_API_KEY` (included on free plan) |
 
-Set keys in the environment or `.env` ([routing table](../mod.rs)). `fill-catalog` reads a key only when data is missing; `live` reads it when building the client. `GLBX`, `XNAS`, and `OPRA` fills also require `DATABENTO_API_KEY` for definitions ([Databento](../databento/README.md)). See [LSE credentials](../../../crates/lse/README.md#credentials) for per-endpoint auth details.
+Set keys in the environment or `.env` ([routing table](../mod.rs)). `fill-catalog` reads a key only when data is missing; `live` reads it when building the client. CME Group, `XNAS`, and `OPRA` fills also require `DATABENTO_API_KEY` for definitions ([Databento](../databento/README.md)). See [LSE credentials](../../../crates/lse/README.md#credentials) for per-endpoint auth details.
 
 ## Refused series
 
 Preflight rejects series unsupported by LSE history (`venues::serves`, `lse::serves`) before connecting, and live warmup skips them:
 
 - Unsupported bar widths, non-`LAST` bar prices, or daily/weekly/monthly LSE candles (LSE daily+ candles omit close times and aggregate minute bars; build daily+ bars as `INTERNAL` composite bars `from` `1-MINUTE` or `4-HOUR` `EXTERNAL` candles instead).
-- External bars on `GLBX` or `XNAS`.
+- External bars on a CME Group venue or `XNAS`.
 - Trades on indices (indices publish quotes/values only).
 - Custom series with `source = "options_chain"` (snapshot-only, no history).
 
@@ -36,10 +36,12 @@ Derived market series support `1-SECOND-LAST-EXTERNAL` through `4-HOUR-LAST-EXTE
 
 Format instrument IDs as `<SYMBOL>-<MARKET>.LSEDGE` (`GOLD-FUTURES.LSEDGE`; see [LSE instruments](../../../crates/lse/README.md#instruments)). Because LSE publishes no definitions, write `IndexInstrument` definitions into the catalog manually using `ParquetDataCatalog::write_instruments` stamped at Unix epoch `0` with precision fine enough for LSE's prices (coarser precisions fail the fill rather than rounding).
 
-### GLBX
+### CME Group venues
 
-- **Futures**: Use Databento two-digit year IDs (`GCZ26.GLBX`). Continuous symbols (`GC.v.0.GLBX`) are rejected; declare calendar roots (`GC.GLBX`; see [Rolls](../../rolls/README.md)). Supports trades (with CME aggressor sides), quotes, 10-level book depths (L2), and L3 book deltas (framed with `F_LAST`).
-- **Options**: Use Databento IDs (`OGF27 P3500.GLBX`, underlying `GCG27`, 100 oz multiplier). Supports trades with aggressor sides.
+A CME Globex contract is keyed under its CME Group exchange's MIC, `XCME` (CME), `XCBT` (CBOT), `XNYM` (NYMEX), or `XCEC` (COMEX), as Databento writes its definition's exchange and IB's adapter maps its exchange (`lse::CmeGroupVenue`). LSE names no contract's exchange, so its client keeps the MIC of the ID it is asked by.
+
+- **Futures**: Use Databento two-digit year IDs (`GCZ26.XCEC`). Continuous symbols (`GC.v.0.XCEC`) are rejected; declare calendar roots (`GC.XCEC`; see [Rolls](../../rolls/README.md)). Supports trades (with CME aggressor sides), quotes, 10-level book depths (L2), and L3 book deltas (framed with `F_LAST`).
+- **Options**: Use Databento IDs (`OGF27 P3500.XCEC`, underlying `GCG27`, 100 oz multiplier). Supports trades with aggressor sides.
 - **Timestamps**: LSE history stamps CME trades at exchange time, earlier than Databento's `ts_recv` timestamps (see [LSE live CME](../../../crates/lse/README.md#live-cme-globex)).
 - **Plan limits**: CME Group Lite+ covers 12 years of L1 only (`history-limit` earlier; `level-required` naming CME Group Standard for L2/L3).
 
@@ -75,16 +77,16 @@ LSE reference collections (21 datasets), macro releases/yields, and corporate-ac
 
 ## Live
 
-LSE streams live data for all four venues (`LSEDGE` read-only; `GLBX`, `XNAS`, `OPRA` executed via IB). Preflight rejects (`venues::streams`, `lse::streams`):
+LSE streams live data for all its venues (`LSEDGE` read-only; the CME Group venues, `XNAS`, `OPRA` executed via IB). Preflight rejects (`venues::streams`, `lse::streams`):
 
-- External bars on all four venues (use `INTERNAL` bars built from quotes or trades).
+- External bars on all its venues (use `INTERNAL` bars built from quotes or trades).
 - `LSEDGE` trades or books, `OPRA` quotes or books, and all `LseRow` reference series.
 
 ### Live definitions and streams
 
-- **Definitions**: `LSEDGE` definitions load from the local catalog via warmup (missing definitions fail warmup and subscription). `GLBX`, `XNAS`, and `OPRA` definitions come from IB on connect (IB `OPRA` live definitions remain unverified on a live gateway).
+- **Definitions**: `LSEDGE` definitions load from the local catalog via warmup (missing definitions fail warmup and subscription). CME Group, `XNAS`, and `OPRA` definitions come from IB on connect (IB `OPRA` live definitions remain unverified on a live gateway).
 - **`LSEDGE` quotes**: Zero-size bid/ask quotes from LSE sockets (`data-ws`, `london-ws`, `tsx-ws`; see [LSE live quotes](../../../crates/lse/README.md#live-quotes)). Non-index quote series have no history, so warmup logs `400 data-unavailable` and features warm on live ticks. Startup fails on bad keys, extra connections, unlisted symbols (such as Canadian stocks other than `NVDA.TO` on `tsx-ws`), or exceeding per-connection symbol caps (16 on free keys).
-- **`GLBX` streams**: Level 1 quotes/trades, Level 2 depths, and Level 3 deltas on LSE's CME stream (`LSE_CME_API_KEY`), stamped at LSE receipt time. On Lite+ keys, L2/L3 subscriptions are refused after startup with WebSocket close `1008` ("CME Levels 2 and 3 need CME Standard or above"), logged as an error while streaming no book data.
+- **CME Group streams**: Level 1 quotes/trades, Level 2 depths, and Level 3 deltas on LSE's CME stream (`LSE_CME_API_KEY`), stamped at LSE receipt time. On Lite+ keys, L2/L3 subscriptions are refused after startup with WebSocket close `1008` ("CME Levels 2 and 3 need CME Standard or above"), logged as an error while streaming no book data.
 - **`XNAS` streams**: Nasdaq stream (`LSE_NASDAQ_API_KEY`) using raw tickers; sequence gaps log and continue.
 - **`OPRA` trades**: Unsigned option trades via per-underlying `data-ws` chains (1 subscription per underlying; emits only new trades during US option hours).
 
@@ -92,12 +94,12 @@ LSE streams live data for all four venues (`LSEDGE` read-only; `GLBX`, `XNAS`, `
 
 Live option series pass `option_underlyings` to LSE's client ([Option series live](../../option_series/README.md#live)):
 
-- `GLBX` opens the CME stream with `LSE_CME_API_KEY` (missing key fails node build) and streams option trades with aggressor sides at Level 1. Unlisted strikes warn once and stream nothing.
+- A CME Group venue's series opens the CME stream with `LSE_CME_API_KEY` (missing key fails node build) and streams option trades with aggressor sides at Level 1. Unlisted strikes warn once and stream nothing.
 - `OPRA` registers one `data-ws` chain subscription per underlying, counted against the key's subscription cap at connect.
 
 ### Stream limits
 
-Exceeding a CME plan's concurrent contract cap causes LSE to close the WebSocket with code `1008` (non-reconnecting). For `GLBX` option series, Helix queries `/v3/usage` before startup (`venues::stream_limits`) and rejects or shuts down runs whose active options, backing futures, and other `GLBX` quote/trade/internal-bar inputs exceed the plan limit (counted per process, excluding external runs on the same key).
+Exceeding a CME plan's concurrent contract cap causes LSE to close the WebSocket with code `1008` (non-reconnecting). For CME Group option series, Helix queries `/v3/usage` before startup (`venues::stream_limits`) and rejects or shuts down runs whose active options, backing futures, and other CME Group quote/trade/internal-bar inputs, counted across the four MICs, exceed the plan limit (counted per process, excluding external runs on the same key).
 
 ## Backtest
 

@@ -39,26 +39,26 @@ The strategy claims external orders only for its traded instruments (`[trade].in
 Each instrument's venue selects its live data client and execution broker from the [routing table](../venues/mod.rs):
 
 - **OKX, IC Markets, Pepperstone**: Both live data and execution route to their own clients.
-- **`LSEDGE`, `GLBX`, `XNAS`, `OPRA`**: Live data routes to [LSE](../venues/lse/README.md). `LSEDGE` has no broker; `GLBX`, `XNAS`, and `OPRA` execute through IB.
+- **`LSEDGE`, the CME Group venues (`XCME`, `XCBT`, `XNYM`, `XCEC`), `XNAS`, `OPRA`**: Live data routes to [LSE](../venues/lse/README.md). `LSEDGE` has no broker; the CME Group venues, `XNAS`, and `OPRA` execute through IB.
 - **All other venues**: Live data routes to IB's data client by explicit venue route (`RoutingConfig::venues`), and execution routes to IB as the default execution client.
 
 Helix does not configure a default data client. Nautilus' data engine assigns the first data client registered without venue routes as default in `HashMap` order, so nothing in Helix relies on default data routing: every venue has an explicit route, and client-targeted requests (warmup definitions, roller post-roll contracts) name their client directly. `src/venues/mod.rs` tests routing under both client registration orders.
 
 ### Definitions and position modes
 
-- **Definitions**: For `GLBX`, `XNAS`, and `OPRA`, IB loads contracts on connect and caches their definitions (including OPRA multipliers from IB contract details, 100 for standard contracts) before the strategy starts. Because LSE publishes no definitions, `LSEDGE` definitions come from the local catalog via warmup requests (`strategy::warmup`).
+- **Definitions**: For the CME Group venues, `XNAS`, and `OPRA`, IB loads contracts on connect and caches their definitions (including OPRA multipliers from IB contract details, 100 for standard contracts) before the strategy starts. Because LSE publishes no definitions, `LSEDGE` definitions come from the local catalog via warmup requests (`strategy::warmup`).
 - **Position modes**: Live nodes inherit each broker's account mode (`venues::oms_type`): netting on IB and OKX, hedging on IC Markets and Pepperstone. Backtests mirror these modes.
 
 ### Series preflight check
 
 Before connecting, `live` verifies every subscribed series (bar sources, tick series, traded instrument quotes, and conversion pairs) against what each venue's live data client actually streams (`venues::streams`). Unsupported series fail startup immediately instead of starting silently deaf (Nautilus' default `log_not_implemented` only logs a warning without notifying the strategy).
 
-| Venue                                  | Streamed live data                                                                                         |
-| -------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| IC Markets, Pepperstone                | Quotes only ([IC Markets](../venues/ic/README.md))                                                         |
-| OKX                                    | Quotes, trades, candles, L2 book ([OKX](../venues/okx/README.md#live-data))                                |
-| IB                                     | Quotes, trades, external time bars (>= 5s), L2 book deltas ([IB](../venues/ib/README.md#live-data))        |
-| LSE (`LSEDGE`, `GLBX`, `XNAS`, `OPRA`) | See [LSE live](../venues/lse/README.md#live) (no candles; use `INTERNAL` bars built from quotes or trades) |
+| Venue                                     | Streamed live data                                                                                         |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| IC Markets, Pepperstone                   | Quotes only ([IC Markets](../venues/ic/README.md))                                                         |
+| OKX                                       | Quotes, trades, candles, L2 book ([OKX](../venues/okx/README.md#live-data))                                |
+| IB                                        | Quotes, trades, external time bars (>= 5s), L2 book deltas ([IB](../venues/ib/README.md#live-data))        |
+| LSE (`LSEDGE`, CME Group, `XNAS`, `OPRA`) | See [LSE live](../venues/lse/README.md#live) (no candles; use `INTERNAL` bars built from quotes or trades) |
 
 Book subscriptions use each venue's native format (`venues::book_format`; see [Strategy bars and ticks](../strategy/README.md#bars-and-ticks)). For example, IB book depth is rejected while IB deltas and OKX book depth/deltas are accepted.
 
@@ -66,8 +66,8 @@ Custom series are checked against their type's live source (`venues::streams_cus
 
 ### Option series and futures roots
 
-- **Option series**: Preflight rejects option series whose live definitions client is unavailable (IB is required for `GLBX` and `OPRA`, with unambiguous venue mappings; see [IB option series](../venues/ib/README.md#option-series)), missing LSE API keys, or `GLBX` sets exceeding the CME plan's stream limit (see [LSE stream limits](../venues/lse/README.md#stream-limits)). Contracts load once the node starts; see [Option series live](../option_series/README.md#live).
-- **Futures roots**: Startup loads the current and next contracts; the strategy's roller requests upcoming contracts ahead of each roll from the live definitions client (IB for `GLBX`). Live continuous root bars are rejected because future roll prices are unknown; use dated-contract bars or rolled root ticks instead. See [Rolls](../rolls/README.md).
+- **Option series**: Preflight rejects option series whose live definitions client is unavailable (IB is required for the CME Group venues and `OPRA`, with unambiguous venue mappings; see [IB option series](../venues/ib/README.md#option-series)), missing LSE API keys, or CME Group sets exceeding the CME plan's stream limit (see [LSE stream limits](../venues/lse/README.md#stream-limits)). Contracts load once the node starts; see [Option series live](../option_series/README.md#live).
+- **Futures roots**: Startup loads the current and next contracts; the strategy's roller requests upcoming contracts ahead of each roll from the live definitions client (IB for the CME Group venues). Live continuous root bars are rejected because future roll prices are unknown; use dated-contract bars or rolled root ticks instead. See [Rolls](../rolls/README.md).
 
 ## FX conversions
 

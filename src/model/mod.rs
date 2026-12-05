@@ -367,10 +367,10 @@ mod tests {
     }
 
     const GOLD_BARS: &str = r#"{ data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "MINUTE", price_type = "MID" } }"#;
-    const GC_TRADES: &str = r#"{ data = "trades", instrument_id = "GC.GLBX" }"#;
+    const GC_TRADES: &str = r#"{ data = "trades", instrument_id = "GC.XCEC" }"#;
     /// The GC root's MID bars, which Nautilus never builds. It builds a root's bars from the
     /// trades of its contracts.
-    const GC_ROOT_BARS: &str = r#"{ data = "bars", instrument_id = "GC.GLBX", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } }"#;
+    const GC_ROOT_BARS: &str = r#"{ data = "bars", instrument_id = "GC.XCEC", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } }"#;
     const GOLD_HOURS: &str = r#"{ data = "bars", instrument_id = "XAUUSD.ICMARKETS", bar_spec = { step = 1, aggregation = "HOUR", price_type = "MID" } }"#;
     const GOLD_QUOTES: &str = r#"{ data = "quotes", instrument_id = "XAUUSD.ICMARKETS" }"#;
 
@@ -481,7 +481,7 @@ mod tests {
         &[GOLD_BARS, GC_TRADES],
         TIME_ONLY,
         "data.series[1]",
-        "TradeTick of GC.GLBX",
+        "TradeTick of GC.XCEC",
         None
     )]
     #[case::listed_and_read_by_neither_a_feature_nor_the_target_atr(
@@ -489,7 +489,7 @@ mod tests {
         &[GOLD_BARS, GC_TRADES],
         BRACKET,
         "data.series[1]",
-        "TradeTick of GC.GLBX",
+        "TradeTick of GC.XCEC",
         None
     )]
     #[case::read_and_not_listed(
@@ -497,7 +497,7 @@ mod tests {
         &[GOLD_BARS],
         TIME_ONLY,
         "data.series",
-        "TradeTick of GC.GLBX",
+        "TradeTick of GC.XCEC",
         None
     )]
     #[case::bars_on_a_root_not_built_from_its_trades(
@@ -505,7 +505,7 @@ mod tests {
         &[GC_ROOT_BARS],
         TIME_ONLY,
         "data.series[0]",
-        "GC.GLBX-1-HOUR-MID-INTERNAL",
+        "GC.XCEC-1-HOUR-MID-INTERNAL",
         None
     )]
     #[case::a_custom_series_read_and_not_listed(
@@ -568,7 +568,7 @@ mod tests {
             of_missing.contains("XAGUSD.ICMARKETS-1-HOUR-MID-INTERNAL"),
             "{of_missing}"
         );
-        assert!(of_unread.contains("TradeTick of GC.GLBX"), "{of_unread}");
+        assert!(of_unread.contains("TradeTick of GC.XCEC"), "{of_unread}");
     }
 
     #[rstest]
@@ -619,7 +619,7 @@ mod tests {
             panic!("not one duplicate naming the series: {err}");
         };
         assert_eq!(field, "data.series[2]");
-        assert!(value.contains("TradeTick of GC.GLBX"), "{value}");
+        assert!(value.contains("TradeTick of GC.XCEC"), "{value}");
     }
 
     #[rstest]

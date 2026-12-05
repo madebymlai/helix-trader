@@ -476,15 +476,15 @@ fn levels_across_the_roll(identifier: &str) -> [Option<Vec<f64>>; 4] {
     let mut probe = registered_at(start.into());
     let features = last_level(&levels("yields", identifier));
     features.register(&mut probe);
-    features.handle_custom(&point(&yields_type("GCZ26.GLBX"), 0.25));
-    features.handle_custom(&point(&yields_type("GCG27.GLBX"), 0.75));
+    features.handle_custom(&point(&yields_type("GCZ26.XCEC"), 0.25));
+    features.handle_custom(&point(&yields_type("GCG27.XCEC"), 0.75));
     let before_the_roll = features.values();
 
-    features.roll(&Transition::after(id("GC.GLBX"), start).unwrap());
+    features.roll(&Transition::after(id("GC.XCEC"), start).unwrap());
     let rolled = features.values();
-    features.handle_custom(&point(&yields_type("GCZ26.GLBX"), -0.25));
+    features.handle_custom(&point(&yields_type("GCZ26.XCEC"), -0.25));
     let after_the_pre_contract = features.values();
-    features.handle_custom(&point(&yields_type("GCG27.GLBX"), 1.0));
+    features.handle_custom(&point(&yields_type("GCG27.XCEC"), 1.0));
 
     [
         before_the_roll,
@@ -495,8 +495,8 @@ fn levels_across_the_roll(identifier: &str) -> [Option<Vec<f64>>; 4] {
 }
 
 #[rstest]
-#[case::of_the_root("GC.GLBX", [Some(0.25), None, None, Some(1.0)])]
-#[case::of_a_contract("GCZ26.GLBX", [Some(0.25), Some(0.25), Some(-0.25), Some(-0.25)])]
+#[case::of_the_root("GC.XCEC", [Some(0.25), None, None, Some(1.0)])]
+#[case::of_a_contract("GCZ26.XCEC", [Some(0.25), Some(0.25), Some(-0.25), Some(-0.25)])]
 fn a_last_value_of_a_roots_custom_series_reads_the_contract_in_front_and_is_cold_after_its_roll(
     #[case] series: &str,
     #[case] levels: [Option<f64>; 4],
@@ -997,9 +997,9 @@ fn a_feature_on_several_series_gets_each_of_their_updates_in_the_order_it_comes(
 
 /// GCZ26 stands for the root GC from 2026-11-25 until the root rolls into GCG27 at 00:00 UTC on
 /// 2026-11-26 (`rolls/README.md`).
-const GC: &str = "GC.GLBX";
-const GCZ26: &str = "GCZ26.GLBX";
-const GCG27: &str = "GCG27.GLBX";
+const GC: &str = "GC.XCEC";
+const GCZ26: &str = "GCZ26.XCEC";
+const GCG27: &str = "GCG27.XCEC";
 
 fn before_gcs_roll() -> jiff::Timestamp {
     "2026-11-25T23:00:00Z".parse().unwrap()
@@ -1713,7 +1713,7 @@ fn option_series(
 }
 
 fn gold_options(products: &[&str], expiries: usize) -> Series {
-    option_series(NautilusDataType::TradeTick, "GC.GLBX", products, expiries)
+    option_series(NautilusDataType::TradeTick, "GC.XCEC", products, expiries)
 }
 
 fn reading_options(series: &[Series]) -> Rc<FeatureSet> {
@@ -1778,8 +1778,8 @@ fn the_fingerprint_changes_with_the_option_series_a_feature_reads() {
         gold_options(&["OG"], 2),
         gold_options(&["OG1", "OG"], 2),
         gold_options(&["OG", "OG1"], 1),
-        option_series(NautilusDataType::QuoteTick, "GC.GLBX", &["OG", "OG1"], 2),
-        option_series(NautilusDataType::TradeTick, "SI.GLBX", &["OG", "OG1"], 2),
+        option_series(NautilusDataType::QuoteTick, "GC.XCEC", &["OG", "OG1"], 2),
+        option_series(NautilusDataType::TradeTick, "SI.XCEC", &["OG", "OG1"], 2),
     ] {
         assert_ne!(base, fingerprint(other.clone()), "{other}");
     }

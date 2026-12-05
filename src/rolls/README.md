@@ -6,8 +6,8 @@ The roll calendar maps futures roots to dated contracts. Nautilus data providers
 
 A root is any instrument listed in [`calendar.toml`](calendar.toml). All other instruments (including dated contracts and vendor continuous symbols) map to themselves.
 
-- **No vendor continuous symbols**: Providers do not serve vendor continuous symbols such as `GC.v.0.GLBX` (LSE rejects them; see [Databento](../venues/databento/README.md)). Declare the calendar root (`GC.GLBX`) instead.
-- **Symbology vs. roll schedule**: `dated_root_of` checks whether a dated contract belongs to a root across all month codes, independent of which months the roll calendar trades. For example, an option series on `GC.GLBX` can read options on `GCV26`, even though GC never rolls through October ([Option series](../option_series/README.md#contract-set)).
+- **No vendor continuous symbols**: Providers do not serve vendor continuous symbols such as `GC.v.0.XCEC` (LSE rejects them; see [Databento](../venues/databento/README.md)). Declare the calendar root (`GC.XCEC`) instead.
+- **Symbology vs. roll schedule**: `dated_root_of` checks whether a dated contract belongs to a root across all month codes, independent of which months the roll calendar trades. For example, an option series on `GC.XCEC` can read options on `GCV26`, even though GC never rolls through October ([Option series](../option_series/README.md#contract-set)).
 - **Custom series on a root**: If a custom series uses a root's instrument ID as its identifier, it rolls with the root: each slice reads under the active dated contract's ID (`CustomSeries::at`). Any other identifier stays fixed.
 
 ## Transitions and slices

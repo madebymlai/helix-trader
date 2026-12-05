@@ -1,6 +1,6 @@
 //! Option series: the contracts of an option underlying's products a strategy reads at each moment.
 //!
-//! A strategy's config names an option underlying on its venue (`GC.GLBX`, `SPX.OPRA`), the option
+//! A strategy's config names an option underlying on its venue (`GC.XCEC`, `SPX.OPRA`), the option
 //! products to read on it (CME product codes, OPRA roots) and how many of the nearest expiries to
 //! read across them (`OptionSeries`). The set rule (`set_at`) turns that into the contracts read at
 //! a time, from the definitions known then. The rotator (`Rotator`) tells a strategy each time the
@@ -68,9 +68,9 @@ impl Display for OptionProduct {
 /// An option series a strategy reads: one data kind of the contracts of `products` on
 /// `underlying`, at its `expiries` nearest expiries.
 ///
-/// In `[data] series` it is written `{ data = "trades", option_underlying = "GC.GLBX", products =
+/// In `[data] series` it is written `{ data = "trades", option_underlying = "GC.XCEC", products =
 /// ["OG", "OG1"], expiries = 2 }`. The underlying is a futures root of the roll calendar
-/// (`GC.GLBX`), whose options sit on its dated contracts, or any other underlying (`SPX.OPRA`),
+/// (`GC.XCEC`), whose options sit on its dated contracts, or any other underlying (`SPX.OPRA`),
 /// as an option's definition names it (`README.md`). It is built only through `new`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OptionSeries {
@@ -265,7 +265,7 @@ impl OptionSeries {
     }
 }
 
-/// Writes the series as declared, `TradeTick of the options on GC.GLBX of OG, OG1 at their 2
+/// Writes the series as declared, `TradeTick of the options on GC.XCEC of OG, OG1 at their 2
 /// nearest expiries`.
 impl Display for OptionSeries {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

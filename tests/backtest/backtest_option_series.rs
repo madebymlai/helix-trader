@@ -1,10 +1,10 @@
-//! Tests option series in a dataset run, on GLBX and OPRA.
+//! Tests option series in a dataset run, on XCEC and OPRA.
 //!
-//! The catalog defines gold's options on GLBX and SPXW's on OPRA, as fill-catalog stores
+//! The catalog defines gold's options on XCEC and SPXW's on OPRA, as fill-catalog stores
 //! Databento's definitions, each once, known from its `ts_init`. The run is from 00:00 on Monday
 //! 28 December 2026 to 00:00 on Thursday 31 December, the definitions refreshed at midnight UTC.
 //!
-//! On GLBX, the series reads OG and its Friday weekly OG1 on GC at their nearest expiry:
+//! On XCEC, the series reads OG and its Friday weekly OG1 on GC at their nearest expiry:
 //! - OGF27's 3700 call and put, the monthly's, until it expires at 18:30 on the 28th.
 //! - Then OG1F27's 3700 call, the weekly's, expiring between the two monthlies, at 18:30 on the
 //!   30th. Its 3800 call, listed at 15:00 on the 28th, joins at the refresh at midnight.
@@ -14,7 +14,7 @@
 //! decoder gives its options, at its nearest expiry: its 6000 call expiring at 21:00 on the 29th,
 //! then its January 6000 call.
 //!
-//! GLBX's trades carry the side the source records, OPRA's none. The catalog also stores trades
+//! XCEC's trades carry the side the source records, OPRA's none. The catalog also stores trades
 //! of each contract while it is out of the set, which the run must not hand any feature: OG1F27's
 //! 3700 call at 09:00 on the 28th, its 3800 call at 22:00, OGG27's at 10:00 on the 30th, and
 //! SPXW's January call at 15:00 on the 29th.
@@ -58,15 +58,15 @@ use crate::common::{
     ic, ts,
 };
 
-const OGF27_C: &str = "OGF27 C3700.GLBX";
-const OGF27_P: &str = "OGF27 P3700.GLBX";
-const OG1F27_C: &str = "OG1F27 C3700.GLBX";
-const OG1F27_LATE: &str = "OG1F27 C3800.GLBX";
-const OGG27_C: &str = "OGG27 C3700.GLBX";
+const OGF27_C: &str = "OGF27 C3700.XCEC";
+const OGF27_P: &str = "OGF27 P3700.XCEC";
+const OG1F27_C: &str = "OG1F27 C3700.XCEC";
+const OG1F27_LATE: &str = "OG1F27 C3800.XCEC";
+const OGG27_C: &str = "OGG27 C3700.XCEC";
 const SPXW: &str = "SPXW  261229C06000000.OPRA";
 const SPXW_JAN: &str = "SPXW  270115C06000000.OPRA";
-const GCG27: &str = "GCG27.GLBX";
-const GCJ27: &str = "GCJ27.GLBX";
+const GCG27: &str = "GCG27.XCEC";
+const GCJ27: &str = "GCJ27.XCEC";
 
 const OGF27: &str = "2026-12-28T18:30:00Z";
 const OG1F27: &str = "2026-12-30T18:30:00Z";
@@ -221,7 +221,7 @@ fn options(underlying: &str, products: &[&str], expiries: usize) -> OptionSeries
 }
 
 fn gold() -> OptionSeries {
-    options("GC.GLBX", &["OG", "OG1"], 1)
+    options("GC.XCEC", &["OG", "OG1"], 1)
 }
 
 fn spxw() -> OptionSeries {
@@ -454,27 +454,27 @@ fn seen_of_gold_and_spxw() -> Vec<Seen> {
     use AggressorSide::{Buy, NoAggressor, Sell};
 
     vec![
-        set("GC.GLBX", &[(OGF27_C, "3700.0"), (OGF27_P, "3700.0")], &[]),
+        set("GC.XCEC", &[(OGF27_C, "3700.0"), (OGF27_P, "3700.0")], &[]),
         set("SPXW.OPRA", &[(SPXW, "6000.00")], &[]),
         traded(OGF27_C, Buy),
         traded(OGF27_P, Sell),
         traded(SPXW, NoAggressor),
         traded(SPXW, NoAggressor),
-        set("GC.GLBX", &[(OG1F27_C, "3700.0")], &[OGF27_C, OGF27_P]),
+        set("GC.XCEC", &[(OG1F27_C, "3700.0")], &[OGF27_C, OGF27_P]),
         traded(OG1F27_C, Sell),
-        set("GC.GLBX", &[(OG1F27_LATE, "3800.0")], &[]),
+        set("GC.XCEC", &[(OG1F27_LATE, "3800.0")], &[]),
         traded(OG1F27_LATE, Buy),
         traded(SPXW, NoAggressor),
         set("SPXW.OPRA", &[(SPXW_JAN, "6000.00")], &[SPXW]),
         traded(OG1F27_C, Sell),
         traded(SPXW_JAN, NoAggressor),
         traded(SPXW_JAN, NoAggressor),
-        set("GC.GLBX", &[(OGG27_C, "3700.0")], &[OG1F27_C, OG1F27_LATE]),
+        set("GC.XCEC", &[(OGG27_C, "3700.0")], &[OG1F27_C, OG1F27_LATE]),
         traded(OGG27_C, Buy),
     ]
 }
 
-/// The flow is GLBX's volume by its sides and OPRA's by the tick rule: SPXW's second trade is up,
+/// The flow is XCEC's volume by its sides and OPRA's by the tick rule: SPXW's second trade is up,
 /// its third down, and its January call's first, after December's left, has none, its second up. The first decision
 /// with a trade read is at 12:00 on the 28th, 10 ms after the grid time.
 #[rstest]
@@ -504,7 +504,7 @@ fn the_dataset_rows_carry_the_feature_of_the_sets() {
 /// on the 30th is the OG series' alone, and its trade at 20:00 both series', read once.
 #[rstest]
 fn a_trade_of_a_contract_in_two_sets_a_feature_reads_comes_once() {
-    let (_, seen) = run(&[gold(), options("GC.GLBX", &["OG"], 1)], definitions()).unwrap();
+    let (_, seen) = run(&[gold(), options("GC.XCEC", &["OG"], 1)], definitions()).unwrap();
 
     let trades: Vec<String> = seen
         .into_iter()
@@ -529,10 +529,10 @@ fn a_trade_of_a_contract_in_two_sets_a_feature_reads_comes_once() {
 
 /// The catalog defines no OGX, and its SO options are on silver's future, SIH27.
 #[rstest]
-#[case::a_product_no_definition_names(options("GC.GLBX", &["OG", "OGX"], 1), &["OGX", "GLBX"])]
+#[case::a_product_no_definition_names(options("GC.XCEC", &["OG", "OGX"], 1), &["OGX", "XCEC"])]
 #[case::a_product_on_another_underlying(
-    options("GC.GLBX", &["OG", "SO"], 1),
-    &["SO", "SIH27.GLBX", "GC.GLBX"]
+    options("GC.XCEC", &["OG", "SO"], 1),
+    &["SO", "SIH27.XCEC", "GC.XCEC"]
 )]
 fn a_run_of_a_series_naming_a_product_the_catalog_defines_no_option_of_on_its_underlying_is_refused(
     #[case] series: OptionSeries,
@@ -540,7 +540,7 @@ fn a_run_of_a_series_naming_a_product_the_catalog_defines_no_option_of_on_its_un
 ) {
     let defined = [
         definitions(),
-        vec![option("SOF27 C3000.GLBX", "SIH27", "30.0", OGF27, LISTED)],
+        vec![option("SOF27 C3000.XCEC", "SIH27", "30.0", OGF27, LISTED)],
     ]
     .concat();
 

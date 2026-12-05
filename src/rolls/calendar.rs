@@ -300,7 +300,7 @@ impl Product {
             })
     }
 
-    /// Returns the instrument id of `contract` on the root's venue (`GCZ26.GLBX`).
+    /// Returns the instrument id of `contract` on the root's venue (`GCZ26.XCEC`).
     pub(super) fn instrument_id(&self, contract: Contract) -> InstrumentId {
         InstrumentId::new(self.contract.fill(contract), self.root.venue)
     }
@@ -308,7 +308,7 @@ impl Product {
     /// Returns whether `contract` is one of the product's dated contracts, in any month and year.
     ///
     /// The contract must be on the root's venue and its symbol the template's, of any futures
-    /// month code. `GCV26.GLBX` qualifies for GC, which never rolls through it.
+    /// month code. `GCV26.XCEC` qualifies for GC, which never rolls through it.
     fn dates(&self, contract: InstrumentId) -> bool {
         contract.venue == self.root.venue
             && self
@@ -323,8 +323,8 @@ impl Product {
 
     /// Returns whether the front rolls through `contract`, in any year.
     ///
-    /// The contract must be on the root's venue and in a liquid month. `GCZ26.GLBX` qualifies for
-    /// GC, `GCV26.GLBX` does not.
+    /// The contract must be on the root's venue and in a liquid month. `GCZ26.XCEC` qualifies for
+    /// GC, `GCV26.XCEC` does not.
     fn rolls_through(&self, contract: InstrumentId) -> bool {
         contract.venue == self.root.venue
             && self
@@ -361,7 +361,7 @@ mod tests {
     fn rejects_a_root_listed_twice() {
         let product = r#"
             [[product]]
-            root = "GC.GLBX"
+            root = "GC.XCEC"
             contract = "GC{month}{y}"
             months = ["G", "J", "M", "Q", "Z"]
             roll = "last-business-day-before-delivery-month"
@@ -369,7 +369,7 @@ mod tests {
             time = "00:00"
         "#;
         let err = parse(&product.repeat(2)).unwrap_err();
-        assert!(err.to_string().contains("GC.GLBX"), "{err}");
+        assert!(err.to_string().contains("GC.XCEC"), "{err}");
     }
 
     #[rstest]
@@ -377,7 +377,7 @@ mod tests {
         let err = parse(
             r#"
             [[product]]
-            root = "GC.GLBX"
+            root = "GC.XCEC"
             contract = "GC{month}{y}"
             months = []
             roll = "last-business-day-before-delivery-month"
@@ -386,14 +386,14 @@ mod tests {
             "#,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("GC.GLBX"), "{err}");
+        assert!(err.to_string().contains("GC.XCEC"), "{err}");
     }
 
     fn gold_rolling(days_before: &str) -> Product {
         let products = parse(&format!(
             r#"
             [[product]]
-            root = "GC.GLBX"
+            root = "GC.XCEC"
             contract = "GC{{month}}{{y}}"
             months = ["G", "J", "M", "Q", "Z"]
             roll = "last-business-day-before-delivery-month"
@@ -432,7 +432,7 @@ mod tests {
         let products = parse(&format!(
             r#"
             [[product]]
-            root = "GC.GLBX"
+            root = "GC.XCEC"
             contract = "{contract}"
             months = ["G", "J", "M", "Q", "Z"]
             roll = "last-business-day-before-delivery-month"
@@ -464,7 +464,7 @@ mod tests {
         let gold = gold_named(template).unwrap();
         assert_eq!(
             gold.instrument_id(december(year)),
-            InstrumentId::new(Symbol::new(symbol), Venue::new("GLBX"))
+            InstrumentId::new(Symbol::new(symbol), Venue::new("XCEC"))
         );
     }
 
