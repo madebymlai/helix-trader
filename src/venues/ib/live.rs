@@ -13,7 +13,10 @@ use ibapi::contracts::{Contract, Currency, Exchange, SecurityType, Symbol};
 use jiff::SignedDuration;
 use nautilus_core::Params;
 use nautilus_interactive_brokers::{
-    common::{contracts::ConfiguredContract, symbology::Symbology},
+    common::{
+        contracts::ConfiguredContract,
+        symbology::{Symbology, symbol_mic_venue},
+    },
     config::{
         InteractiveBrokersDataClientConfig, InteractiveBrokersExecutionClientConfig,
         InteractiveBrokersInstrumentProviderConfig,
@@ -233,15 +236,17 @@ fn glbx_exchange(series: &OptionSeries, product: &str) -> anyhow::Result<&'stati
 /// underlying (`symbol_to_mic_venue`): the series' own, as Databento's decoder writes them, a root
 /// chain's futures too.
 ///
-/// The adapter writes every instrument the data client loads under the venue of the first symbol
-/// of the map, in no set order, that its symbol starts with (`symbol_mic_venue`), so a symbol
-/// starting alike on another venue is refused, a series' or one of `loaded`, the data client's
-/// `load_ids` (see `README.md`).
+/// The adapter writes every instrument the data client loads under the venue of the longest symbol
+/// of the map that its symbol starts with (`symbol_mic_venue`). A series' contracts carry its own
+/// symbol, the longest that theirs starts with, so series whose symbols only start alike each keep
+/// their venue. The map holds one venue a symbol, so one symbol on two venues is refused, and so is
+/// an instrument of `loaded`, the data client's `load_ids`, whose longest matching series' symbol
+/// is on another venue (see `README.md`).
 ///
 /// # Errors
 ///
-/// Returns an error if one series' IB symbol starts with another's and their venues differ, or an
-/// instrument of `loaded` has an IB symbol starting with a series' on another venue, naming both.
+/// Returns an error if two series have one IB symbol on different venues, or an instrument of
+/// `loaded` has an IB symbol whose longest matching series' is on another venue, naming both.
 pub fn option_venues(
     options: &[OptionSeries],
     loaded: &[InstrumentId],
@@ -255,40 +260,47 @@ pub fn option_venues(
             .map_or(underlying.symbol.as_str(), |future| future.root)
             .to_string();
 
-        if let Some((other, venue, of)) = venues.iter().find(|(other, venue, _)| {
-            *venue != underlying.venue
-                && (symbol.starts_with(other.as_str()) || other.starts_with(symbol.as_str()))
-        }) {
+        if let Some((_, venue, of)) = venues
+            .iter()
+            .find(|(other, venue, _)| *venue != underlying.venue && *other == symbol)
+        {
             anyhow::bail!(
-                "{series} and {of}: IB's client writes an option chain's contracts under the venue \
-                 of the first IB symbol its config maps that their symbol starts with, in no set \
-                 order, so {symbol}'s under {} and {other}'s under {venue} cannot be told apart: \
-                 read the two in separate runs",
+                "{series} and {of}: IB's client config maps an IB symbol to one venue, so \
+                 {symbol}'s options under {} and under {venue} cannot be told apart: read the two \
+                 in separate runs",
                 underlying.venue
             );
         }
         venues.push((symbol, underlying.venue, series));
     }
 
+    let map: HashMap<String, String> = venues
+        .iter()
+        .map(|(symbol, venue, _)| (symbol.clone(), venue.to_string()))
+        .collect();
+
     for &id in loaded {
         let symbol = ib_symbol(id)?;
+        let contract = Contract {
+            symbol: Symbol::from(symbol.as_str()),
+            ..Default::default()
+        };
+        let written = symbol_mic_venue(&contract, &map);
 
-        if let Some((of, venue, series)) = venues
-            .iter()
-            .find(|(of, venue, _)| *venue != id.venue && symbol.starts_with(of.as_str()))
-        {
+        if let Some((of, venue, series)) = venues.iter().find(|(of, venue, _)| {
+            written.as_deref() == Some(venue.as_str())
+                && *venue != id.venue
+                && symbol.starts_with(of.as_str())
+        }) {
             anyhow::bail!(
                 "{id} and {series}: IB's client writes every instrument it loads under the venue \
-                 of the first IB symbol its config maps that the instrument's starts with, so \
+                 of the longest IB symbol its config maps that the instrument's starts with, so \
                  {id}, IB's {symbol}, would be written under {venue}, as {of}'s options are: trade \
                  or read the two in separate runs"
             );
         }
     }
-    Ok(venues
-        .into_iter()
-        .map(|(symbol, venue, _)| (symbol, venue.to_string()))
-        .collect())
+    Ok(map)
 }
 
 /// The IB symbol of the contract IB's adapter loads for `id` (`Symbology::contract`), which its
@@ -444,13 +456,18 @@ pub(in crate::venues) fn offline_clients(instrument_ids: &[InstrumentId]) -> IbC
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use jiff::Timestamp;
     use nautilus_databento::loader::DatabentoDataLoader;
     use nautilus_model::instruments::{Instrument, InstrumentAny, OptionContract};
     use rstest::rstest;
 
     use super::*;
-    use crate::venues::{Broker, tests::created_oms_type};
+    use crate::{
+        option_series::OptionProduct,
+        venues::{Broker, tests::created_oms_type},
+    };
 
     fn gateway() -> IbGateway {
         IbGateway {
@@ -533,6 +550,74 @@ mod tests {
             panic!("started");
         };
         assert!(e.to_string().contains("client id 2000"), "{e}");
+    }
+
+    fn options_on(underlying: &str, product: &str) -> OptionSeries {
+        OptionSeries::new(
+            NautilusDataType::TradeTick,
+            InstrumentId::from(underlying),
+            vec![OptionProduct::new(product).unwrap()],
+            NonZeroUsize::MIN,
+        )
+        .unwrap()
+    }
+
+    /// The venue IB's data client writes a contract whose IB symbol is `symbol` under, by the
+    /// adapter's own match of its config (`symbol_mic_venue`).
+    fn written_under(data: &InteractiveBrokersDataClientConfig, symbol: &str) -> Option<String> {
+        let contract = Contract {
+            symbol: Symbol::from(symbol),
+            ..Default::default()
+        };
+        symbol_mic_venue(&contract, &data.instrument_provider.symbol_to_mic_venue)
+    }
+
+    /// IB's adapter writes a contract under the venue of the longest symbol of its config's map
+    /// that the contract's starts with (`symbol_mic_venue`), so series whose IB symbols start
+    /// alike on different venues, GC on GLBX beside G and GCI on OPRA, each have their contracts
+    /// written under their own venue.
+    #[rstest]
+    fn option_series_whose_ib_symbols_start_alike_are_each_written_under_their_venue() {
+        let series = [
+            options_on("GC.GLBX", "OG"),
+            options_on("G.OPRA", "G"),
+            options_on("GCI.OPRA", "GCI"),
+        ];
+
+        let data = configs(
+            &gateway(),
+            &paper(),
+            &[],
+            option_venues(&series, &[]).unwrap(),
+        )
+        .data;
+
+        for (symbol, venue) in [("GC", "GLBX"), ("G", "OPRA"), ("GCI", "OPRA")] {
+            assert_eq!(
+                written_under(&data, symbol).as_deref(),
+                Some(venue),
+                "{symbol}"
+            );
+        }
+    }
+
+    /// An instrument whose IB symbol starts with series' on its own venue and on another, GCG27
+    /// on GLBX beside GC's options on GLBX and G's on OPRA, is written under the longer's, its
+    /// own.
+    #[rstest]
+    fn an_instrument_whose_longest_matching_series_is_on_its_venue_is_written_under_it() {
+        let gcg27 = InstrumentId::from("GCG27.GLBX");
+        let series = [options_on("GC.GLBX", "OG"), options_on("G.OPRA", "G")];
+
+        let data = configs(
+            &gateway(),
+            &paper(),
+            &[gcg27],
+            option_venues(&series, &[gcg27]).unwrap(),
+        )
+        .data;
+
+        assert_eq!(written_under(&data, "GC").as_deref(), Some("GLBX"));
     }
 
     /// The captured definitions of `id`: IB's and Databento's, from `databento`, as Nautilus' adapters

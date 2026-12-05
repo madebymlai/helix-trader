@@ -107,7 +107,7 @@ Live `GLBX` and `OPRA` option series fetch definitions from IB's data client (`v
 
 - **Requests**: `ib::option_definitions` ([`live.rs`](live.rs)) calls `request_instruments` with `build_options_chain` and `force_instrument_update` at startup and 15 minutes before each midnight UTC refresh. Futures roots query IB's continuous future (exchanges listed in `GLBX_EXCHANGES`; unknown products fail preflight) plus a second `build_futures_chain` request so backing dated futures are cached alongside options. `OPRA` underlyings query stocks on `SMART` (indexes are not supported).
 - **Chain window**: Starts at `35 * (expiries + 1)` days and doubles up to 366 days if fewer expiries return ([`rotator.rs`](../../option_series/rotator.rs)). An unlisted product triggers up to four expanding requests before startup fails.
-- **Venue mapping**: `ib::option_venues` maps each underlying's IB symbol to `GLBX` or `OPRA` via `symbol_to_mic_venue` so contract IDs match Databento format. Because Nautilus matches prefixes in arbitrary order, preflight rejects conflicting symbol prefixes across venues (for example, `GC.GLBX` alongside `G.OPRA` or `GCI.NYSE`).
+- **Venue mapping**: `ib::option_venues` maps each underlying's IB symbol to `GLBX` or `OPRA` via `symbol_to_mic_venue` so contract IDs match Databento format. Nautilus writes each loaded contract under the venue of the longest mapped prefix of its IB symbol (`symbol_mic_venue`), so series whose symbols only start alike each keep their own venue (`GC.GLBX` alongside `G.OPRA`). Preflight rejects one IB symbol on two venues (`GC.GLBX` alongside `GC.OPRA`), and an IB instrument whose longest matching series prefix is on another venue (`GCI.NYSE` alongside `GC.GLBX`).
 
 ## Tests
 

@@ -1762,51 +1762,51 @@ mod tests {
         .unwrap()
     }
 
-    /// IB's adapter writes a contract under the venue of the first symbol of its config's map
-    /// that the contract's symbol starts with, in no set order (`symbol_mic_venue`), so two series
-    /// whose IB symbols start alike on different venues would put one's contracts on the other's
-    /// venue in some runs. The run is refused before anything connects, naming both; on one venue
-    /// they agree.
+    /// IB's adapter config maps an IB symbol to one venue (`symbol_to_mic_venue`), so two series
+    /// of one IB symbol on different venues, GC on GLBX and on OPRA, would put one's contracts on
+    /// the other's venue. The run is refused before anything connects, naming both. Series whose
+    /// IB symbols only start alike, G or GCI on OPRA beside GC on GLBX, are not: the adapter
+    /// writes a contract under the venue of the longest symbol its own starts with
+    /// (`symbol_mic_venue`), each series' own.
     #[tokio::test]
-    async fn a_live_run_of_option_series_whose_ib_symbols_overlap_across_venues_is_refused() {
+    async fn a_live_run_of_option_series_of_one_ib_symbol_on_two_venues_is_refused() {
         let gold = gold_options();
+        let other = options_on("GC.OPRA", "GC");
+        let requirements = DataRequirements {
+            options: vec![gold.clone(), other.clone()],
+            ..ticks(&[])
+        };
 
-        for other in [options_on("G.OPRA", "G"), options_on("GCI.OPRA", "GCI")] {
+        let Err(e) = live_clients(&requirements, &[], &live_args(), Path::new("catalog")).await
+        else {
+            panic!("set up the clients of a run reading {gold} and {other}");
+        };
+
+        let err = e.to_string();
+        assert!(
+            err.contains(&gold.to_string())
+                && err.contains(&other.to_string())
+                && !err.contains("--account"),
+            "{err}"
+        );
+
+        for alike in [options_on("G.OPRA", "G"), options_on("GCI.OPRA", "GCI")] {
             let requirements = DataRequirements {
-                options: vec![gold.clone(), other.clone()],
+                options: vec![gold.clone(), alike.clone()],
                 ..ticks(&[])
             };
 
             let Err(e) = live_clients(&requirements, &[], &live_args(), Path::new("catalog")).await
             else {
-                panic!("set up the clients of a run reading {gold} and {other}");
+                panic!("set up the clients of a run with no IB account");
             };
 
-            let err = e.to_string();
-            assert!(
-                err.contains(&gold.to_string())
-                    && err.contains(&other.to_string())
-                    && !err.contains("--account"),
-                "{err}"
-            );
+            assert!(e.to_string().contains("--account"), "{alike}: {e}");
         }
-        let one_venue = DataRequirements {
-            options: vec![
-                options_on("SPX.OPRA", "SPX"),
-                options_on("SPXW.OPRA", "SPXW"),
-            ],
-            ..ticks(&[])
-        };
-
-        let Err(e) = live_clients(&one_venue, &[], &live_args(), Path::new("catalog")).await else {
-            panic!("set up the clients of a run with no IB account");
-        };
-
-        assert!(e.to_string().contains("--account"), "{e}");
     }
 
     /// IB's data client loads every instrument the run trades or reads on IB under the venue its
-    /// config maps the first symbol it starts with to, so a stock whose IB symbol starts with an
+    /// config maps the longest symbol it starts with to, so a stock whose IB symbol starts with an
     /// option series' underlying's, GCI on NYSE beside GC.GLBX's options, would be written under
     /// GLBX. The run is refused before anything connects, naming both; a stock that starts
     /// otherwise, SXR8, is not.

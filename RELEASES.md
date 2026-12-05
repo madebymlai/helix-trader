@@ -2,6 +2,10 @@
 
 Released on TBD (UTC).
 
+### Enhancements
+
+- Added live runs of option series whose IB symbols only start alike across venues, such as `GC.GLBX` beside `G.OPRA`
+
 ### Breaking Changes
 
 - Changed calibration's Horseshoe prior global scale from 1 to 2; train again
