@@ -12,6 +12,7 @@ Released on TBD (UTC).
 
 ### Breaking Changes
 
+- Changed `Mode::Backtest` and `PlainStrategy::backtest` to take `deciding_from: Timestamp`; pass the backtest's trading start
 - Changed CME Group contracts' venue from `GLBX` to their exchange's MIC (`GC.XCEC`); rewrite or refill the catalog's CME data, rebuild datasets and models
 - Changed IB contracts loaded other than by id, such as an option chain's, to take their exchange's MIC (`NYSE` is `XNYS`); name such instruments by MIC
 - Changed `StreamLimit::new` to take the venues a limit counts together; pass `vec![venue]` for one
@@ -21,6 +22,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed backtests to warm up over `[start - warmup, end]`, suppress warmup decisions via `Warmup::backtest` and report returns from `--start`
 - Fixed live warmup on futures roots to request historical contract slices and deliver rolls in `ts_init` order across `[now - warmup, now]`
 - Fixed option fills keeping a listing CME ended and relisted under the same symbol, such as 234 `OGF27` strikes in February 2025
 - Fixed option fills asking Databento again for empty days and stopping at a gateway 504: each day is kept as a DBN file in the catalog's `databento/`

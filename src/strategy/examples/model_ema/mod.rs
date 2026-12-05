@@ -349,6 +349,7 @@ mod tests {
         let models = tempfile::tempdir().unwrap();
         let mode = Mode::Backtest {
             models: models.path().to_path_buf(),
+            deciding_from: jiff::Timestamp::UNIX_EPOCH,
         };
 
         let strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
@@ -370,6 +371,7 @@ mod tests {
     ) -> (ModelEma, Rc<RefCell<VirtualClock>>) {
         let mode = Mode::Backtest {
             models: models.to_path_buf(),
+            deciding_from: jiff::Timestamp::UNIX_EPOCH,
         };
         let mut strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));

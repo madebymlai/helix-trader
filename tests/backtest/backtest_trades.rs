@@ -163,7 +163,8 @@ fn a_backtest_given_a_trades_file_writes_its_positions_there_and_says_so() {
         .arg(&config)
         .arg("--catalog")
         .arg(catalog.path())
-        .args(["--start", &trades::start().to_string()])
+        // `trades::ema_toml` declares `warmup = "1h"`, so `--start` at 11:00 replays from 10:00.
+        .args(["--start", &trades::at("11:00").to_string()])
         .args(["--end", &trades::end(&LEVELS).to_string()])
         .args([
             "--balance",

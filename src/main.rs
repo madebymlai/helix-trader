@@ -391,10 +391,13 @@ impl<B: FnOnce(DataRequirements, &[InstrumentId]) -> Backtest> Visitor for Backt
     type Output = anyhow::Result<()>;
 
     fn plain<S: PlainStrategy>(self) -> Self::Output {
+        let (start, _) = self.args.run.window()?;
         let config = load_config::<S::Params>(&self.args.run.config)?;
-        let backtest = (self.backtest)(config.data_requirements(), &config.trade.untraded_pairs());
+        let requirements = config.data_requirements();
+        let warmup = requirements.warmup;
+        let backtest = (self.backtest)(requirements, &config.trade.untraded_pairs());
         backtest.refuse_accounts(&config.trade)?;
-        let outcome = backtest.run(S::backtest(config)?)?;
+        let outcome = backtest.run_after_warmup(S::backtest(config, start)?, warmup)?;
         print!("{}", backtest::report(&outcome));
         write_trades(self.args, &outcome)
     }
@@ -416,7 +419,9 @@ fn backtest_on_models<S: ModelStrategy>(
 ) -> anyhow::Result<()> {
     let (start, end) = args.run.window()?;
     let config = load_config::<S::Params>(&args.run.config)?;
-    let backtest = backtest(config.data_requirements(), &config.trade.untraded_pairs());
+    let requirements = config.data_requirements();
+    let warmup = requirements.warmup;
+    let backtest = backtest(requirements, &config.trade.untraded_pairs());
     backtest.refuse_accounts(&config.trade)?;
     let (catalog, models) = (&args.run.catalog, &args.models);
     let run = DatasetRun {
@@ -451,9 +456,10 @@ fn backtest_on_models<S: ModelStrategy>(
     }
     let mode = Mode::Backtest {
         models: models.clone(),
+        deciding_from: start,
     };
     let trained_at = config.model().dataset;
-    let outcome = backtest.run(S::new(config, mode)?)?;
+    let outcome = backtest.run_after_warmup(S::new(config, mode)?, warmup)?;
     print!("{}", backtest::report(&outcome));
     let (commission, balance) = (args.commission.commission(), args.balance);
     match args.latency {

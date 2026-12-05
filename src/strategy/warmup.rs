@@ -157,13 +157,19 @@
 //! bars. A model strategy's `ModelHandle` builds and owns it, and `model_data_hooks!` writes the
 //! hooks. In a backtest or a dataset run nothing is called.
 
-use std::{any::Any, cell::Cell, fmt::Debug, rc::Rc};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    fmt::Debug,
+    rc::Rc,
+};
 
 use anyhow::Context;
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{
     actor::{DataActor, DataActorNative, indicators::SharedActorIndicator},
     cache::CacheConfig,
+    clock::Clock,
     messages::data::DataResponseEnvelope,
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
@@ -273,12 +279,13 @@ pub struct Warmup {
     end: Cell<UnixNanos>,
     group: Cell<UUID4>,
     warming: Cell<bool>,
+    clock: RefCell<Option<Rc<RefCell<dyn Clock>>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Start {
     Request,
-    Replay,
+    Replay { until: Option<UnixNanos> },
 }
 
 impl Warmup {
@@ -290,12 +297,28 @@ impl Warmup {
         Self::of(requirements, Start::Request)
     }
 
-    /// Returns the warmup for a strategy with `requirements` in a backtest or a dataset run.
+    /// Returns the warmup for a strategy with `requirements` in a backtest trading from
+    /// `deciding_from`.
     ///
-    /// It requests nothing.
+    /// It requests nothing. Once started, [`Self::is_warming`] stays true while the actor's clock
+    /// is before `deciding_from`, so indicators warm on `[deciding_from - warmup, deciding_from)`
+    /// without trading.
+    #[must_use]
+    pub fn backtest(requirements: &DataRequirements, deciding_from: Timestamp) -> Self {
+        Self::of(
+            requirements,
+            Start::Replay {
+                until: Some(UnixNanos::from(deciding_from)),
+            },
+        )
+    }
+
+    /// Returns the warmup for a strategy with `requirements` in a dataset run or un-gated replay.
+    ///
+    /// It requests nothing and [`Self::is_warming`] is always false.
     #[must_use]
     pub fn replayed(requirements: &DataRequirements) -> Self {
-        Self::of(requirements, Start::Replay)
+        Self::of(requirements, Start::Replay { until: None })
     }
 
     fn of(requirements: &DataRequirements, start: Start) -> Self {
@@ -316,6 +339,7 @@ impl Warmup {
             end: Cell::new(UnixNanos::default()),
             group: Cell::new(UUID4::new()),
             warming: Cell::new(false),
+            clock: RefCell::new(None),
         }
     }
 
@@ -415,7 +439,7 @@ impl Warmup {
     pub fn history_start(&self, now: Timestamp) -> anyhow::Result<Timestamp> {
         match self.start {
             Start::Request => Ok(now.checked_sub(self.length)?),
-            Start::Replay => Ok(now),
+            Start::Replay { .. } => Ok(now),
         }
     }
 
@@ -454,56 +478,62 @@ impl Warmup {
     where
         A: DataActor + DataActorNative + Debug + 'static,
     {
-        if self.start == Start::Request {
-            self.end.set(UnixNanos::from(now));
-            self.group.set(UUID4::new());
-            self.warming.set(true);
+        match self.start {
+            Start::Request => {
+                self.end.set(UnixNanos::from(now));
+                self.group.set(UUID4::new());
+                self.warming.set(true);
 
-            // Temporary: the hold of live data, helix-trader#16
-            self.hold.hold();
+                // Temporary: the hold of live data, helix-trader#16
+                self.hold.hold();
 
-            let mut ticks = self.ticks.clone();
-            for tick in read {
-                if !ticks.contains(tick) {
-                    ticks.push(tick.clone());
+                let mut ticks = self.ticks.clone();
+                for tick in read {
+                    if !ticks.contains(tick) {
+                        ticks.push(tick.clone());
+                    }
+                }
+                let requirements = DataRequirements {
+                    bar_types: self.built(),
+                    ticks,
+                    custom: self.custom.clone(),
+                    options: vec![],
+                    warmup: self.length,
+                };
+                let requested = start(
+                    actor,
+                    now,
+                    &requirements,
+                    &ContinuousBars::default(),
+                    self.group.get(),
+                )?;
+
+                // Temporary: the merge of the history across series, until Nautilus hands it in
+                // time order, helix-trader#46. The merge ranks ties by the strategy's own series,
+                // as a replay reads them (`Backtest::series`), not by the harness's bars.
+                let own = DataRequirements {
+                    bar_types: self.bar_types.clone(),
+                    ..requirements.clone()
+                };
+                let fed = DataRequirements {
+                    bar_types: self.fed_bars.clone(),
+                    ticks: self.fed_ticks.iter().chain(fed).cloned().collect(),
+                    custom: self.fed_custom.clone(),
+                    options: vec![],
+                    warmup: self.length,
+                };
+                let history_start = now.checked_sub(self.length)?;
+                self.merge.start(&requested, &own, &fed, history_start, now);
+
+                if requested.is_empty() {
+                    self.warming.set(false);
+                    self.end()?;
                 }
             }
-            let requirements = DataRequirements {
-                bar_types: self.built(),
-                ticks,
-                custom: self.custom.clone(),
-                options: vec![],
-                warmup: self.length,
-            };
-            let requested = start(
-                actor,
-                now,
-                &requirements,
-                &ContinuousBars::default(),
-                self.group.get(),
-            )?;
-
-            // Temporary: the merge of the history across series, until Nautilus hands it in time
-            // order, helix-trader#46. The merge ranks ties by the strategy's own series, as a
-            // replay reads them (`Backtest::series`), not by the harness's bars.
-            let own = DataRequirements {
-                bar_types: self.bar_types.clone(),
-                ..requirements.clone()
-            };
-            let fed = DataRequirements {
-                bar_types: self.fed_bars.clone(),
-                ticks: self.fed_ticks.iter().chain(fed).cloned().collect(),
-                custom: self.fed_custom.clone(),
-                options: vec![],
-                warmup: self.length,
-            };
-            let history_start = now.checked_sub(self.length)?;
-            self.merge.start(&requested, &own, &fed, history_start, now);
-
-            if requested.is_empty() {
-                self.warming.set(false);
-                self.end()?;
+            Start::Replay { until: Some(_) } => {
+                self.clock.replace(Some(actor.clock_rc()));
             }
+            Start::Replay { until: None } => {}
         }
         Ok(())
     }
@@ -600,13 +630,23 @@ impl Warmup {
             .expect_err("a failed group is an error")
     }
 
-    /// Returns whether a live start's requests are not all answered yet.
+    /// Returns whether the warmup is still in progress.
     ///
-    /// Until then the indicators hold a partial state to decide on.
+    /// Live, this is true until the start's historical requests finish. In a backtest
+    /// (`Warmup::backtest`), this is true after `start` while the actor's clock is before
+    /// `deciding_from`. Until then the indicators hold a partial state to decide on.
     #[must_use]
     pub fn is_warming(&self) -> bool {
-        // Temporary: the merge cut ends the warmup incomplete, helix-trader#46
-        self.warming.get() && !self.merge.is_cut()
+        match self.start {
+            // Temporary: the merge cut ends the warmup incomplete, helix-trader#46
+            Start::Request => self.warming.get() && !self.merge.is_cut(),
+            Start::Replay { until: Some(until) } => self
+                .clock
+                .borrow()
+                .as_ref()
+                .is_some_and(|clock| clock.borrow().timestamp_ns() < until),
+            Start::Replay { until: None } => false,
+        }
     }
 
     /// Hands the book depth of `response` to the book indicators it feeds, from the actor's
@@ -2271,6 +2311,46 @@ mod tests {
         replayed.start(&mut probe).unwrap();
 
         assert!(!replayed.is_warming());
+    }
+
+    #[rstest]
+    fn a_backtest_warmup_stays_on_until_the_clock_reaches_deciding_from() {
+        let start: Timestamp = "2026-08-10T14:30:00Z".parse().unwrap();
+        let deciding_from = start + SignedDuration::from_hours(1);
+        let warmup = Warmup::backtest(&reading(&["SXR8.IBIS-1-HOUR-MID-INTERNAL"]), deciding_from);
+        let mut probe = Probe {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(StrategyId::from("PROBE-001")),
+                order_id_tag: Some("001".to_string()),
+                ..Default::default()
+            }),
+        };
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().advance_time(start.into(), true);
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+        probe
+            .core
+            .register(TraderId::from("HELIX-001"), clock.clone(), cache, portfolio)
+            .unwrap();
+        let before_start = warmup.is_warming();
+
+        warmup.start(&mut probe).unwrap();
+        let at_start = warmup.is_warming();
+        let just_before = deciding_from - SignedDuration::from_nanos(1);
+        clock.borrow_mut().advance_time(just_before.into(), true);
+        let before_cutoff = warmup.is_warming();
+        clock.borrow_mut().advance_time(deciding_from.into(), true);
+        let at_cutoff = warmup.is_warming();
+
+        assert_eq!(
+            (before_start, at_start, before_cutoff, at_cutoff),
+            (false, true, true, false)
+        );
     }
 
     type Read = (&'static str, InstrumentId, UnixNanos);

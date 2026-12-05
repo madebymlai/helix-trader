@@ -142,11 +142,12 @@ fn opened(path: &Path) -> Vec<Timestamp> {
 }
 
 /// The trains at the 22nd and 23rd write the 20th and 21st, each leaving the day before its time
-/// unwritten, as it settles past it, and the backtest the 22nd and 23rd for its scores. Each train
-/// fits on the odd hours of its window, from 03:00 two days before to 23:00 the day before: 23
-/// rows in folds of 4, 5, 4, 5 and 5, so 18 rows fit each of the larger. The backtest starts at 21:00 of the 22nd, the
-/// warmup a backtest does not request, so its averages warm at 00:00 of the 23rd, as a day's
-/// replay's do, and its trades are the longs of the 23rd's rows, one at each.
+/// unwritten, as it settles past it, and the backtest over the 22nd and 23rd writes the 22nd for
+/// its scores (leaving the 23rd unsettled past the 24th's boundary). Each train fits on the odd
+/// hours of its window, from 03:00 two days before to 23:00 the day before: 23 rows in folds of
+/// 4, 5, 4, 5 and 5, so 18 rows fit each of the larger. The backtest prepends its 3-hour warmup
+/// before the 22nd, suppresses decisions during warmup, and enters longs at the odd hours of the
+/// 22nd and 23rd, one at each.
 #[rstest]
 fn the_dataset_has_rows_only_at_the_grid_ticks_after_a_cross_and_each_trade_enters_at_one() {
     let (from, to) = (
@@ -176,7 +177,7 @@ fn the_dataset_has_rows_only_at_the_grid_ticks_after_a_cross_and_each_trade_ente
         &models,
         &[
             "--start",
-            &(day(23) - SignedDuration::from_hours(3)).to_string(),
+            &day(22).to_string(),
             "--end",
             &day(24).to_string(),
             "--commission-rate",
@@ -213,5 +214,5 @@ fn the_dataset_has_rows_only_at_the_grid_ticks_after_a_cross_and_each_trade_ente
         entries.iter().all(|entry| rows.contains(entry)),
         "{entries:?} against {rows:?}"
     );
-    assert_eq!(entries, odd_hours(23, 23));
+    assert_eq!(entries, odd_hours(22, 23));
 }

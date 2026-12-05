@@ -23,7 +23,7 @@ mod signal;
 
 use std::rc::Rc;
 
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{
     actor::{
         DataActor,
@@ -181,14 +181,25 @@ pub struct EmaCross {
 }
 
 impl EmaCross {
-    /// Creates the strategy as a backtest runs it. It requests no warmup, and the indicators
-    /// warm on the replay.
+    /// Creates the strategy for an un-gated replay (`Warmup::replayed`).
     ///
     /// # Errors
     ///
     /// Returns an error if the config is invalid.
     pub fn new(config: EmaCrossConfig) -> anyhow::Result<Self> {
         Self::built(config, Warmup::replayed)
+    }
+
+    /// Creates the strategy as a backtest runs it, warming up on replayed data until
+    /// `deciding_from` (`Warmup::backtest`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the config is invalid.
+    pub fn backtest(config: EmaCrossConfig, deciding_from: Timestamp) -> anyhow::Result<Self> {
+        Self::built(config, |requirements| {
+            Warmup::backtest(requirements, deciding_from)
+        })
     }
 
     /// Creates the strategy as a live node runs it. It requests its warmup at start.
@@ -206,7 +217,7 @@ impl EmaCross {
 
     fn built(
         config: EmaCrossConfig,
-        warmup: fn(&DataRequirements) -> Warmup,
+        warmup: impl FnOnce(&DataRequirements) -> Warmup,
     ) -> anyhow::Result<Self> {
         config.validate()?;
         let signal = Rc::new(Signal::new(&config));
@@ -289,8 +300,8 @@ pub fn visit<V: Visitor>(visitor: V) -> V::Output {
 impl PlainStrategy for EmaCross {
     type Params = EmaParams;
 
-    fn backtest(config: EmaCrossConfig) -> anyhow::Result<Self> {
-        Self::new(config)
+    fn backtest(config: EmaCrossConfig, deciding_from: Timestamp) -> anyhow::Result<Self> {
+        Self::backtest(config, deciding_from)
     }
 
     fn live(config: EmaCrossConfig) -> anyhow::Result<Self> {

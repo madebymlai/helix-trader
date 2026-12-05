@@ -456,6 +456,7 @@ pub(crate) fn trade_staking(
         &requirements(),
         &Mode::Backtest {
             models: models.to_path_buf(),
+            deciding_from: from,
         },
         account.multiple,
     );
