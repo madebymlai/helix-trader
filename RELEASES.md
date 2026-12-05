@@ -22,6 +22,7 @@ Released on TBD (UTC).
 
 ### Documentation Updates
 
+- Changed LSE's documentation snapshot to LSE's docs of 5 December 2026 and documented the free plan's ten-year history window
 - Renamed `docs/documenting-code.md` to `docs/documentation.md` and added README writing and maintenance rules
 - Changed all module, venue, and adapter READMEs to match Nautilus' concise documentation style while preserving technical constraints and references
 - Removed the backtest guide's advice to seed strategy randomness, which no option of helix acts on

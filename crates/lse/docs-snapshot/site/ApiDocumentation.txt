@@ -57,7 +57,7 @@ cme-options-market | CME options
 refusals | Error codes
 python | Python client
 retired | Retired endpoints
-API Documentation | LSE Data 3.0 | London Strategic Edge | Every call of the LSE Data 3.0 API: the catalogue of twelve markets, previews, estimates and resumable CSV or Parquet exports of candles, trades, quotes, order books and Level 3 orders, options chains and flow, macro series and reference collections, with real answers and every refusal code. | /api-documentation
+API Documentation | LSE Data 3.0 | London Strategic Edge | Every call of the LSE Data 3.0 API: the catalogue of thirteen markets, previews, estimates and resumable CSV or Parquet exports of candles, trades, quotes, order books and Level 3 orders, options chains and flow, macro series and reference collections, with real answers and every refusal code. | /api-documentation
 HTTPS
 GET
 JSON · CSV · Parquet
@@ -291,7 +291,7 @@ sort, sort_basis
 The order asked for, and the one used: symbol, editorial or search_relevance
 pairs[] | `folder`, `symbol`, `name`, `pair_id`, `company_id` and `photo` where known, `active`, `listed_date`, `delisted_date`, `splits[]`, `availability`, and the stored tick count
 tick_count | The instrument's stored rows (stored trades for an option contract), with `tick_count_basis`, `tick_count_status` (`counted`, `not-collected`, `unavailable`) and `tick_count_as_of`
-tick_first, tick_last | The first and last day of the count, or `null`
+tick_first, tick_last | The first and last day the instrument has stored data: the UTC days of its first and last stored one-minute candle (`YYYY-MM-DD`). `null` when nothing is stored, the count is zero, or the days cannot be read at that moment
 next_cursor, has_more | On `us_options`: the next page. A first page and a page by `offset` count the search for `total`; a page by `next_cursor` carries the count its search took within the last minute, so the pages of one walk agree and a cursor page's `total` can be up to a minute old
 underlyings[] | With `group_by`: `id`, `symbol`, `name`, `products`, `contract_count`, `active_contract_count`; a CME underlying whose futures have options adds `option_contract_count` and `active_option_contract_count`
 Example
