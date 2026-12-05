@@ -23,6 +23,8 @@
 
 mod features;
 
+use std::rc::Rc;
+
 use nautilus_common::{
     actor::DataActor,
     config::{ConfigError, ConfigResult},
@@ -37,7 +39,6 @@ use nautilus_trading::{
     strategy::{StrategyConfig, StrategyCore},
 };
 use serde::Deserialize;
-use std::rc::Rc;
 
 use crate::{
     model::{
@@ -80,6 +81,18 @@ impl Part for ModelEmaParams {
             strategy_id: Some(StrategyId::from("MODEL_EMA-001")),
             ..Default::default()
         }
+    }
+
+    /// Builds the averages of each bars series, warmed over the warmup.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `data.series` lists no bars series. The error is reported under that
+    /// field.
+    fn features(config: &ModelEmaConfig) -> ConfigResult<Option<Rc<FeatureSet>>> {
+        features::features(config)
+            .map(Some)
+            .map_err(|e| ConfigError::invalid_value("data.series", format!("{e:#}")))
     }
 
     /// Returns what the features and the target's ATR read (`model::reads`).
@@ -199,7 +212,6 @@ impl DataActor for ModelEma {
 
 #[cfg(all(test, feature = "strategy-tests"))]
 mod tests {
-    use rstest::rstest;
     use std::{cell::RefCell, path::Path};
 
     use jiff::SignedDuration;
@@ -222,6 +234,7 @@ mod tests {
     };
     use nautilus_portfolio::portfolio::Portfolio;
     use nautilus_trading::strategy::Strategy;
+    use rstest::rstest;
     use rust_decimal::Decimal;
 
     use super::*;

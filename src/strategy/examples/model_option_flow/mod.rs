@@ -23,6 +23,8 @@
 mod features;
 mod flow;
 
+use std::rc::Rc;
+
 use nautilus_common::{
     actor::DataActor,
     config::{ConfigError, ConfigResult},
@@ -37,7 +39,6 @@ use nautilus_trading::{
     strategy::{StrategyConfig, StrategyCore},
 };
 use serde::Deserialize;
-use std::rc::Rc;
 
 use crate::{
     model::{
@@ -81,6 +82,18 @@ impl Part for ModelOptionFlowParams {
             strategy_id: Some(StrategyId::from("MODEL_OPTION_FLOW-001")),
             ..Default::default()
         }
+    }
+
+    /// Builds the option flow of each option series, warmed over the warmup.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `data.series` lists no option series, or not the trades of the
+    /// underlying of one (`features::features`). The error is reported under that field.
+    fn features(config: &ModelOptionFlowConfig) -> ConfigResult<Option<Rc<FeatureSet>>> {
+        features::features(config)
+            .map(Some)
+            .map_err(|e| ConfigError::invalid_value("data.series", format!("{e:#}")))
     }
 
     /// Returns what the features and the target's ATR read (`model::reads`).

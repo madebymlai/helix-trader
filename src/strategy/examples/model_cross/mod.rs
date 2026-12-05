@@ -28,6 +28,8 @@
 mod cross;
 mod features;
 
+use std::rc::Rc;
+
 use nautilus_common::{
     actor::DataActor,
     config::{ConfigError, ConfigResult},
@@ -42,7 +44,6 @@ use nautilus_trading::{
     strategy::{StrategyConfig, StrategyCore},
 };
 use serde::Deserialize;
-use std::rc::Rc;
 
 use crate::{
     model::{
@@ -88,6 +89,18 @@ impl Part for ModelCrossParams {
             strategy_id: Some(StrategyId::from("MODEL_CROSS-001")),
             ..Default::default()
         }
+    }
+
+    /// Builds the averages of each bars series and the cross, warmed over the warmup.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `data.series` lists no bars series, or not exactly one of the traded
+    /// instrument. The error is reported under that field.
+    fn features(config: &ModelCrossConfig) -> ConfigResult<Option<Rc<FeatureSet>>> {
+        features::features(config)
+            .map(Some)
+            .map_err(|e| ConfigError::invalid_value("data.series", format!("{e:#}")))
     }
 
     /// Returns what the features, the event filter and the target's ATR read (`model::reads`).

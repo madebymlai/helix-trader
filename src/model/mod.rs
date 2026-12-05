@@ -61,7 +61,11 @@ pub mod walk;
 
 use std::{fmt::Debug, path::Path, rc::Rc};
 
-use nautilus_common::{actor::DataActorNative, component::Component, config::ConfigResult};
+use nautilus_common::{
+    actor::DataActorNative,
+    component::Component,
+    config::{ConfigError, ConfigResult},
+};
 use nautilus_trading::strategy::{Strategy, StrategyNative};
 
 use self::{
@@ -98,9 +102,21 @@ pub trait ModelPart: Part {
 ///
 /// # Errors
 ///
-/// Returns an error if the part fails to build the features (`ModelPart::features`).
-pub fn reads<P: ModelPart>(config: &StandardConfig<P>) -> ConfigResult<Vec<Series>> {
-    let features = P::features(config)?;
+/// Returns an error if the part does not trade on a model (`Part::TAKES_MODEL` is false), fails to
+/// build the features (`Part::features`), or returns none.
+pub fn reads<P: Part>(config: &StandardConfig<P>) -> ConfigResult<Vec<Series>> {
+    if !P::TAKES_MODEL {
+        return Err(ConfigError::invalid_value(
+            "model",
+            "the strategy does not trade on a model (`Part::TAKES_MODEL` is false)",
+        ));
+    }
+    let features = P::features(config)?.ok_or_else(|| {
+        ConfigError::invalid_value(
+            "model",
+            "a strategy trading on a model (`Part::TAKES_MODEL`) must build its features in `Part::features`",
+        )
+    })?;
     let mut read: Vec<Series> = features
         .bar_types()
         .into_iter()
@@ -181,7 +197,7 @@ pub trait ModelStrategy:
     ///
     /// Returns an error if `ModelPart::features` or `ModelBlueprint::new` fails.
     fn blueprint(config: &StandardConfig<Self::Params>) -> anyhow::Result<ModelBlueprint> {
-        let features = Self::Params::features(config)?;
+        let features = <Self::Params as ModelPart>::features(config)?;
         ModelBlueprint::new(
             config.strategy_id(),
             features,
@@ -326,13 +342,7 @@ mod tests {
             }
         }
 
-        fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
-            reads(config)
-        }
-    }
-
-    impl ModelPart for ProbeParams {
-        fn features(config: &StandardConfig<Self>) -> ConfigResult<Rc<FeatureSet>> {
+        fn features(config: &StandardConfig<Self>) -> ConfigResult<Option<Rc<FeatureSet>>> {
             let tables = &config.indicators;
             let builder =
                 config
@@ -362,7 +372,12 @@ mod tests {
                     })?;
             builder
                 .build()
+                .map(Some)
                 .map_err(|e| ConfigError::invalid_value("features", format!("{e:#}")))
+        }
+
+        fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
+            reads(config)
         }
     }
 
@@ -649,6 +664,7 @@ mod tests {
     fn features_of(tables: &str) -> Rc<FeatureSet> {
         ProbeParams::features(&load_of(&[GOLD_BARS], &[GOLD_BARS], TIME_ONLY, tables).unwrap())
             .unwrap()
+            .unwrap()
     }
 
     #[rstest]
@@ -712,5 +728,102 @@ mod tests {
             fields,
             ["indicators.filter", "indicators.span", "model.target.limit"]
         );
+    }
+
+    #[rstest]
+    fn reads_refuses_a_part_that_trades_on_no_model() {
+        #[derive(Debug, Clone, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PlainParams {}
+
+        impl Part for PlainParams {
+            const INSTRUMENTS: usize = 1;
+
+            fn default_base() -> StrategyConfig {
+                StrategyConfig {
+                    strategy_id: Some(StrategyId::from("PLAIN-001")),
+                    ..Default::default()
+                }
+            }
+
+            fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
+                Ok(config.data.series.clone())
+            }
+        }
+
+        let toml = format!(
+            r#"
+            [data]
+            series = [{GOLD_BARS}]
+            warmup = "1h"
+
+            [trade]
+            instruments = [{{ instrument_id = "XAUUSD.ICMARKETS" }}]
+            risk = "0.5%"
+            "#
+        );
+        let config: StandardConfig<PlainParams> = StandardConfig::load(&toml).unwrap();
+
+        let err = reads(&config).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidValue { ref field, .. } if field == "model"));
+    }
+
+    #[rstest]
+    fn reads_refuses_a_model_part_returning_no_features() {
+        #[derive(Debug, Clone, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct MissingFeatures {}
+
+        impl Part for MissingFeatures {
+            const INSTRUMENTS: usize = 1;
+            const TAKES_MODEL: bool = true;
+
+            fn default_base() -> StrategyConfig {
+                StrategyConfig {
+                    strategy_id: Some(StrategyId::from("MISSING-001")),
+                    ..Default::default()
+                }
+            }
+
+            fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
+                reads(config)
+            }
+        }
+
+        let toml = format!(
+            r#"
+            [data]
+            series = [{GOLD_BARS}]
+            warmup = "14h"
+
+            [trade]
+            instruments = [{{ instrument_id = "XAUUSD.ICMARKETS" }}]
+            risk = "0.5%"
+
+            [model]
+            dataset = {{ commission = {{ rate = "0.00003" }}, balance = "10000000 USD" }}
+            decision = {{ every = "1h" }}
+            target = {TIME_ONLY}
+            retrain = "24h"
+
+            [model.primary]
+            window = "48h"
+            label = {{ net_r = {{ margin = {{ long = "0.5R", short = "0.5R" }} }} }}
+            min_horizons = 30
+            learner = {{ kind = "baseline" }}
+            "#
+        );
+        let config: StandardConfig<MissingFeatures> = toml::from_str(&toml).unwrap();
+
+        let direct_err = reads(&config).unwrap_err();
+        assert!(
+            matches!(direct_err, ConfigError::InvalidValue { ref field, .. } if field == "model"),
+            "{direct_err}"
+        );
+
+        let load_err = StandardConfig::<MissingFeatures>::load(&toml).unwrap_err();
+        let refusals = refusals_of(&load_err);
+        let fields: Vec<&str> = refusals.iter().map(|(field, _)| field.as_str()).collect();
+        assert_eq!(fields, ["model"]);
     }
 }
