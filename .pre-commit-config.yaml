@@ -201,6 +201,13 @@ repos:
         files: ^\.pre-commit-hooks/(test_)?check_release_entries\.py$
         pass_filenames: false
 
+      - id: test-plan-ci
+        name: test plan-ci
+        entry: bash scripts/test-plan-ci.bash
+        language: system
+        files: ^scripts/(test-)?plan-ci\.bash$
+        pass_filenames: false
+
       - id: check-commit-message
         name: check commit message
         description: A capitalized subject of 60 characters at most, a body wrapped at 79, no AI attribution

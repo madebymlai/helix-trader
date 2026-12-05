@@ -17,6 +17,7 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Changed CI to skip the rust job when every changed file builds no Rust, such as docs or tooling (`scripts/plan-ci.bash`)
 - Improved option fills to hold each contract's terms and times alone, reading its definition files twice, and to ask the catalog for the contracts read alone
 - Changed LSE's exports to ask a window in one export, halved when LSE refuses it as too wide, the last two UTC days and book or orders hours apart
 
