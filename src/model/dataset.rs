@@ -241,11 +241,63 @@ impl DatasetVenue {
     }
 }
 
-/// The days a train read (`Dataset::settled`), either built by its replay or cached.
+/// The days a train read (`Dataset::settled`, `Dataset::prepare`), either built by its replay or
+/// cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DaysRead {
     pub built: usize,
     pub cached: usize,
+}
+
+/// The rows of unsettled tail days held in memory after a `Dataset::prepare` replay, together with
+/// the first day the replay built.
+///
+/// Settled days are written to the catalog; only the trailing days that could not be filed by
+/// `at` (at most `ceil(settles_within) + 1` days) remain here so subsequent `read_settled` calls
+/// never re-replay them.
+#[derive(Debug, Clone, Default)]
+pub struct SettledSpan {
+    unsettled: Vec<DatasetRow>,
+    built_from: Option<Date>,
+}
+
+impl SettledSpan {
+    /// Attributes the days of `[from, at)` between built by this span's replay (not yet
+    /// attributed through `attributed_through`) and cached, advancing `attributed_through` past
+    /// any newly attributed built days.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the day range cannot be counted or advanced.
+    pub fn days_read(
+        &self,
+        from: Timestamp,
+        at: Timestamp,
+        attributed_through: &mut Option<Date>,
+    ) -> anyhow::Result<DaysRead> {
+        let (first, last) = days(from, at);
+        let total = days_from(first, last)?;
+        let Some(built_from) = self.built_from else {
+            return Ok(DaysRead {
+                built: 0,
+                cached: total,
+            });
+        };
+        let mut start = first.max(built_from);
+        if let Some(through) = *attributed_through {
+            start = start.max(through.tomorrow()?);
+        }
+        let built = if start <= last {
+            *attributed_through = Some(last);
+            days_from(start, last)?
+        } else {
+            0
+        };
+        Ok(DaysRead {
+            built,
+            cached: total - built,
+        })
+    }
 }
 
 /// The dataset of one strategy in a catalog.
@@ -311,6 +363,74 @@ impl Dataset {
         Ok(missing)
     }
 
+    /// Replays the days `[from, at)` lacks once, up to `at`, writes the settled days to the
+    /// catalog, and retains only the rows of the remaining unsettled tail days in `SettledSpan`.
+    ///
+    /// With no day missing, `replay` is not called and `SettledSpan` is empty. Also returns the
+    /// days built and cached across `[from, at)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the catalog cannot be read or written, or as `replay` does.
+    pub fn prepare(
+        &self,
+        from: Timestamp,
+        at: Timestamp,
+        replay: impl FnOnce(Timestamp, Timestamp) -> anyhow::Result<Vec<TargetRow>>,
+    ) -> anyhow::Result<(SettledSpan, DaysRead)> {
+        let (first, last) = days(from, at);
+        let first_missing = self.missing(first, last)?.first().copied();
+        let built = match first_missing {
+            Some(day) => days_from(day, last)?,
+            None => 0,
+        };
+        let read = DaysRead {
+            built,
+            cached: days_from(first, last)? - built,
+        };
+        let mut unsettled = vec![];
+
+        if let Some(day) = first_missing {
+            let start = start_of(day)?;
+            let replayed = replay(start - self.warmup, at)?;
+            self.write(&replayed, start, at)?;
+            let missing: BTreeSet<Date> = self.missing(first, last)?.into_iter().collect();
+            unsettled.extend(
+                replayed
+                    .iter()
+                    .map(DatasetRow::of)
+                    .filter(|row| missing.contains(&day_of(row.ts_init))),
+            );
+        }
+        Ok((
+            SettledSpan {
+                unsettled,
+                built_from: first_missing,
+            },
+            read,
+        ))
+    }
+
+    /// Returns the rows of the decisions in `[from, at)` settled at `at`, in time order,
+    /// combining cached catalog days with the unsettled tail rows of `span`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the catalog cannot be read or holds rows of another schema.
+    pub fn read_settled(
+        &self,
+        from: Timestamp,
+        at: Timestamp,
+        span: &SettledSpan,
+    ) -> anyhow::Result<Vec<DatasetRow>> {
+        let mut rows = self.read(from, at)?;
+        rows.extend(span.unsettled.iter().cloned());
+        let (from, at) = (UnixNanos::from(from), UnixNanos::from(at));
+        rows.retain(|row| from <= row.ts_event && row.ts_event < at && row.settled_at <= at);
+        rows.sort_by_key(|row| row.ts_init);
+        Ok(rows)
+    }
+
     /// Returns the rows of the decisions in `[from, at)` settled at `at`, in time order.
     ///
     /// `replay` runs once over the days the dataset lacks, from the warmup before the first to
@@ -327,34 +447,8 @@ impl Dataset {
         at: Timestamp,
         replay: impl FnOnce(Timestamp, Timestamp) -> anyhow::Result<Vec<TargetRow>>,
     ) -> anyhow::Result<(Vec<DatasetRow>, DaysRead)> {
-        let (first, last) = days(from, at);
-        let mut rows = vec![];
-        let first_missing = self.missing(first, last)?.first().copied();
-        let built = match first_missing {
-            Some(day) => days_from(day, last)?,
-            None => 0,
-        };
-        let read = DaysRead {
-            built,
-            cached: days_from(first, last)? - built,
-        };
-
-        if let Some(day) = first_missing {
-            let start = start_of(day)?;
-            let replayed = replay(start - self.warmup, at)?;
-            self.write(&replayed, start, at)?;
-            let unsettled: BTreeSet<Date> = self.missing(first, last)?.into_iter().collect();
-            rows.extend(
-                replayed
-                    .iter()
-                    .map(DatasetRow::of)
-                    .filter(|row| unsettled.contains(&day_of(row.ts_init))),
-            );
-        }
-        rows.extend(self.read(from, at)?);
-        let (from, at) = (UnixNanos::from(from), UnixNanos::from(at));
-        rows.retain(|row| from <= row.ts_event && row.ts_event < at && row.settled_at <= at);
-        rows.sort_by_key(|row| row.ts_init);
+        let (span, read) = self.prepare(from, at, replay)?;
+        let rows = self.read_settled(from, at, &span)?;
         Ok((rows, read))
     }
 
@@ -1878,6 +1972,79 @@ mod tests {
                 built: 0,
                 cached: 1
             }
+        );
+    }
+
+    #[rstest]
+    fn prepare_replays_once_caches_settled_days_and_serves_unsettled_tail_without_replaying() {
+        let dir = tempfile::tempdir().unwrap();
+        let dataset = warmed(dir.path());
+        let rows = [
+            row("2026-01-05T08:00:00Z", vec![1.0], "1"),
+            row("2026-01-06T09:00:00Z", vec![2.0], "1"),
+            row("2026-01-06T11:30:00Z", vec![3.0], "1"),
+            row("2026-01-07T08:30:00Z", vec![4.0], "1"),
+            row("2026-01-07T09:30:00Z", vec![5.0], "1"),
+        ];
+        let mut replays = vec![];
+
+        let (span, days) = dataset
+            .prepare(
+                at("2026-01-05T00:00:00Z"),
+                at("2026-01-07T10:00:00Z"),
+                |from, to| {
+                    replays.push((from, to));
+                    Ok(rows.to_vec())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            replays,
+            [(at("2026-01-04T22:00:00Z"), at("2026-01-07T10:00:00Z"))]
+        );
+        assert_eq!(
+            days,
+            DaysRead {
+                built: 3,
+                cached: 0
+            }
+        );
+        // Day 7 is unsettled at 10:00Z (not cached), so reading it comes from `span` alone.
+        assert_eq!(
+            dataset
+                .missing(day("2026-01-05"), day("2026-01-07"))
+                .unwrap(),
+            [day("2026-01-07")]
+        );
+        // Earlier window drops 11:30Z row because it settles at 12:30Z > 12:00Z.
+        assert_bits_eq(
+            &dataset
+                .read_settled(
+                    at("2026-01-05T00:00:00Z"),
+                    at("2026-01-06T12:00:00Z"),
+                    &span,
+                )
+                .unwrap(),
+            &[
+                stored("2026-01-05T08:00:00Z", vec![1.0], 1.0),
+                stored("2026-01-06T09:00:00Z", vec![2.0], 1.0),
+            ],
+        );
+        // Final window combines cached day 6 with unsettled day 7 tail, dropping 09:30Z (settles at 10:30Z).
+        assert_bits_eq(
+            &dataset
+                .read_settled(
+                    at("2026-01-06T00:00:00Z"),
+                    at("2026-01-07T10:00:00Z"),
+                    &span,
+                )
+                .unwrap(),
+            &[
+                stored("2026-01-06T09:00:00Z", vec![2.0], 1.0),
+                stored("2026-01-06T11:30:00Z", vec![3.0], 1.0),
+                stored("2026-01-07T08:30:00Z", vec![4.0], 1.0),
+            ],
         );
     }
 }

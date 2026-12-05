@@ -311,6 +311,98 @@ impl Training {
         Trained { outcome, reached }
     }
 
+    /// Trains every retrain time in `[from, to)` (`Schedule::retrain_times`), streaming each
+    /// timestamp's outcome through `on_trained`.
+    ///
+    /// Plans every timestamp up front against the store so already-published spans replay nothing,
+    /// and partially published spans start their one continuous replay at the earliest unpublished
+    /// fit's `replay_from()`. The single replay stops at the latest unpublished retrain time
+    /// (never past `to`), caches settled days, and keeps unsettled tail days in memory so no
+    /// trailing retrain replays again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the span is empty, the strategy is never retrained, the model store
+    /// cannot be listed, or the upfront dataset replay/write fails (failing fast before publishing
+    /// any model set). Per-timestamp fitting failures still report through `on_trained` and do not
+    /// stop subsequent timestamps.
+    pub fn train_over(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+        replay: impl FnOnce(Timestamp, Timestamp) -> anyhow::Result<Vec<TargetRow>>,
+        mut on_trained: impl FnMut(Timestamp, Trained),
+    ) -> anyhow::Result<()> {
+        let times = self.schedule.retrain_times(from, to)?;
+        let model_sets = self.models.model_sets()?;
+        let plans: Vec<(Timestamp, Plan)> = times
+            .into_iter()
+            .map(|at| (at, self.schedule.plan(at, &model_sets)))
+            .collect();
+        let Some(first_train) = plans
+            .iter()
+            .position(|(_, plan)| matches!(plan, Plan::Train(_)))
+        else {
+            for (at, _) in plans {
+                on_trained(
+                    at,
+                    Trained {
+                        outcome: Outcome::AlreadyPublished,
+                        reached: Reached::default(),
+                    },
+                );
+            }
+            return Ok(());
+        };
+        // Emit leading `AlreadyPublished` timestamps before running the upfront replay so
+        // `Meter::lap` attributes the replay's wall/CPU time to the first timestamp that trained.
+        for &(at, _) in &plans[..first_train] {
+            on_trained(
+                at,
+                Trained {
+                    outcome: Outcome::AlreadyPublished,
+                    reached: Reached::default(),
+                },
+            );
+        }
+        let (earliest_from, latest_at) = plans[first_train..]
+            .iter()
+            .filter_map(|&(_, plan)| match plan {
+                Plan::Train(fits) => Some((fits.replay_from(), fits.at)),
+                Plan::Keep => None,
+            })
+            .reduce(|(earliest, latest), (start, end)| (earliest.min(start), latest.max(end)))
+            .expect("first_train points to a Plan::Train");
+        let (span, _) = self.dataset.prepare(earliest_from, latest_at, replay)?;
+        let mut attributed_through = None;
+
+        for &(at, plan) in &plans[first_train..] {
+            let trained = match plan {
+                Plan::Keep => Trained {
+                    outcome: Outcome::AlreadyPublished,
+                    reached: Reached::default(),
+                },
+                Plan::Train(fits) => {
+                    let mut reached = Reached::default();
+                    let result = (|| -> anyhow::Result<PathBuf> {
+                        reached.days = Some(span.days_read(
+                            fits.replay_from(),
+                            at,
+                            &mut attributed_through,
+                        )?);
+                        let rows = self.dataset.read_settled(fits.replay_from(), at, &span)?;
+                        self.fit_model_set(&fits, &rows, &mut reached)
+                    })();
+                    let outcome = result
+                        .map_or_else(|e| failed(&e), |model_set| Outcome::Published { model_set });
+                    Trained { outcome, reached }
+                }
+            };
+            on_trained(at, trained);
+        }
+        Ok(())
+    }
+
     /// Trains the model set of `fits` and publishes it.
     ///
     /// # Errors
@@ -318,10 +410,6 @@ impl Training {
     /// Returns an error if the replay, a fit, a check or the store fails, or a fold's models would
     /// be fitted on fewer rows than their level's minimum. An error for the out-of-fold pair or the
     /// meta names it.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the pair of levels is one the config refuses at load (`config::Levels`).
     fn model_set(
         &self,
         fits: &Fits,
@@ -331,6 +419,19 @@ impl Training {
         let at = fits.at;
         let (rows, days) = self.dataset.settled(fits.replay_from(), at, replay)?;
         reached.days = Some(days);
+        self.fit_model_set(fits, &rows, reached)
+    }
+
+    /// # Panics
+    ///
+    /// Panics if the pair of levels is one the config refuses at load (`config::Levels`).
+    fn fit_model_set(
+        &self,
+        fits: &Fits,
+        rows: &[DatasetRow],
+        reached: &mut Reached,
+    ) -> anyhow::Result<PathBuf> {
+        let at = fits.at;
         let Label::NetR(NetR {
             margin: Margin::PerSide(margins),
         }) = self.levels.primary.label
@@ -350,7 +451,7 @@ impl Training {
                 ),
                 Some(out_of_fold),
             ) => {
-                let meta = self.meta(level, *margin, margins, out_of_fold, at, &rows, reached)?;
+                let meta = self.meta(level, *margin, margins, out_of_fold, at, rows, reached)?;
                 Some(StoredLevel::One(Box::new(meta)))
             }
             (Some(_), _) => unreachable!(
@@ -359,7 +460,7 @@ impl Training {
             ),
             _ => None,
         };
-        let primary = self.pair(margins, fits.primary, &rows, &mut reached.primary)?;
+        let primary = self.pair(margins, fits.primary, rows, &mut reached.primary)?;
         self.models.publish(&StoredModelSet {
             valid_from: at,
             levels: Levels {
@@ -3192,5 +3293,213 @@ mod tests {
         for fact in facts {
             assert!(text.contains(fact), "{fact}: {text}");
         }
+    }
+
+    /// Three consecutive days of decisions (Jan 6, 7, 8) with five settled rows per day plus a
+    /// trailing Jan 8 23:30Z decision that settles at Jan 9 00:30Z (after the last retrain at Jan 9).
+    fn span_rows() -> Vec<TargetRow> {
+        let mut all = vec![];
+
+        for day in ["2026-01-06", "2026-01-07", "2026-01-08"] {
+            for (hms, p, wins) in [
+                ("08:00:00Z", 0.6, true),
+                ("10:00:00Z", 0.1, false),
+                ("11:30:00Z", 0.6, true),
+                ("13:00:00Z", 0.2, false),
+                ("15:00:00Z", 0.6, true),
+            ] {
+                all.push(row_of(
+                    &format!("{day}T{hms}"),
+                    vec![p],
+                    (wins, wins),
+                    hour(),
+                ));
+            }
+        }
+        all.push(row_of(
+            "2026-01-08T23:30:00Z",
+            vec![0.1],
+            (true, true),
+            hour(),
+        ));
+        all
+    }
+
+    #[rstest]
+    fn train_over_replays_once_across_all_retrain_times_and_matches_sequential_train_at() {
+        let dir_over = tempfile::tempdir().unwrap();
+        let dir_seq = tempfile::tempdir().unwrap();
+        let over = training(dir_over.path(), config());
+        let seq = training(dir_seq.path(), config());
+        let from = at("2026-01-07T00:00:00Z");
+        let to = at("2026-01-10T00:00:00Z");
+        let all = span_rows();
+        let mut replays = vec![];
+        let mut outcomes = vec![];
+
+        over.train_over(
+            from,
+            to,
+            |start, end| {
+                replays.push((start, end));
+                Ok(all.clone())
+            },
+            |at, trained| outcomes.push((at, trained)),
+        )
+        .unwrap();
+
+        for t in seq.retrain_times(from, to).unwrap() {
+            let trained = seq.train_at(t, |_, _| Ok(all.clone()));
+            assert!(trained.succeeded(), "{trained:?}");
+        }
+
+        // Single replay covers [first_replay_from, last_retrain_at] and never reads past last_at.
+        assert_eq!(
+            replays,
+            [(at("2026-01-06T00:00:00Z"), at("2026-01-09T00:00:00Z"))]
+        );
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(outcomes[0].1.reached.days, Some(days(1, 0)));
+        assert_eq!(outcomes[1].1.reached.days, Some(days(1, 0)));
+        assert_eq!(outcomes[2].1.reached.days, Some(days(1, 0)));
+        for (t, trained) in &outcomes {
+            assert!(trained.succeeded(), "{t}: {trained:?}");
+            let over_set = model_set(dir_over.path(), &config(), *t);
+            let seq_set = model_set(dir_seq.path(), &config(), *t);
+            let (over_l, over_s, over_cal) = pair_of(&over_set);
+            let (seq_l, seq_s, seq_cal) = pair_of(&seq_set);
+            assert_eq!(over_cal, seq_cal);
+            assert_eq!(over_l.manifest.baseline, seq_l.manifest.baseline);
+            assert_eq!(over_s.manifest.baseline, seq_s.manifest.baseline);
+        }
+    }
+
+    #[rstest]
+    fn train_over_skips_replay_when_every_retrain_time_is_already_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let training = training(dir.path(), config());
+        let from = at("2026-01-07T00:00:00Z");
+        let to = at("2026-01-10T00:00:00Z");
+        training
+            .train_over(from, to, |_, _| Ok(span_rows()), |_, _| {})
+            .unwrap();
+
+        let mut outcomes = vec![];
+        training
+            .train_over(
+                from,
+                to,
+                |_, _| panic!("a published span replayed"),
+                |at, trained| outcomes.push((at, trained.outcome)),
+            )
+            .unwrap();
+
+        assert_eq!(
+            outcomes,
+            [
+                (at("2026-01-07T00:00:00Z"), Outcome::AlreadyPublished),
+                (at("2026-01-08T00:00:00Z"), Outcome::AlreadyPublished),
+                (at("2026-01-09T00:00:00Z"), Outcome::AlreadyPublished),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn train_over_starts_its_single_replay_at_the_earliest_unpublished_retrain_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let training = training(dir.path(), config());
+        let all = span_rows();
+        let first = at("2026-01-07T00:00:00Z");
+        assert!(training.train_at(first, |_, _| Ok(all.clone())).succeeded());
+
+        let events = std::cell::RefCell::new(vec![]);
+        let mut replays = vec![];
+        let mut outcomes = vec![];
+        training
+            .train_over(
+                first,
+                at("2026-01-10T00:00:00Z"),
+                |start, end| {
+                    events.borrow_mut().push("replay".to_string());
+                    replays.push((start, end));
+                    Ok(all.clone())
+                },
+                |at, trained| {
+                    events.borrow_mut().push(format!("emit:{at}"));
+                    outcomes.push((at, trained.outcome));
+                },
+            )
+            .unwrap();
+
+        // Jan 7 is already published: it emits before the replay runs, and the span replay starts
+        // at Jan 8's window start (Jan 7).
+        assert_eq!(
+            replays,
+            [(at("2026-01-07T00:00:00Z"), at("2026-01-09T00:00:00Z"))]
+        );
+        assert_eq!(
+            *events.borrow(),
+            [
+                "emit:2026-01-07T00:00:00Z",
+                "replay",
+                "emit:2026-01-08T00:00:00Z",
+                "emit:2026-01-09T00:00:00Z",
+            ]
+        );
+        assert_eq!(outcomes[0].1, Outcome::AlreadyPublished);
+        assert!(matches!(outcomes[1].1, Outcome::Published { .. }));
+        assert!(matches!(outcomes[2].1, Outcome::Published { .. }));
+    }
+
+    #[rstest]
+    fn train_over_reports_zero_built_and_window_cached_days_when_catalog_is_fully_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let training = training(dir.path(), config());
+        let all = span_rows();
+        let from = at("2026-01-07T00:00:00Z");
+        let to = at("2026-01-10T00:00:00Z");
+        training
+            .dataset
+            .build(
+                "2026-01-06".parse().unwrap(),
+                "2026-01-08".parse().unwrap(),
+                |_, _| Ok(all.clone()),
+            )
+            .unwrap();
+
+        let mut days_read = vec![];
+        training
+            .train_over(
+                from,
+                to,
+                |_, _| panic!("a cached catalog replayed"),
+                |_, trained| days_read.push(trained.reached.days),
+            )
+            .unwrap();
+
+        assert_eq!(
+            days_read,
+            [Some(days(0, 1)), Some(days(0, 1)), Some(days(0, 1))]
+        );
+    }
+
+    #[rstest]
+    fn train_over_fails_fast_without_publishing_when_the_span_replay_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let training = training(dir.path(), config());
+        let mut emitted = 0;
+
+        let err = training
+            .train_over(
+                at("2026-01-07T00:00:00Z"),
+                at("2026-01-10T00:00:00Z"),
+                |_, _| anyhow::bail!("order denied"),
+                |_, _| emitted += 1,
+            )
+            .unwrap_err();
+
+        assert!(err.to_string().contains("order denied"), "{err:#}");
+        assert_eq!(emitted, 0);
+        assert!(training.models.model_sets().unwrap().is_empty());
     }
 }

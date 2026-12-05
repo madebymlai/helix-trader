@@ -4,6 +4,7 @@ Released on TBD (UTC).
 
 ### Enhancements
 
+- Added `Training::train_over` and `Dataset::prepare` so `train --from --to` replays missing dataset days once across a span with unsettled tail retention
 - Added `Feature::on_roll` and `EventFilter::on_roll` default hooks so multi-root indicators can reset only the rolling root while preserving history
 - Added live runs of option series whose IB symbols only start alike across venues, such as `GC.XCEC` beside `G.OPRA`
 - Added live option series on any CME Group product, IB's chain asked on the exchange of the underlying's MIC rather than a product table
