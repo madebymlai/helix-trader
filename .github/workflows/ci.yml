@@ -13,6 +13,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Whether the rust job runs: it is skipped only when every changed file
+  # builds no Rust, as Nautilus' build plans its jobs (scripts/plan-ci.bash)
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.plan.outputs.rust }}
+    steps:
+      - name: Checkout repository
+        # https://github.com/actions/checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history, so the base resolves
+          fetch-depth: 0
+
+      - name: Plan
+        id: plan
+        run: bash scripts/plan-ci.bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+
   pre-commit:
     name: pre-commit
     runs-on: ubuntu-latest
@@ -85,6 +110,10 @@ jobs:
 
   rust:
     name: rust
+    needs: plan
+    # A skipped job passes the required check, so only a plan that ran and
+    # found no Rust skips it; a failed plan runs it
+    if: ${{ !cancelled() && needs.plan.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
