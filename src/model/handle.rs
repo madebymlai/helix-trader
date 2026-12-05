@@ -394,13 +394,13 @@ impl ModelHandle {
     ///
     /// It does these steps in order:
     /// - Refuses an inverse traded instrument (`orders::refuse_inverse`).
-    /// - Registers the features.
     /// - Live with option series, asks for their definitions (`Rotator::request`) and goes on once
     ///   they are answered (`on_data_response`).
-    /// - Starts the roller and the rotator, whose first sets the subscriptions and the features
-    ///   take (`Subscriptions::rotate`, `FeatureSet::rotate`), the warmup with the history of the
-    ///   contracts they read (`Warmup::start_reading`), then the subscriptions
-    ///   (`Subscriptions::start`) from where the warmup ends.
+    /// - Registers the features at the warmup's history start, then starts the roller and the
+    ///   rotator, whose first sets the subscriptions and the features take (`Subscriptions::rotate`,
+    ///   `FeatureSet::rotate`), the warmup with the history of the contracts they read
+    ///   (`Warmup::start_reading`), then the subscriptions (`Subscriptions::start`) from where the
+    ///   warmup ends.
     /// - Starts the target's ATR, or in a dataset run the targets.
     /// - Starts the decision cadence.
     ///
@@ -415,10 +415,6 @@ impl ModelHandle {
         S: Strategy + StrategyNative + DataActor + DataActorNative + Debug + 'static,
     {
         orders::refuse_inverse(strategy, self.traded)?;
-
-        // Registered first, because it sets the contract each feature reads, and the warmup's
-        // responses are read against that contract.
-        self.features.register(strategy);
         if self.rotator.request(strategy)? {
             return Ok(());
         }
@@ -473,6 +469,11 @@ impl ModelHandle {
         S: Strategy + StrategyNative + DataActor + DataActorNative + Debug + 'static,
     {
         let now = strategy.clock().utc_now();
+
+        // Registered first at the history start so each root's initial contract matches the
+        // earliest warmup slice, and warmup rolls advance it to the front contract at `now`.
+        self.features
+            .register_at(strategy, self.warmup.history_start(now)?);
         self.roller.start(strategy, now)?;
         let rotation = self.rotator.start(strategy, now)?;
         self.limits.refuse_past(&self.streamed(strategy, now))?;
@@ -649,7 +650,7 @@ impl ModelHandle {
             }
             let options = self.rotator.reads(strategy, roll.time);
             self.subscriptions.roll(strategy, &roll, &options);
-            self.features.roll(&roll);
+            self.warmup.on_roll(roll);
         }
 
         if let Some(rotation) = self.rotator.on_time_event(strategy, event)? {
@@ -890,7 +891,7 @@ impl Deciding {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{fmt::Display, path::Path};
 
     use nautilus_common::{
         actor::indicators::ActorIndicator,
@@ -911,6 +912,7 @@ mod tests {
         timer::TimeEventCallback,
     };
     use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_indicators::indicator::Indicator;
     use nautilus_model::{
         data::{
             Bar, BarType, BookOrder, DataType, NautilusDataType, OrderBookDelta, OrderBookDeltas,
@@ -3433,6 +3435,145 @@ mod tests {
             ),
             (0, 1)
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct ScaleFreeRoll {
+        anchor: Option<f64>,
+        sum: f64,
+        initialized: bool,
+    }
+
+    #[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct ScaleFreeRollArgs {}
+
+    impl crate::strategy::IndicatorArgs for ScaleFreeRollArgs {
+        type Indicator = ScaleFreeRoll;
+
+        fn build(self) -> anyhow::Result<ScaleFreeRoll> {
+            Ok(ScaleFreeRoll::default())
+        }
+    }
+
+    impl Display for ScaleFreeRoll {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("ScaleFreeRoll")
+        }
+    }
+
+    impl Indicator for ScaleFreeRoll {
+        fn name(&self) -> String {
+            "ScaleFreeRoll".to_string()
+        }
+
+        fn has_inputs(&self) -> bool {
+            self.anchor.is_some()
+        }
+
+        fn initialized(&self) -> bool {
+            self.initialized
+        }
+
+        fn handle_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
+            let mid = 0.5 * (quote.bid_price.as_f64() + quote.ask_price.as_f64());
+            if let Some(prev) = self.anchor {
+                self.sum += mid - prev;
+                self.initialized = true;
+            }
+            self.anchor = Some(mid);
+            Ok(())
+        }
+
+        fn reset(&mut self) {
+            *self = Self::default();
+        }
+    }
+
+    impl crate::model::features::Feature for ScaleFreeRoll {
+        fn value(&self) -> f64 {
+            self.sum
+        }
+
+        fn on_roll(&mut self, _root: InstrumentId, _roll: &crate::rolls::Transition) {
+            self.anchor = None;
+        }
+    }
+
+    /// GC rolls from GCQ26 into GCZ26 at 2026-07-29T00:00:00Z. Starting live at 2026-07-30 with
+    /// 48h warmup slices pre- and post-roll contracts and delivers the roll in order, matching
+    /// backtest replay.
+    #[rstest]
+    fn a_live_start_crossing_a_roll_warms_a_scale_free_feature_across_contracts() {
+        const SCALE_FREE: Declared<ScaleFreeRollArgs> = Declared::new("scale_free");
+        let models = tempfile::tempdir().unwrap();
+        let now: Timestamp = "2026-07-30T00:00:00Z".parse().unwrap();
+        let (mut probe, _clock) = registered(now);
+        let gc = TickSeries {
+            data: NautilusDataType::QuoteTick,
+            instrument_id: InstrumentId::from("GC.XCEC"),
+        };
+        let requirements = DataRequirements {
+            bar_types: vec![],
+            ticks: vec![aud_quotes(), gc.clone()],
+            custom: vec![],
+            options: vec![],
+            warmup: SignedDuration::from_hours(48),
+        };
+        let tables: IndicatorsConfig = toml::from_str("scale_free = {}").unwrap();
+        let features = FeatureSet::builder()
+            .feature(&[Series::Ticks(gc)], SCALE_FREE, &tables)
+            .warmup(SignedDuration::from_hours(48))
+            .build()
+            .unwrap();
+        let handle = ModelHandle::new(
+            &blueprint_of(&features, &config(), requirements),
+            &Mode::Live {
+                models: models.path().to_path_buf(),
+                limits: StreamLimits::new(vec![]),
+            },
+        )
+        .unwrap();
+        probe.warmup = Some(handle.warmup());
+        handle.start(&mut probe).unwrap();
+
+        let quote_at = |id: &str, time: &str, mid: f64| {
+            let ts: UnixNanos = time.parse::<Timestamp>().unwrap().into();
+            QuoteTick::new(
+                InstrumentId::from(id),
+                Price::new(mid - 0.1, 2),
+                Price::new(mid + 0.1, 2),
+                Quantity::from(1),
+                Quantity::from(1),
+                ts,
+                ts,
+            )
+        };
+        handle
+            .warmup()
+            .on_historical_quotes(&[
+                quote_at("GCZ26.XCEC", "2026-07-29T01:00:00Z", 2050.0),
+                quote_at("GCZ26.XCEC", "2026-07-29T02:00:00Z", 2055.0),
+            ])
+            .unwrap();
+        handle
+            .warmup()
+            .on_historical_quotes(&[
+                quote_at("GCQ26.XCEC", "2026-07-28T10:00:00Z", 2000.0),
+                quote_at("GCQ26.XCEC", "2026-07-28T11:00:00Z", 2010.0),
+            ])
+            .unwrap();
+        handle.warmup().complete(&probe).unwrap();
+
+        // +10 within GCQ26, cross-contract +40 jump skipped, +5 within GCZ26 = 15.0
+        assert_eq!(features.values(), Some(vec![15.0]));
+
+        // Live quote on GCZ26 (+3) updates the now-active post-roll contract.
+        handle
+            .warmup()
+            .on_quote(&quote_at("GCZ26.XCEC", "2026-07-30T00:05:00Z", 2058.0))
+            .unwrap();
+        assert_eq!(features.values(), Some(vec![18.0]));
     }
 
     fn yields(symbol: &str) -> DataType {

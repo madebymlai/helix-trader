@@ -4,6 +4,7 @@ Released on TBD (UTC).
 
 ### Enhancements
 
+- Added `Feature::on_roll` and `EventFilter::on_roll` default hooks so multi-root indicators can reset only the rolling root while preserving history
 - Added live runs of option series whose IB symbols only start alike across venues, such as `GC.XCEC` beside `G.OPRA`
 - Added live option series on any CME Group product, IB's chain asked on the exchange of the underlying's MIC rather than a product table
 - Added `lse::CmeGroupVenue`, the MICs of CME, CBOT, NYMEX and COMEX, which helix's routing table and LSE's client take CME Globex contracts under
@@ -19,6 +20,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed live warmup on futures roots to request historical contract slices and deliver rolls in `ts_init` order across `[now - warmup, now]`
 - Fixed option fills keeping a listing CME ended and relisted under the same symbol, such as 234 `OGF27` strikes in February 2025
 - Fixed option fills asking Databento again for empty days and stopping at a gateway 504: each day is kept as a DBN file in the catalog's `databento/`
 - Fixed Ridge meta exploding expected R when an out-of-fold primary draws a tiny slope, and dropped rounding-noise-only columns in Ridge and calibration

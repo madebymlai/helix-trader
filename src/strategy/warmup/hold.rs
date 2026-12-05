@@ -56,7 +56,7 @@ use nautilus_common::actor::indicators::SharedActorIndicator;
 use nautilus_core::UnixNanos;
 
 use super::{
-    BookIndicator, CustomIndicator,
+    BookIndicator, CustomIndicator, RollIndicator,
     tick::{Series, Tick},
 };
 
@@ -66,6 +66,7 @@ pub(super) struct Hold {
     bars: Vec<SharedActorIndicator>,
     books: Vec<Rc<dyn BookIndicator>>,
     custom: Vec<Rc<dyn CustomIndicator>>,
+    rolls: Vec<Rc<dyn RollIndicator>>,
     /// Live ticks held while a group is pending. `None` means they go straight through.
     held: RefCell<Option<Vec<Tick>>>,
     /// The latest `ts_event` the history handed over, per series.
@@ -89,6 +90,10 @@ impl Hold {
         self.custom.push(custom);
     }
 
+    pub(super) fn feeding_rolls(&mut self, rolls: Rc<dyn RollIndicator>) {
+        self.rolls.push(rolls);
+    }
+
     pub(super) fn hold(&self) {
         *self.held.borrow_mut() = Some(Vec::new());
         self.seams.borrow_mut().clear();
@@ -102,11 +107,13 @@ impl Hold {
     ///
     /// Returns an error if an indicator fails.
     pub(super) fn history(&self, tick: &Tick) -> anyhow::Result<()> {
-        self.seams
-            .borrow_mut()
-            .entry(tick.series())
-            .and_modify(|seam| *seam = (*seam).max(tick.ts_event()))
-            .or_insert(tick.ts_event());
+        if !matches!(tick, Tick::Roll(_)) {
+            self.seams
+                .borrow_mut()
+                .entry(tick.series())
+                .and_modify(|seam| *seam = (*seam).max(tick.ts_event()))
+                .or_insert(tick.ts_event());
+        }
         self.hand(tick)
     }
 
@@ -186,6 +193,9 @@ impl Hold {
     }
 
     fn holds(&self, tick: &Tick) -> bool {
+        if matches!(tick, Tick::Roll(_)) {
+            return false;
+        }
         self.seams
             .borrow()
             .get(&tick.series())
@@ -224,6 +234,11 @@ impl Hold {
                     indicator.handle_bar(bar)?;
                 }
             }
+            Tick::Roll(roll) => {
+                for rolls in &self.rolls {
+                    rolls.handle_roll(roll);
+                }
+            }
         }
         Ok(())
     }
@@ -236,6 +251,7 @@ impl Debug for Hold {
             .field("bars", &self.bars.len())
             .field("books", &self.books.len())
             .field("custom", &self.custom.len())
+            .field("rolls", &self.rolls.len())
             .field("held", &self.held.borrow().as_ref().map(Vec::len))
             .field("seams", &self.seams.borrow())
             .finish()

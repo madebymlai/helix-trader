@@ -182,12 +182,12 @@ Live runs fetch historical data at startup to hydrate indicators before processi
 ### Requests
 
 1. **Missing definitions**: Requests catalog-first definitions for any series instrument absent from the cache (using the venue's broker client, else live data client).
-2. **Market series**: Requests history in 23-hour Nautilus time-range windows for every series served by its venue's history (`venues::serves`): composite bars request their external source bars, internal bars request quotes or trades, and tick/conversion series request themselves. Empty windows do not abort a request. Series without venue history (such as OKX quotes) log a warning and start warming from live data.
+2. **Market series**: Requests history in 23-hour Nautilus time-range windows for every series served by its venue's history (`venues::serves`): composite bars request their external source bars, internal bars request quotes or trades, and tick/conversion series request themselves. Futures-root tick series split across contract slices over `[now - warmup, now]` (`TransitionTable::slices`), with transitions delivered in merged `ts_init` order at `roll.time - 1ns` (`RollIndicator`) and any live roll arriving during warmup held until history finishes. Empty windows do not abort a request. Series without venue history (such as OKX quotes) log a warning and start warming from live data.
 3. **Book deltas**: The first delta window starts with a book snapshot when the catalog contains the UTC day start; subsequent windows continue incrementally.
 
 ### Custom data
 
-Custom series are requested by data type (using the front contract for futures roots) without instrument definitions or venue history lookups:
+Custom series are requested by data type (splitting futures-root identifiers across contract slices over `[now - warmup, now]`) without instrument definitions or venue history lookups:
 
 - Sourced custom types request history from their row's live data client (catalog-first, with writeback).
 - Catalog-only types query the catalog directly.

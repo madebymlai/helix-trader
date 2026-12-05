@@ -4,6 +4,7 @@
 use std::fmt::Display;
 
 use anyhow::Context;
+use jiff::SignedDuration;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{
@@ -13,9 +14,9 @@ use nautilus_model::{
     identifiers::InstrumentId,
 };
 
-use crate::strategy::requirements::TickSeries;
+use crate::{rolls::Transition, strategy::requirements::TickSeries};
 
-/// A quote, trade, depth snapshot, batch of deltas, custom data point or bar.
+/// A quote, trade, depth snapshot, batch of deltas, custom data point, bar, or futures roll.
 #[derive(Debug, Clone)]
 pub(super) enum Tick {
     Quote(QuoteTick),
@@ -25,6 +26,7 @@ pub(super) enum Tick {
     Deltas(OrderBookDeltas),
     Custom(CustomData),
     Bar(Bar),
+    Roll(Transition),
 }
 
 /// The series a tick belongs to, as a node caches it.
@@ -38,6 +40,7 @@ pub(super) enum Series {
     Deltas(InstrumentId),
     Custom(DataType),
     Bars(BarType),
+    Rolls,
 }
 
 impl Series {
@@ -62,6 +65,7 @@ impl Tick {
             Self::Deltas(deltas) => Series::Deltas(deltas.instrument_id),
             Self::Custom(data) => Series::Custom(data.data_type.clone()),
             Self::Bar(bar) => Series::Bars(bar.bar_type.standard()),
+            Self::Roll(_) => Series::Rolls,
         }
     }
 
@@ -74,7 +78,7 @@ impl Tick {
     /// Returns an error if a custom data point cannot be written as JSON, naming its data type.
     pub(super) fn size(&self) -> anyhow::Result<usize> {
         let heap = match self {
-            Self::Quote(_) | Self::Trade(_) | Self::Bar(_) => 0,
+            Self::Quote(_) | Self::Trade(_) | Self::Bar(_) | Self::Roll(_) => 0,
             Self::Depth(depth) => size_of_val(&**depth),
             Self::Deltas(deltas) => deltas.deltas.capacity() * size_of::<OrderBookDelta>(),
             Self::Custom(data) => {
@@ -101,6 +105,7 @@ impl Tick {
             Self::Deltas(deltas) => deltas.ts_init,
             Self::Custom(data) => data.data.ts_init(),
             Self::Bar(bar) => bar.ts_init,
+            Self::Roll(roll) => UnixNanos::from(roll.time - SignedDuration::from_nanos(1)),
         }
     }
 
@@ -115,6 +120,7 @@ impl Tick {
             Self::Deltas(deltas) => deltas.ts_event,
             Self::Custom(data) => data.data.ts_event(),
             Self::Bar(bar) => bar.ts_event,
+            Self::Roll(roll) => UnixNanos::from(roll.time - SignedDuration::from_nanos(1)),
         }
     }
 }
@@ -128,6 +134,7 @@ impl Display for Series {
             Self::Deltas(id) => write!(f, "the deltas of {id}"),
             Self::Custom(data_type) => write!(f, "the custom data {data_type}"),
             Self::Bars(bar_type) => write!(f, "the bars of {bar_type}"),
+            Self::Rolls => write!(f, "futures rolls"),
         }
     }
 }
