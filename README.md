@@ -7,13 +7,13 @@
 
 Helix Trader is a pure-Rust trading system built on [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) for multi-asset, multi-venue strategies.
 
-Historical data collection, walk-forward model training, out-of-sample backtesting, and live execution run from a single strategy implementation and configuration. Bar construction, warmup windows, risk sizing, FX conversions, and broker position modes (netting or hedging) stay aligned between simulation and live sessions, reducing deployment divergence while keeping strategy code focused on trading logic.
+Data collection, model training, out-of-sample backtesting, and live execution run from a single strategy implementation and configuration. Bar construction, warmup, risk sizing, currency conversion, and venue account semantics stay aligned between simulation and live runs, reducing deployment divergence while keeping strategy code focused on trading logic.
 
-Model strategies train on full trade simulations. Each label records realized net R after spread, commissions, latency, and exact bracket or time exits. Walk-forward fits purge overlapping trades, calibrate predictions out of fold into expected R, support optional meta-labeling to filter setups, and retrain on schedule during live runs without interrupting active trading.
+Model-driven strategies learn from full trade simulations, capturing spread, commissions, latency, and exit behavior in risk-normalized returns. Models train walk-forward with out-of-fold calibration and refresh on schedule during live runs without interrupting execution.
 
-Helix decouples market data from order execution per venue, pairing institutional historical and live feeds with execution brokers across futures, options, equities, FX, and crypto without changing strategy code. Futures roll calendars and multi-expiry option chains rotate active contracts and strikes automatically while keeping underlying prices current across historical fills, backtests, and live sessions.
+Helix decouples market data from order execution per venue, pairing dedicated historical and live feeds with execution brokers without changing strategy code. Contract lifecycles such as futures rolls and rotating option chains stay consistent across historical fills, backtests, and live sessions.
 
-Live runs validate stream capabilities, instruments, and account currency paths before connecting so strategies fail fast on misconfiguration. Open orders and positions reconcile across restarts, and incoming live feeds record back into the local catalog for future backtests and retrains.
+Live sessions validate feeds, instruments, and account configuration before connecting so errors surface at startup. Open orders and positions reconcile across restarts, and incoming live data records back into the local catalog for future research and retraining.
 
 ## The workflow
 
