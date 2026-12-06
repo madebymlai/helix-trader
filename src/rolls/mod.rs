@@ -226,6 +226,59 @@ mod tests {
     }
 
     #[rstest]
+    fn zn_rolls_in_2026_two_weekdays_before_the_last_weekday_before_each_delivery_month() {
+        let table = TransitionTable::of(
+            id("ZN.XCBT"),
+            at("2026-01-01T00:00Z"),
+            at("2026-12-31T00:00Z"),
+        );
+        assert_eq!(
+            table.transitions(),
+            [
+                transition("2026-02-25T00:00Z", "ZNH26.XCBT", "ZNM26.XCBT"),
+                transition("2026-05-27T00:00Z", "ZNM26.XCBT", "ZNU26.XCBT"),
+                transition("2026-08-27T00:00Z", "ZNU26.XCBT", "ZNZ26.XCBT"),
+                transition("2026-11-26T00:00Z", "ZNZ26.XCBT", "ZNH27.XCBT"),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::euro_fx("6E.XCME", "6E")]
+    #[case::japanese_yen("6J.XCME", "6J")]
+    fn imm_fx_futures_roll_in_2026_two_weekdays_before_each_third_wednesday(
+        #[case] root: &str,
+        #[case] prefix: &str,
+    ) {
+        let table = TransitionTable::of(id(root), at("2026-01-01T00:00Z"), at("2026-12-31T00:00Z"));
+        assert_eq!(
+            table.transitions(),
+            [
+                transition(
+                    "2026-03-16T00:00Z",
+                    &format!("{prefix}H26.XCME"),
+                    &format!("{prefix}M26.XCME"),
+                ),
+                transition(
+                    "2026-06-15T00:00Z",
+                    &format!("{prefix}M26.XCME"),
+                    &format!("{prefix}U26.XCME"),
+                ),
+                transition(
+                    "2026-09-14T00:00Z",
+                    &format!("{prefix}U26.XCME"),
+                    &format!("{prefix}Z26.XCME"),
+                ),
+                transition(
+                    "2026-12-14T00:00Z",
+                    &format!("{prefix}Z26.XCME"),
+                    &format!("{prefix}H27.XCME"),
+                ),
+            ]
+        );
+    }
+
+    #[rstest]
     fn a_span_starting_after_the_last_roll_of_a_year_starts_on_the_next_years_contract() {
         let table = TransitionTable::of(gc(), at("2026-12-15T00:00Z"), at("2027-02-15T00:00Z"));
         assert_eq!(

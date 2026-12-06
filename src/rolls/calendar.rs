@@ -80,9 +80,11 @@ pub(super) struct Product {
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Roll {
-    /// The last weekday before the delivery month, which is COMEX metals' first notice day,
-    /// holidays aside.
+    /// The last weekday before the delivery month, which is COMEX metals' and CBOT Treasuries'
+    /// first notice day, holidays aside.
     LastBusinessDayBeforeDeliveryMonth,
+    /// The third Wednesday of the delivery month, the IMM delivery day for CME FX futures.
+    ThirdWednesdayOfDeliveryMonth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -262,8 +264,11 @@ impl Product {
     ///
     /// That is `days_before` business days before the rule day, at the product's time.
     pub(super) fn roll_out_of(&self, contract: Contract) -> Timestamp {
-        let Roll::LastBusinessDayBeforeDeliveryMonth = self.roll;
-        let rule_day = weekday_before(civil::date(contract.year, contract.month.month(), 1));
+        let first_of_month = civil::date(contract.year, contract.month.month(), 1);
+        let rule_day = match self.roll {
+            Roll::LastBusinessDayBeforeDeliveryMonth => weekday_before(first_of_month),
+            Roll::ThirdWednesdayOfDeliveryMonth => third_wednesday(first_of_month),
+        };
         let day = (0..self.days_before).fold(rule_day, |day, _| weekday_before(day));
         day.to_datetime(self.time)
             .to_zoned(TimeZone::UTC)
@@ -350,6 +355,15 @@ fn weekday_before(date: civil::Date) -> civil::Date {
     }
 }
 
+fn third_wednesday(first_of_month: civil::Date) -> civil::Date {
+    let offset = (civil::Weekday::Wednesday.to_monday_zero_offset()
+        - first_of_month.weekday().to_monday_zero_offset())
+    .rem_euclid(7);
+    first_of_month
+        .checked_add(jiff::Span::new().days(i64::from(offset) + 14))
+        .expect("a contract delivers within jiff's dates")
+}
+
 #[cfg(test)]
 mod tests {
     use nautilus_model::identifiers::Venue;
@@ -424,6 +438,56 @@ mod tests {
         let gold = gold_rolling(days_before);
         assert_eq!(
             roll_out_of(&gold, 2026, month),
+            roll.parse::<Timestamp>().unwrap()
+        );
+    }
+
+    fn imm_rolling(days_before: &str) -> Product {
+        let products = parse(&format!(
+            r#"
+            [[product]]
+            root = "6E.XCME"
+            contract = "6E{{month}}{{yy}}"
+            months = ["H", "M", "U", "Z"]
+            roll = "third-wednesday-of-delivery-month"
+            days_before = {days_before}
+            time = "00:00"
+            "#
+        ))
+        .unwrap();
+        products.into_iter().next().unwrap()
+    }
+
+    #[rstest]
+    #[case::month_starting_on_sunday_with_zero_days_before(
+        "0",
+        2026,
+        MonthCode::H,
+        "2026-03-18T00:00Z"
+    )]
+    #[case::month_starting_on_wednesday_with_zero_days_before(
+        "0",
+        2026,
+        MonthCode::N,
+        "2026-07-15T00:00Z"
+    )]
+    #[case::month_starting_on_thursday_with_zero_days_before(
+        "0",
+        2026,
+        MonthCode::V,
+        "2026-10-21T00:00Z"
+    )]
+    #[case::two_business_days_before_third_wednesday("2", 2026, MonthCode::H, "2026-03-16T00:00Z")]
+    #[case::three_business_days_crossing_weekend("3", 2026, MonthCode::H, "2026-03-13T00:00Z")]
+    fn rolls_on_third_wednesday_of_delivery_month_less_days_before(
+        #[case] days_before: &str,
+        #[case] year: i16,
+        #[case] month: MonthCode,
+        #[case] roll: &str,
+    ) {
+        let fx = imm_rolling(days_before);
+        assert_eq!(
+            roll_out_of(&fx, year, month),
             roll.parse::<Timestamp>().unwrap()
         );
     }

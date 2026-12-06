@@ -12,7 +12,8 @@
 # roll:   the rule day the front contract's roll to the next liquid one is
 #         counted back from: "last-business-day-before-delivery-month" is
 #         the last weekday of the month before the front contract's
-#         delivery month.
+#         delivery month; "third-wednesday-of-delivery-month" is the IMM
+#         third Wednesday of the front contract's delivery month.
 # days_before: the business days (weekdays) before the rule day the front
 #         contract rolls, 0 for the rule day itself. Required, not negative.
 # time:   the time of day of the roll, UTC.
@@ -29,5 +30,35 @@ root = "GC.XCEC"
 contract = "GC{month}{yy}"
 months = ["G", "J", "M", "Q", "Z"]
 roll = "last-business-day-before-delivery-month"
+days_before = 2
+time = "00:00"
+
+# CBOT 10-Year US Treasury Note: two business days before first notice day,
+# the last business day before the quarterly delivery month (H, M, U, Z).
+[[product]]
+root = "ZN.XCBT"
+contract = "ZN{month}{yy}"
+months = ["H", "M", "U", "Z"]
+roll = "last-business-day-before-delivery-month"
+days_before = 2
+time = "00:00"
+
+# CME Euro FX: two business days before the IMM third Wednesday of the
+# quarterly delivery month (H, M, U, Z).
+[[product]]
+root = "6E.XCME"
+contract = "6E{month}{yy}"
+months = ["H", "M", "U", "Z"]
+roll = "third-wednesday-of-delivery-month"
+days_before = 2
+time = "00:00"
+
+# CME Japanese Yen: two business days before the IMM third Wednesday of the
+# quarterly delivery month (H, M, U, Z).
+[[product]]
+root = "6J.XCME"
+contract = "6J{month}{yy}"
+months = ["H", "M", "U", "Z"]
+roll = "third-wednesday-of-delivery-month"
 days_before = 2
 time = "00:00"
