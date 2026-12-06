@@ -26,9 +26,16 @@ use std::{str::FromStr, sync::Arc};
 use ahash::AHashMap;
 use anyhow::Context;
 use jiff::{Timestamp, tz::TimeZone};
-use nautilus_common::{cache::CacheView, live::sender::EventSender, messages::DataEvent};
+use nautilus_common::{
+    cache::CacheView,
+    live::{
+        dst::time::{Duration, Instant},
+        sender::EventSender,
+    },
+    messages::DataEvent,
+};
 use nautilus_core::{collections::AtomicMap, time::AtomicTime};
-use nautilus_live::task::TaskGroup;
+use nautilus_live::task::{TaskGroup, TaskRef};
 use nautilus_model::{
     data::{Data, DataType, NautilusDataType},
     identifiers::InstrumentId,
@@ -76,6 +83,7 @@ pub(super) struct LseStreams {
     chains: Vec<String>,
     urls: Vec<(LseSocket, String)>,
     sockets: AHashMap<LseSocket, LseWebSocketClient>,
+    tick_tasks: AHashMap<LseSocket, TaskRef>,
     quoted: QuotedBySymbol,
     traded: TradedByName,
     tasks: TaskGroup,
@@ -204,6 +212,7 @@ impl LseStreams {
             chains,
             urls,
             sockets: AHashMap::new(),
+            tick_tasks: AHashMap::new(),
             quoted: Arc::default(),
             traded: Arc::default(),
             tasks: TaskGroup::new(),
@@ -212,6 +221,77 @@ impl LseStreams {
             data_sender,
             clock,
         })
+    }
+
+    pub(super) fn has_resources(&self) -> bool {
+        !self.sockets.is_empty()
+            || !self.tick_tasks.is_empty()
+            || !self.tasks.is_open()
+            || self.cme.has_resources()
+            || self.nasdaq.has_resources()
+    }
+
+    pub(super) fn is_ready(&self) -> bool {
+        self.tasks.is_open()
+            && self.urls.iter().all(|(socket, _)| {
+                self.sockets
+                    .get(socket)
+                    .is_some_and(LseWebSocketClient::is_active)
+                    && self.tick_tasks.get(socket).is_some_and(TaskRef::is_active)
+            })
+            && self.cme.is_ready()
+            && self.nasdaq.is_ready()
+    }
+
+    pub(super) fn is_recovering(&self) -> bool {
+        if self.is_ready() || !self.tasks.is_open() {
+            return false;
+        }
+        let mut any_recovering = false;
+
+        for (socket, _) in &self.urls {
+            if !self.tick_tasks.get(socket).is_some_and(TaskRef::is_active) {
+                return false;
+            }
+            let Some(client) = self.sockets.get(socket) else {
+                return false;
+            };
+
+            if client.is_recovering() {
+                any_recovering = true;
+            } else if !client.is_active() {
+                return false;
+            }
+        }
+
+        for exchange in [&self.cme, &self.nasdaq] {
+            if exchange.is_recovering() {
+                any_recovering = true;
+            } else if !exchange.is_ready() {
+                return false;
+            }
+        }
+        any_recovering
+    }
+
+    pub(super) async fn wait_until_ready(&self, timeout: Duration) -> anyhow::Result<()> {
+        let deadline = Instant::now() + timeout;
+
+        while !self.is_ready() {
+            anyhow::ensure!(self.is_recovering(), "LSE streams stopped while recovering");
+
+            for (socket, _) in &self.urls {
+                if let Some(client) = self.sockets.get(socket)
+                    && !client.is_active()
+                {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    client.wait_until_active(remaining).await?;
+                }
+            }
+            self.cme.wait_until_ready(deadline).await?;
+            self.nasdaq.wait_until_ready(deadline).await?;
+        }
+        Ok(())
     }
 
     /// Connects to each socket streamed, then opens the CME and Nasdaq streams (see
@@ -227,7 +307,7 @@ impl LseStreams {
     /// - The subscriptions exceed the limit.
     /// - `ExchangeStreams::open` fails.
     pub(super) async fn open(&mut self) -> anyhow::Result<()> {
-        if !self.tasks.is_open() {
+        if self.has_resources() {
             self.close().await?;
             self.tasks
                 .start_generation()
@@ -309,14 +389,16 @@ impl LseStreams {
             return Err(e);
         }
         self.sockets.insert(socket, client);
-        self.spawn_ticks(socket, out)
+        let task = self.spawn_ticks(socket, out)?;
+        self.tick_tasks.insert(socket, task);
+        Ok(())
     }
 
     fn spawn_ticks(
         &self,
         socket: LseSocket,
         mut out: tokio::sync::mpsc::UnboundedReceiver<LseWsMessage>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<TaskRef> {
         let name = socket.name();
         let quoted = Arc::clone(&self.quoted);
         let traded = Arc::clone(&self.traded);
@@ -324,7 +406,7 @@ impl LseStreams {
         let clock = self.clock;
         let cancelled = self.tasks.cancellation_token();
         self.tasks
-            .spawn(async move {
+            .spawn_named("lse-socket-ticks", async move {
                 // Each contract's trade ids, in arrival order
                 let mut trade_ids: AHashMap<InstrumentId, TradeIds> = AHashMap::new();
 
@@ -633,6 +715,7 @@ impl LseStreams {
         for (_, client) in self.sockets.drain() {
             client.disconnect().await;
         }
+        self.tick_tasks.clear();
         self.quoted.rcu(|quoted| quoted.clear());
         self.traded.rcu(|traded| traded.clear());
         stopped.map_err(|e| anyhow::anyhow!("stopping the LSE tick tasks: {e}"))?;

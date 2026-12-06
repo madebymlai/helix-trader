@@ -77,12 +77,15 @@ use dbn::{MboMsg, Mbp1Msg, Mbp10Msg};
 use jiff::{Timestamp, tz::TimeZone};
 use nautilus_common::{
     cache::CacheView,
-    live::{dst::time, sender::EventSender},
+    live::{
+        dst::time::{self, Instant},
+        sender::EventSender,
+    },
     messages::DataEvent,
 };
 use nautilus_core::{collections::AtomicMap, time::AtomicTime};
 use nautilus_databento::decode::{decode_mbo_msg, decode_mbp1_msg, decode_mbp10_msg};
-use nautilus_live::task::TaskGroup;
+use nautilus_live::task::{TaskGroup, TaskRef};
 use nautilus_model::{
     data::{Data, OrderBookDelta, OrderBookDeltas},
     enums::RecordFlag,
@@ -319,6 +322,7 @@ pub(super) struct ExchangeStreams {
     /// The option underlyings whose options the stream carries as they are subscribed.
     options: Vec<InstrumentId>,
     clients: AHashMap<ExchangeLevel, ExchangeStreamClient>,
+    mbp1_task: Option<TaskRef>,
     names: Arc<AtomicMap<InstrumentId, String>>,
     /// The subscriptions whose contract's lookup has not answered yet, which an unsubscription
     /// ends before it does.
@@ -365,6 +369,7 @@ impl ExchangeStreams {
             streamed,
             options: Vec::new(),
             clients: AHashMap::new(),
+            mbp1_task: None,
             names: Arc::default(),
             looking_up: Arc::default(),
             subscribed: Arc::default(),
@@ -400,6 +405,55 @@ impl ExchangeStreams {
         Ok(self)
     }
 
+    pub(super) fn expects_connection(&self) -> bool {
+        !self.streamed.is_empty() || !self.options.is_empty()
+    }
+
+    pub(super) fn has_resources(&self) -> bool {
+        !self.clients.is_empty()
+            || self.mbp1_task.is_some()
+            || (self.expects_connection() && !self.tasks.is_open())
+    }
+
+    pub(super) fn is_ready(&self) -> bool {
+        if !self.expects_connection() {
+            return true;
+        }
+        self.tasks.is_open()
+            && self.mbp1_task.as_ref().is_some_and(TaskRef::is_active)
+            && self
+                .clients
+                .get(&ExchangeLevel::Mbp1)
+                .is_some_and(ExchangeStreamClient::is_active)
+    }
+
+    pub(super) fn is_recovering(&self) -> bool {
+        self.expects_connection()
+            && self.tasks.is_open()
+            && self.mbp1_task.as_ref().is_some_and(TaskRef::is_active)
+            && self
+                .clients
+                .get(&ExchangeLevel::Mbp1)
+                .is_some_and(ExchangeStreamClient::is_recovering)
+    }
+
+    pub(super) async fn wait_until_ready(&self, deadline: Instant) -> anyhow::Result<()> {
+        if self.is_ready() {
+            return Ok(());
+        }
+
+        if let Some(client) = self.clients.get(&ExchangeLevel::Mbp1) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            client.wait_until_active(remaining).await?;
+        }
+        anyhow::ensure!(
+            self.is_ready(),
+            "LSE's {} stream lost readiness while recovering",
+            self.exchange
+        );
+        Ok(())
+    }
+
     /// Names the streamed contracts as the stream takes them, then connects.
     ///
     /// It names them all in Level 1's first subscription, which LSE checks. With no contract but
@@ -414,12 +468,12 @@ impl ExchangeStreams {
     ///
     /// The stream stays closed after an error.
     pub(super) async fn open(&mut self) -> anyhow::Result<()> {
-        if self.streamed.is_empty() && self.options.is_empty() {
+        if !self.expects_connection() {
             return Ok(());
         }
         let exchange = self.exchange;
 
-        if !self.tasks.is_open() {
+        if self.has_resources() {
             self.close().await?;
             self.tasks
                 .start_generation()
@@ -452,9 +506,12 @@ impl ExchangeStreams {
         )
         .await?;
         self.clients.insert(ExchangeLevel::Mbp1, client);
-        if let Err(e) = self.spawn_records(ExchangeLevel::Mbp1, out) {
-            self.close().await?;
-            return Err(e);
+        match self.spawn_records(ExchangeLevel::Mbp1, out) {
+            Ok(task) => self.mbp1_task = Some(task),
+            Err(e) => {
+                self.close().await?;
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -492,6 +549,10 @@ impl ExchangeStreams {
             &[],
             out_tx,
         )?;
+
+        if level == ExchangeLevel::Mbp1 && !self.streamed.is_empty() {
+            client.mark_started();
+        }
         let subscriber = client.subscriber();
         for symbol in &carried {
             subscriber.subscribe(symbol, false)?;
@@ -499,7 +560,10 @@ impl ExchangeStreams {
 
         // A closed client's handler has stopped
         self.clients.insert(level, client);
-        self.spawn_records(level, out)?;
+        let task = self.spawn_records(level, out)?;
+        if level == ExchangeLevel::Mbp1 {
+            self.mbp1_task = Some(task);
+        }
         self.spawn_opening(level, opening)?;
         Ok(subscriber)
     }
@@ -545,14 +609,14 @@ impl ExchangeStreams {
         &self,
         level: ExchangeLevel,
         mut out: tokio::sync::mpsc::UnboundedReceiver<ExchangeWsMessage>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<TaskRef> {
         let exchange = self.exchange;
         let subscribed = Arc::clone(&self.subscribed);
         let sender = self.data_sender.clone();
         let clock = self.clock;
         let cancelled = self.tasks.cancellation_token();
         self.tasks
-            .spawn(async move {
+            .spawn_named("lse-exchange-records", async move {
                 let mut latest: AHashMap<String, Latest> = AHashMap::new();
 
                 let mut events: AHashMap<String, Vec<OrderBookDelta>> = AHashMap::new();
@@ -769,6 +833,7 @@ impl ExchangeStreams {
         for (_, client) in self.clients.drain() {
             client.disconnect().await;
         }
+        self.mbp1_task = None;
         self.subscribed.rcu(|subscribed| subscribed.clear());
         stopped.map_err(|e| anyhow::anyhow!("stopping the LSE {} tasks: {e}", self.exchange))
     }

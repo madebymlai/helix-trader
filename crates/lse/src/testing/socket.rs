@@ -5,7 +5,7 @@
 
 use std::{
     net::TcpListener,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
 
@@ -26,6 +26,8 @@ use super::{
 pub enum SocketAction {
     /// Sends this text frame.
     Send(String),
+    /// Waits until `MockLseSocket::release` is called.
+    Hold,
     /// Closes the connection with this code and reason.
     Close(u16, String),
 }
@@ -33,11 +35,15 @@ pub enum SocketAction {
 // The connection (0, 1, ... in the order they came) and the frame
 pub(super) type Received = Arc<Mutex<Vec<(usize, Value)>>>;
 
+type Released = Arc<(Mutex<bool>, Condvar)>;
+
 /// The peer: its address and the frames it received.
 #[derive(Debug)]
 pub struct MockLseSocket {
     url: String,
     received: Received,
+    released: Released,
+    closed: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl MockLseSocket {
@@ -52,21 +58,34 @@ impl MockLseSocket {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let url = format!("ws://{}", listener.local_addr().expect("an address"));
         let received: Received = Arc::default();
+        let released: Released = Arc::default();
+        let closed: Arc<(Mutex<usize>, Condvar)> = Arc::default();
         let log = Arc::clone(&received);
+        let release_log = Arc::clone(&released);
+        let closed_log = Arc::clone(&closed);
         let script = Arc::new(Mutex::new(script));
 
         std::thread::spawn(move || {
             for (connection, stream) in listener.incoming().enumerate() {
                 let Ok(stream) = stream else { return };
                 let log = Arc::clone(&log);
+                let release = Arc::clone(&release_log);
+                let closed_log = Arc::clone(&closed_log);
                 let script = Arc::clone(&script);
 
                 std::thread::spawn(move || {
+                    let finish = || {
+                        let (count, signal) = &*closed_log;
+                        *count.lock().expect("not poisoned") += 1;
+                        signal.notify_all();
+                    };
                     let Ok(mut socket) = tungstenite::accept(stream) else {
+                        finish();
                         return;
                     };
 
                     if socket.send(Message::text(WS_WELCOME.trim())).is_err() {
+                        finish();
                         return;
                     }
 
@@ -85,8 +104,18 @@ impl MockLseSocket {
                             match action {
                                 SocketAction::Send(text) => {
                                     if socket.send(Message::text(text)).is_err() {
+                                        finish();
                                         return;
                                     }
+                                }
+                                SocketAction::Hold => {
+                                    let (released, signal) = &*release;
+                                    let guard = released.lock().expect("not poisoned");
+                                    drop(
+                                        signal
+                                            .wait_while(guard, |released| !*released)
+                                            .expect("not poisoned"),
+                                    );
                                 }
                                 SocketAction::Close(code, reason) => {
                                     let _ = socket.close(Some(CloseFrame {
@@ -97,15 +126,47 @@ impl MockLseSocket {
 
                                     // Drains until the client answers the close
                                     while socket.read().is_ok() {}
+                                    finish();
                                     return;
                                 }
                             }
                         }
                     }
+                    finish();
                 });
             }
         });
-        Self { url, received }
+        Self {
+            url,
+            received,
+            released,
+            closed,
+        }
+    }
+
+    /// Lets every held connection (`SocketAction::Hold`) go on.
+    pub fn release(&self) {
+        let (released, signal) = &*self.released;
+        *released.lock().expect("not poisoned") = true;
+        signal.notify_all();
+    }
+
+    /// Blocks up to 10 s until at least `count` peer connections have closed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fewer than `count` connections close within 10 s.
+    pub fn wait_closed(&self, count: usize) {
+        let (closed, signal) = &*self.closed;
+        let guard = closed.lock().expect("not poisoned");
+        let (guard, _) = signal
+            .wait_timeout_while(guard, Duration::from_secs(10), |n| *n < count)
+            .expect("not poisoned");
+        assert!(
+            *guard >= count,
+            "expected at least {count} closed connections, saw {}",
+            *guard
+        );
     }
 
     /// Returns the peer's address.

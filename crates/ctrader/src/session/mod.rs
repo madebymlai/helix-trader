@@ -8,7 +8,7 @@
 //! - The account's positions, orders and deals.
 //! - Trade requests.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -37,7 +37,7 @@ use super::{
         parse,
     },
     config::{CTraderAccountId, CTraderConnection, CTraderCredential, CTraderSettingNames},
-    websocket::{CTraderWebSocketClient, SpotEvents, TradeEvents, TradeSent},
+    websocket::{AUTH_TIMEOUT, CTraderWebSocketClient, SpotEvents, TradeEvents, TradeSent},
 };
 
 pub(crate) mod ticks;
@@ -113,6 +113,20 @@ impl CTraderSession {
 
     pub(crate) fn venue(&self) -> Venue {
         self.venue
+    }
+
+    pub(crate) const CONNECT_TIMEOUT: Duration = AUTH_TIMEOUT;
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.client.is_ready()
+    }
+
+    pub(crate) fn is_recovering(&self) -> bool {
+        self.client.is_recovering()
+    }
+
+    pub(crate) async fn wait_until_ready(&self, timeout: Duration) -> anyhow::Result<()> {
+        self.client.wait_until_ready(timeout).await
     }
 
     ///

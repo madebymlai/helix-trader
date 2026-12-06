@@ -63,8 +63,9 @@ use nautilus_core::{
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{
-    ExecutionClientCore, ExecutionEventEmitter, SocketControl, execution::failure::CommandFailure,
-    task::TaskGroup,
+    ExecutionClientCore, ExecutionEventEmitter, SocketControl,
+    execution::failure::CommandFailure,
+    task::{TaskGroup, TaskRef},
 };
 use nautilus_model::{
     accounts::AccountAny,
@@ -143,11 +144,20 @@ struct Session {
     symbols: HashMap<InstrumentId, i64>,
     account: CTraderAccount,
     dispatch: Arc<Mutex<Dispatch>>,
+    trade_task: TaskRef,
 }
 
 impl Session {
     fn dispatch(&self) -> MutexGuard<'_, Dispatch> {
         self.dispatch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ctrader.is_ready() && self.trade_task.is_active()
+    }
+
+    fn is_recovering(&self) -> bool {
+        self.ctrader.is_recovering() && self.trade_task.is_active()
     }
 }
 
@@ -248,29 +258,38 @@ impl CTraderExecutionClient {
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let cancelled = self.session_tasks.cancellation_token();
-        self.session_tasks.spawn(async move {
-            loop {
-                let event = tokio::select! {
-                    biased;
-                    () = cancelled.cancelled() => return,
-                    event = trades.recv() => match event {
-                        Some(event) => event,
-                        None => return,
-                    },
-                };
-                let outputs = stream
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .handle(event, clock.get_time_ns());
-                emit(&emitter, outputs);
+        let trade_task = match self
+            .session_tasks
+            .spawn_named("ctrader-trade-events", async move {
+                loop {
+                    let event = tokio::select! {
+                        biased;
+                        () = cancelled.cancelled() => return,
+                        event = trades.recv() => match event {
+                            Some(event) => event,
+                            None => return,
+                        },
+                    };
+                    let outputs = stream
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .handle(event, clock.get_time_ns());
+                    emit(&emitter, outputs);
+                }
+            }) {
+            Ok(task) => task,
+            Err(e) => {
+                session.disconnect().await;
+                return Err(e.into());
             }
-        })?;
+        };
         let session = Session {
             ctrader: Arc::new(session),
             symbols: instruments.iter().map(|(id, i)| (i.id(), *id)).collect(),
             instruments,
             account,
             dispatch,
+            trade_task,
         };
         Ok((session, state))
     }
@@ -300,9 +319,8 @@ impl CTraderExecutionClient {
         self.clock.get_time_ns()
     }
 
-    async fn await_account_registered(&self) -> anyhow::Result<()> {
+    async fn await_account_registered(&self, deadline: Instant) -> anyhow::Result<()> {
         let account_id = self.core.account_id;
-        let deadline = Instant::now() + ACCOUNT_REGISTERED_TIMEOUT;
 
         while self.core.cache().account(&account_id).is_none() {
             anyhow::ensure!(
@@ -972,6 +990,11 @@ fn emit(emitter: &ExecutionEventEmitter, outputs: Vec<Output>) {
 impl ExecutionClient for CTraderExecutionClient {
     fn is_connected(&self) -> bool {
         self.core.is_connected()
+            && self.session_tasks.is_open()
+            && self.command_tasks.is_open()
+            && self.emitter.is_initialized()
+            && self.core.cache().account(&self.core.account_id).is_some()
+            && self.session.as_ref().is_some_and(Session::is_ready)
     }
 
     fn client_id(&self) -> ClientId {
@@ -1054,10 +1077,9 @@ impl ExecutionClient for CTraderExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
-        if self.core.is_connected() {
+        if self.is_connected() {
             return Ok(());
         }
-        log::info!("Connecting {}", self.core.client_id);
 
         // The node logs a failed connect without its reason: log it here
         let (client_id, venue) = (self.core.client_id, self.core.venue);
@@ -1065,6 +1087,34 @@ impl ExecutionClient for CTraderExecutionClient {
             log::error!("{client_id} failed to connect: {e:#}");
             e
         };
+
+        if self.core.is_connected()
+            && self.session_tasks.is_open()
+            && self.command_tasks.is_open()
+            && self.emitter.is_initialized()
+            && let Some(ctrader) = self
+                .session
+                .as_ref()
+                .filter(|s| s.is_recovering())
+                .map(|s| Arc::clone(&s.ctrader))
+        {
+            let deadline = Instant::now() + CTraderSession::CONNECT_TIMEOUT;
+            ctrader
+                .wait_until_ready(CTraderSession::CONNECT_TIMEOUT)
+                .await
+                .map_err(failed)?;
+            self.await_account_registered(deadline)
+                .await
+                .map_err(failed)?;
+            if !self.is_connected() {
+                return Err(failed(anyhow::anyhow!(
+                    "{client_id} lost readiness while recovering"
+                )));
+            }
+            return Ok(());
+        }
+        log::info!("Connecting {}", self.core.client_id);
+        self.core.set_disconnected();
 
         if self.session.is_some() || !self.session_tasks.is_open() || !self.command_tasks.is_open()
         {
@@ -1082,15 +1132,23 @@ impl ExecutionClient for CTraderExecutionClient {
         self.session = Some(session);
         let ready = async {
             self.emitter.try_send_account_state(state)?;
-            self.await_account_registered().await
+            self.await_account_registered(Instant::now() + ACCOUNT_REGISTERED_TIMEOUT)
+                .await?;
+            self.core.set_connected();
+            anyhow::ensure!(
+                self.is_connected(),
+                "{client_id} lost readiness during connect"
+            );
+            Ok::<_, anyhow::Error>(())
         }
         .await;
 
         if let Err(e) = ready {
-            self.disconnect().await?;
+            if let Err(cleanup) = self.disconnect().await {
+                log::warn!("{client_id} cleanup after failed connect: {cleanup:#}");
+            }
             return Err(failed(e));
         }
-        self.core.set_connected();
         log::info!("Connected {}", self.core.client_id);
         Ok(())
     }
@@ -1609,21 +1667,21 @@ mod tests {
     use crate::{
         common::messages::{
             Payload, ProtoMessage, ProtoOaAccountAuthReq, ProtoOaAccountAuthRes,
-            ProtoOaAccountType, ProtoOaAssetListReq, ProtoOaAssetListRes,
-            ProtoOaClosePositionDetail, ProtoOaDeal, ProtoOaDealListByPositionIdReq,
-            ProtoOaDealListByPositionIdRes, ProtoOaDealListReq, ProtoOaDealListRes,
-            ProtoOaDealStatus, ProtoOaErrorRes, ProtoOaOrder, ProtoOaOrderListReq,
-            ProtoOaOrderListRes, ProtoOaOrderStatus, ProtoOaOrderTriggerMethod, ProtoOaOrderType,
-            ProtoOaPosition, ProtoOaPositionStatus, ProtoOaReconcileReq, ProtoOaReconcileRes,
-            ProtoOaRefreshTokenReq, ProtoOaSymbolByIdReq, ProtoOaSymbolByIdRes,
-            ProtoOaSymbolsListReq, ProtoOaSymbolsListRes, ProtoOaTimeInForce, ProtoOaTradeData,
-            ProtoOaTradeSide, ProtoOaTraderReq, ProtoOaTraderRes,
+            ProtoOaAccountDisconnectEvent, ProtoOaAccountType, ProtoOaApplicationAuthReq,
+            ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaClosePositionDetail, ProtoOaDeal,
+            ProtoOaDealListByPositionIdReq, ProtoOaDealListByPositionIdRes, ProtoOaDealListReq,
+            ProtoOaDealListRes, ProtoOaDealStatus, ProtoOaErrorRes, ProtoOaOrder,
+            ProtoOaOrderListReq, ProtoOaOrderListRes, ProtoOaOrderStatus,
+            ProtoOaOrderTriggerMethod, ProtoOaOrderType, ProtoOaPosition, ProtoOaPositionStatus,
+            ProtoOaReconcileReq, ProtoOaReconcileRes, ProtoOaRefreshTokenReq, ProtoOaSymbolByIdReq,
+            ProtoOaSymbolByIdRes, ProtoOaSymbolsListReq, ProtoOaSymbolsListRes, ProtoOaTimeInForce,
+            ProtoOaTradeData, ProtoOaTradeSide, ProtoOaTraderReq, ProtoOaTraderRes,
         },
         data::CTraderDataClient,
         testing::{
-            self, ACCOUNT_AUTH_TOKEN_INVALID, ACCOUNT_ID, ASSET_LIST_RES, Action, CLIENT,
-            DEAL_LIST_RES_EMPTY, RECONCILE_RES_EMPTY, Received, SYMBOL_BY_ID_RES, SYMBOLS_LIST_RES,
-            TRADER_RES, VENUE, accept_auth, replay, reply, token_refused,
+            self, ACCOUNT_AUTH_TOKEN_INVALID, ACCOUNT_ID, APPLICATION_AUTH_REFUSED, ASSET_LIST_RES,
+            Action, CLIENT, DEAL_LIST_RES_EMPTY, RECONCILE_RES_EMPTY, Received, SYMBOL_BY_ID_RES,
+            SYMBOLS_LIST_RES, TRADER_RES, VENUE, accept_auth, event, replay, reply, token_refused,
         },
     };
 
@@ -3297,6 +3355,220 @@ mod tests {
                 PositionSide::Flat,
                 Quantity::from(0)
             )]
+        );
+        client.disconnect().await.unwrap();
+    }
+
+    fn started_with(
+        script: impl FnMut(usize, &ProtoMessage) -> Vec<Action> + Send + 'static,
+    ) -> (
+        CTraderExecutionClient,
+        Rc<RefCell<Cache>>,
+        Events,
+        Received,
+        tempfile::TempDir,
+    ) {
+        let (url, received) = testing::start(script);
+        let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+        replace_exec_event_sender(tx);
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let core = ExecutionClientCore::new(
+            TraderId::from("HELIX-001"),
+            ClientId::from(CLIENT),
+            Venue::new(VENUE),
+            OmsType::Hedging,
+            AccountId::from("ACMEFX-DEMO"),
+            AccountType::Margin,
+            None,
+            cache.clone(),
+        );
+        let (credential, tokens) = testing::credential();
+        let mut client = CTraderExecutionClient::with_endpoint(
+            core,
+            url,
+            credential,
+            vec![InstrumentId::from(XAUUSD), InstrumentId::from(EURUSD)],
+            get_atomic_clock_realtime(),
+        );
+        client.start().unwrap();
+        (client, cache, events, received, tokens)
+    }
+
+    #[tokio::test]
+    async fn connect_rolls_back_if_session_loses_readiness_during_account_registration() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let drop_first = Arc::new(AtomicBool::new(true));
+        let drop_peer = Arc::clone(&drop_first);
+        let auth_count = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(Some(release_rx));
+        let mut answer = peer(Script::default());
+        let (mut client, cache, mut events, _received, _tokens) =
+            started_with(move |connection, request| {
+                if connection == 0 && drop_peer.load(Ordering::Acquire) {
+                    if request.payload_type == ProtoOaReconcileReq::TYPE {
+                        let mut actions = vec![event(
+                            &ProtoOaAccountDisconnectEvent {
+                                ctid_trader_account_id: ACCOUNT_ID,
+                                ..Default::default()
+                            },
+                            None,
+                        )];
+                        actions.extend(answer(connection, request));
+                        return actions;
+                    }
+
+                    if request.payload_type == ProtoOaAccountAuthReq::TYPE
+                        && auth_count.fetch_add(1, Ordering::AcqRel) > 0
+                    {
+                        if let Some(rx) = release_rx.lock().unwrap().take() {
+                            let _ = rx.recv();
+                        }
+                        return vec![Action::Close];
+                    }
+                }
+                answer(connection, request)
+            });
+
+        let (result, _) = tokio::join!(client.connect(), register_account(&mut events, &cache));
+        assert!(
+            result.is_err(),
+            "connect succeeded after session lost readiness during account registration"
+        );
+        assert!(!client.is_connected());
+
+        let _ = release_tx.send(());
+        drop_first.store(false, Ordering::Release);
+        connect(&mut client, &mut events, &cache).await;
+        assert!(client.is_connected());
+        client.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeated_connect_waits_for_recovering_session_then_retry_succeeds() {
+        use nautilus_common::messages::execution::GenerateOrderStatusReportsBuilder;
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(Some(release_rx));
+        let mut answer = peer(Script::default());
+        let mut reconcile_seen = 0usize;
+        let (mut client, cache, mut events, received, _tokens) =
+            started_with(move |connection, request| {
+                if connection == 0 && request.payload_type == ProtoOaReconcileReq::TYPE {
+                    reconcile_seen += 1;
+                    if reconcile_seen == 2 {
+                        return vec![Action::Close];
+                    }
+                }
+
+                if connection == 1
+                    && request.payload_type == ProtoOaAccountAuthReq::TYPE
+                    && let Some(rx) = release_rx.lock().unwrap().take()
+                {
+                    let _ = rx.recv();
+                }
+                answer(connection, request)
+            });
+        connect(&mut client, &mut events, &cache).await;
+        assert!(client.is_connected());
+
+        // Trigger a dropped connection whose reconnect stalls at account auth
+        let report_cmd = GenerateOrderStatusReportsBuilder::default()
+            .ts_init(client.now())
+            .open_only(true)
+            .build()
+            .unwrap();
+        let _ = client.generate_order_status_reports(&report_cmd).await;
+        testing::wait_until(&received, |frames| {
+            frames
+                .iter()
+                .any(|(c, f)| *c == 1 && f.payload_type == ProtoOaAccountAuthReq::TYPE)
+        })
+        .await;
+
+        assert!(
+            !client.is_connected(),
+            "execution client reported connected while session was recovering"
+        );
+
+        tokio::time::pause();
+        let timed_out = client.connect().await;
+        tokio::time::resume();
+        assert!(
+            timed_out.is_err(),
+            "repeated connect succeeded while execution session was still recovering"
+        );
+        assert!(!client.is_connected());
+
+        {
+            let retry = client.connect();
+            tokio::pin!(retry);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                retry.as_mut().poll(&mut cx).is_pending(),
+                "retry did not wait on recovering execution session"
+            );
+            release_tx.send(()).unwrap();
+            retry.await.unwrap();
+        }
+        assert!(client.is_connected());
+        assert!(
+            received.lock().unwrap().iter().all(|(c, _)| *c <= 1),
+            "retry tore down recovering execution session instead of waiting on connection 1"
+        );
+        client.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_rebuilds_after_terminal_session_failure() {
+        use nautilus_common::messages::execution::GenerateOrderStatusReportsBuilder;
+
+        let mut answer = peer(Script::default());
+        let mut reconcile_seen = 0usize;
+        let (mut client, cache, mut events, received, _tokens) =
+            started_with(move |connection, request| {
+                if connection == 0 && request.payload_type == ProtoOaReconcileReq::TYPE {
+                    reconcile_seen += 1;
+                    if reconcile_seen == 2 {
+                        return vec![Action::Close];
+                    }
+                }
+
+                if connection == 1 && request.payload_type == ProtoOaApplicationAuthReq::TYPE {
+                    return vec![replay::<ProtoOaErrorRes>(request, APPLICATION_AUTH_REFUSED)];
+                }
+                answer(connection, request)
+            });
+        connect(&mut client, &mut events, &cache).await;
+
+        let report_cmd = GenerateOrderStatusReportsBuilder::default()
+            .ts_init(client.now())
+            .open_only(true)
+            .build()
+            .unwrap();
+        let _ = client.generate_order_status_reports(&report_cmd).await;
+        testing::wait_until(&received, |frames| {
+            frames
+                .iter()
+                .any(|(c, f)| *c == 1 && f.payload_type == ProtoOaApplicationAuthReq::TYPE)
+        })
+        .await;
+        nautilus_common::testing::wait_until_async(
+            || {
+                let failed = !client.is_connected()
+                    && client.session.as_ref().is_none_or(|s| !s.is_recovering());
+                async move { failed }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        client.connect().await.unwrap();
+        assert!(client.is_connected());
+        assert!(
+            received.lock().unwrap().iter().any(|(c, _)| *c == 2),
+            "retry did not rebuild execution session after terminal auth failure"
         );
         client.disconnect().await.unwrap();
     }

@@ -51,16 +51,21 @@
 //! - 1012: the feed's connection was reset.
 //! - 1013: a contract is not ready.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use nautilus_common::live::dst::time::{self, Duration};
+use nautilus_common::live::dst::time::{self, Duration, Instant};
 use nautilus_live::task::TaskSlot;
 use nautilus_network::{
     Message, RECONNECTED,
+    mode::ConnectionMode,
     websocket::{
-        CloseHandler, EpochMessageHandler, SubscriptionState, WebSocketClient, WebSocketConfig,
+        AuthTracker, CloseHandler, EpochMessageHandler, SubscriptionState, WebSocketClient,
+        WebSocketConfig, auth::AuthState,
     },
 };
 
@@ -121,6 +126,11 @@ pub struct ExchangeStreamClient {
     exchange: LseExchange,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
     handler: TaskSlot<()>,
+    connection_mode: Arc<OnceLock<Arc<AtomicU8>>>,
+    connection_epoch: Arc<OnceLock<Arc<AtomicU64>>>,
+    ready_epoch: Arc<AtomicU64>,
+    readiness: AuthTracker,
+    started: Arc<AtomicBool>,
 }
 
 /// Subscribes contracts on a connection. Each subscriber gets a clone.
@@ -128,6 +138,7 @@ pub struct ExchangeStreamClient {
 pub struct ExchangeSubscriber {
     exchange: LseExchange,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+    started: Arc<AtomicBool>,
 }
 
 impl ExchangeStreamClient {
@@ -179,6 +190,11 @@ impl ExchangeStreamClient {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let subscriptions = SubscriptionState::new(TOPIC_DELIMITER);
         let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
+        let connection_mode: Arc<OnceLock<Arc<AtomicU8>>> = Arc::default();
+        let connection_epoch: Arc<OnceLock<Arc<AtomicU64>>> = Arc::default();
+        let ready_epoch = Arc::new(AtomicU64::new(u64::MAX));
+        let readiness = AuthTracker::new();
+        let started = Arc::new(AtomicBool::new(!symbols.is_empty()));
         let handler = ExchangeHandler {
             exchange,
             level,
@@ -188,6 +204,10 @@ impl ExchangeStreamClient {
                 closed,
             }),
             client: None,
+            connection_mode: Arc::clone(&connection_mode),
+            connection_epoch: Arc::clone(&connection_epoch),
+            ready_epoch: Arc::clone(&ready_epoch),
+            readiness: readiness.clone(),
             cmd_rx,
             raw_rx,
             out,
@@ -208,6 +228,11 @@ impl ExchangeStreamClient {
                 exchange,
                 cmd_tx,
                 handler: task,
+                connection_mode,
+                connection_epoch,
+                ready_epoch,
+                readiness,
+                started,
             },
             opened_rx,
         ))
@@ -229,9 +254,19 @@ impl ExchangeStreamClient {
         symbols: &[String],
         out: tokio::sync::mpsc::UnboundedSender<ExchangeWsMessage>,
     ) -> anyhow::Result<Self> {
+        let deadline = Instant::now() + OPEN_TIMEOUT;
         let (connected, opening) = Self::start(exchange, url, credential, level, symbols, out)?;
         let refused = match time::timeout(OPEN_TIMEOUT, opening).await {
-            Ok(Ok(Ok(()))) => return Ok(connected),
+            Ok(Ok(Ok(()))) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Err(e) = connected.wait_until_active(remaining).await {
+                    connected.disconnect().await;
+                    return Err(e.context(format!(
+                        "LSE's {exchange} stream lost readiness during connect"
+                    )));
+                }
+                return Ok(connected);
+            }
             Ok(Ok(Err(refused))) => refused,
             Ok(Err(_)) => {
                 format!("LSE's {exchange} stream stopped before answering the subscription")
@@ -245,11 +280,91 @@ impl ExchangeStreamClient {
         anyhow::bail!(refused)
     }
 
+    pub(crate) fn mark_started(&self) {
+        self.started.store(true, Ordering::Release);
+    }
+
+    fn is_handler_alive(&self) -> bool {
+        !self.cmd_tx.is_closed() && self.handler.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    /// Returns whether the handler is running and its current connection epoch is active and
+    /// opened (or idle waiting for its first lazy subscription).
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        if !self.is_handler_alive() || self.readiness.auth_state() == AuthState::Failed {
+            return false;
+        }
+
+        match (self.connection_mode.get(), self.connection_epoch.get()) {
+            (Some(mode), Some(epoch)) => {
+                ConnectionMode::from_atomic(mode).is_active()
+                    && self.readiness.is_authenticated()
+                    && self.ready_epoch.load(Ordering::Acquire) == epoch.load(Ordering::Acquire)
+            }
+            _ => !self.started.load(Ordering::Acquire),
+        }
+    }
+
+    /// Returns whether the stream is live and recovering (opening, reconnecting, or awaiting
+    /// `hello`).
+    #[must_use]
+    pub fn is_recovering(&self) -> bool {
+        if !self.is_handler_alive()
+            || self.readiness.auth_state() == AuthState::Failed
+            || self.is_active()
+        {
+            return false;
+        }
+
+        match self.connection_mode.get() {
+            Some(mode) => {
+                let mode = ConnectionMode::from_atomic(mode);
+                !mode.is_disconnect() && !mode.is_closed()
+            }
+            None => self.started.load(Ordering::Acquire),
+        }
+    }
+
+    /// Waits for a recovering stream to become active within `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stream stops recovering (fails or closes) or does not become active
+    /// within `timeout`.
+    pub async fn wait_until_active(&self, timeout: Duration) -> anyhow::Result<()> {
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            if self.is_active() {
+                return Ok(());
+            }
+
+            if !self.is_recovering() {
+                anyhow::bail!("LSE's {} stream stopped while recovering", self.exchange);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!(
+                    "LSE's {} stream did not recover within {timeout:?}",
+                    self.exchange
+                );
+            }
+
+            if self.readiness.is_authenticated() {
+                time::sleep(remaining.min(Duration::from_millis(10))).await;
+            } else {
+                let _ = self.readiness.wait_for_authenticated(remaining).await;
+            }
+        }
+    }
+
     /// Returns the subscriber for contracts on the connection.
     pub fn subscriber(&self) -> ExchangeSubscriber {
         ExchangeSubscriber {
             exchange: self.exchange,
             cmd_tx: self.cmd_tx.clone(),
+            started: Arc::clone(&self.started),
         }
     }
 
@@ -277,6 +392,7 @@ impl ExchangeSubscriber {
     /// Returns an error if the client is disconnected, or stopped on a close that a new connection
     /// would not lift (see `is_closed`).
     pub fn subscribe(&self, symbol: &str, reopen: bool) -> anyhow::Result<()> {
+        self.started.store(true, Ordering::Release);
         self.cmd_tx
             .send(HandlerCommand::Subscribe {
                 symbol: symbol.to_owned(),
@@ -314,6 +430,10 @@ struct ExchangeHandler {
     level: ExchangeLevel,
     transport: Option<Transport>,
     client: Option<WebSocketClient>,
+    connection_mode: Arc<OnceLock<Arc<AtomicU8>>>,
+    connection_epoch: Arc<OnceLock<Arc<AtomicU64>>>,
+    ready_epoch: Arc<AtomicU64>,
+    readiness: AuthTracker,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     raw_rx: tokio::sync::mpsc::UnboundedReceiver<Inbound>,
     out: tokio::sync::mpsc::UnboundedSender<ExchangeWsMessage>,
@@ -361,6 +481,8 @@ impl ExchangeHandler {
         if let Some(client) = self.client.take() {
             client.disconnect().await;
         }
+        self.readiness
+            .fail(format!("LSE's {} stream closed", self.exchange));
     }
 
     /// Connects once it has a contract to name and sends the first subscription.
@@ -389,10 +511,16 @@ impl ExchangeHandler {
             .await;
 
         match connected {
-            Ok(client) => self.client = Some(client),
+            Ok(client) => {
+                client.set_auth_tracker(self.readiness.clone(), false);
+                let _ = self.connection_epoch.set(client.connection_epoch_atomic());
+                let _ = self.connection_mode.set(client.connection_mode_atomic());
+                self.client = Some(client);
+            }
             Err(e) => {
                 let failed = anyhow::Error::from(e)
                     .context(format!("connecting to LSE's {} stream", self.exchange));
+                self.readiness.fail(format!("{failed:#}"));
                 if let Some(opening) = self.opening.take() {
                     let _ = opening.send(Err(format!("{failed:#}")));
                 }
@@ -466,6 +594,9 @@ impl ExchangeHandler {
                     self.sequences.clear();
                 }
                 self.feed = Some(epoch);
+                self.ready_epoch.store(self.epoch, Ordering::Release);
+                self.readiness.succeed();
+
                 if let Some(opening) = self.opening.take() {
                     let _ = opening.send(Ok(()));
                 }
@@ -562,6 +693,7 @@ impl ExchangeHandler {
             self.exchange
         );
         self.epoch = epoch;
+        self.readiness.invalidate();
         let symbols = self.subscriptions.reset_after_reconnect();
         self.send_subscription(symbols).await;
     }
@@ -614,6 +746,11 @@ impl ExchangeHandler {
                 self.exchange,
                 self.level
             );
+
+            if self.client.as_ref().is_some_and(WebSocketClient::is_active) {
+                self.ready_epoch.store(self.epoch, Ordering::Release);
+                self.readiness.succeed();
+            }
             return;
         }
         let Some(client) = self.client.as_ref().filter(|client| client.is_active()) else {

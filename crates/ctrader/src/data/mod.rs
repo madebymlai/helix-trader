@@ -33,7 +33,10 @@ use nautilus_core::{
     datetime::datetime_to_unix_nanos,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
-use nautilus_live::{SocketControl, task::TaskGroup};
+use nautilus_live::{
+    SocketControl,
+    task::{TaskGroup, TaskRef},
+};
 use nautilus_model::{
     data::Data,
     identifiers::{ClientId, InstrumentId, Venue},
@@ -76,6 +79,17 @@ struct Session {
     ctrader: Arc<CTraderSession>,
     symbols: HashMap<InstrumentId, CTraderSymbol>,
     quotes: Arc<Mutex<SpotQuotes>>,
+    spot_task: TaskRef,
+}
+
+impl Session {
+    fn is_ready(&self) -> bool {
+        self.ctrader.is_ready() && self.spot_task.is_active()
+    }
+
+    fn is_recovering(&self) -> bool {
+        self.ctrader.is_recovering() && self.spot_task.is_active()
+    }
 }
 
 impl CTraderDataClient {
@@ -169,24 +183,32 @@ impl CTraderDataClient {
         let sender = self.data_sender.clone();
         let (clock, venue) = (self.clock, self.venue);
         let cancelled = self.session_tasks.cancellation_token();
-        self.session_tasks.spawn(async move {
-            loop {
-                let spot = tokio::select! {
-                    biased;
-                    () = cancelled.cancelled() => return,
-                    spot = spots.recv() => match spot {
-                        Some(spot) => spot,
-                        None => return,
-                    },
-                };
-                let mut quotes = lock(&stream);
-                match quotes.spot(&spot, clock.get_time_ns()) {
-                    Ok(Some(quote)) => send(&sender, DataEvent::Data(Data::Quote(quote))),
-                    Ok(None) => {}
-                    Err(e) => log::warn!("{venue} spot event skipped: {e:#}"),
+        let spot_task = match self
+            .session_tasks
+            .spawn_named("ctrader-spot-events", async move {
+                loop {
+                    let spot = tokio::select! {
+                        biased;
+                        () = cancelled.cancelled() => return,
+                        spot = spots.recv() => match spot {
+                            Some(spot) => spot,
+                            None => return,
+                        },
+                    };
+                    let mut quotes = lock(&stream);
+                    match quotes.spot(&spot, clock.get_time_ns()) {
+                        Ok(Some(quote)) => send(&sender, DataEvent::Data(Data::Quote(quote))),
+                        Ok(None) => {}
+                        Err(e) => log::warn!("{venue} spot event skipped: {e:#}"),
+                    }
                 }
+            }) {
+            Ok(task) => task,
+            Err(e) => {
+                session.disconnect().await;
+                return Err(e.into());
             }
-        })?;
+        };
         Ok(Session {
             ctrader: Arc::new(session),
             symbols: symbols
@@ -194,6 +216,7 @@ impl CTraderDataClient {
                 .map(|s| (s.instrument.id(), s))
                 .collect(),
             quotes,
+            spot_task,
         })
     }
 
@@ -279,7 +302,10 @@ impl DataClient for CTraderDataClient {
     }
 
     fn is_connected(&self) -> bool {
-        self.session.is_some() && self.session_tasks.is_open()
+        self.session_tasks.is_open()
+            && self.command_tasks.is_open()
+            && !self.data_sender.is_closed()
+            && self.session.as_ref().is_some_and(Session::is_ready)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -288,6 +314,30 @@ impl DataClient for CTraderDataClient {
 
     async fn connect(&mut self) -> anyhow::Result<()> {
         if self.is_connected() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !self.data_sender.is_closed(),
+            "{} data event receiver is closed",
+            self.client_id
+        );
+
+        if self.session_tasks.is_open()
+            && self.command_tasks.is_open()
+            && let Some(ctrader) = self
+                .session
+                .as_ref()
+                .filter(|s| s.is_recovering())
+                .map(|s| Arc::clone(&s.ctrader))
+        {
+            ctrader
+                .wait_until_ready(CTraderSession::CONNECT_TIMEOUT)
+                .await?;
+            anyhow::ensure!(
+                self.is_connected(),
+                "{} lost readiness while recovering",
+                self.client_id
+            );
             return Ok(());
         }
         log::info!("Connecting {}", self.client_id);
@@ -303,6 +353,16 @@ impl DataClient for CTraderDataClient {
                 .map_err(|e| anyhow::anyhow!("reopening the {} request tasks: {e}", self.venue))?;
         }
         self.session = Some(self.open_session().await?);
+
+        if !self.is_connected() {
+            if let Err(cleanup) = self.teardown().await {
+                log::warn!(
+                    "{} cleanup after failed connect: {cleanup:#}",
+                    self.client_id
+                );
+            }
+            anyhow::bail!("{} lost readiness during connect", self.client_id);
+        }
         log::info!("Connected {}", self.client_id);
         Ok(())
     }
@@ -493,7 +553,8 @@ mod tests {
     use super::*;
     use crate::{
         common::messages::{
-            Payload, ProtoMessage, ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaErrorRes,
+            Payload, ProtoMessage, ProtoOaAccountAuthReq, ProtoOaAccountDisconnectEvent,
+            ProtoOaApplicationAuthReq, ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaErrorRes,
             ProtoOaGetDynamicLeverageByIdReq, ProtoOaGetTickDataReq, ProtoOaRefreshTokenReq,
             ProtoOaSpotEvent, ProtoOaSubscribeSpotsReq, ProtoOaSymbolByIdReq, ProtoOaSymbolByIdRes,
             ProtoOaSymbolsListReq, ProtoOaSymbolsListRes, ProtoOaTraderReq, ProtoOaTraderRes,
@@ -501,10 +562,10 @@ mod tests {
         },
         session::ticks::Tick,
         testing::{
-            self, ASSET_LIST_RES, Action, CLIENT, Received, SPOT_EVENT_EURUSD_FIRST,
-            SPOT_EVENT_XAUUSD_FIRST, SYMBOL_BY_ID_RES, SYMBOLS_LIST_RES, TRADER_RES,
-            UNSUBSCRIBE_SPOTS_RES, VENUE, accept_auth, dynamic_leverage_answer, replay, reply,
-            spots_answer, tick_answer,
+            self, ACCOUNT_ID, APPLICATION_AUTH_REFUSED, ASSET_LIST_RES, Action, CLIENT, Received,
+            SPOT_EVENT_EURUSD_FIRST, SPOT_EVENT_XAUUSD_FIRST, SYMBOL_BY_ID_RES, SYMBOLS_LIST_RES,
+            TRADER_RES, UNSUBSCRIBE_SPOTS_RES, VENUE, accept_auth, dynamic_leverage_answer, event,
+            replay, reply, spots_answer, tick_answer,
         },
     };
 
@@ -1255,5 +1316,175 @@ mod tests {
 
         assert!(format!("{err:#}").contains("GBPUSD.ACMEFX"), "{err:#}");
         assert!(received_of::<ProtoOaSubscribeSpotsReq>(&received).is_empty());
+    }
+
+    #[tokio::test]
+    async fn connect_rolls_back_if_session_loses_readiness_before_connect_returns() {
+        let drop_first = Arc::new(AtomicBool::new(true));
+        let drop_peer = Arc::clone(&drop_first);
+        let auth_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(Some(release_rx));
+        let mut answer = peer(vec![], vec![]);
+        let (url, _received) = testing::start(move |connection, request| {
+            if connection == 0 && drop_peer.load(Ordering::Acquire) {
+                if request.payload_type == ProtoOaGetDynamicLeverageByIdReq::TYPE {
+                    // Send AccountDisconnectEvent before the final leverage reply so the
+                    // handler invalidates auth before `symbols()` resolves.
+                    let mut actions = vec![event(
+                        &ProtoOaAccountDisconnectEvent {
+                            ctid_trader_account_id: ACCOUNT_ID,
+                            ..Default::default()
+                        },
+                        None,
+                    )];
+                    actions.extend(answer(connection, request));
+                    return actions;
+                }
+
+                if request.payload_type == ProtoOaAccountAuthReq::TYPE
+                    && auth_count.fetch_add(1, Ordering::AcqRel) > 0
+                {
+                    if let Some(rx) = release_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                    return vec![Action::Close];
+                }
+            }
+            answer(connection, request)
+        });
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(tx);
+        let (credential, _tokens) = testing::credential();
+        let mut client = CTraderDataClient::with_endpoint(
+            ClientId::from(CLIENT),
+            url,
+            Venue::new(VENUE),
+            credential,
+            vec![InstrumentId::from(XAUUSD)],
+            get_atomic_clock_realtime(),
+        );
+
+        let err = client
+            .connect()
+            .await
+            .expect_err("connect succeeded after session lost readiness");
+        assert!(
+            client.is_disconnected(),
+            "connect left client connected: {err:#}"
+        );
+
+        let _ = release_tx.send(());
+        drop_first.store(false, Ordering::Release);
+        client.connect().await.unwrap();
+        assert!(client.is_connected());
+        client.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn repeated_connect_waits_for_recovering_session_then_retry_succeeds() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(Some(release_rx));
+        let mut answer = peer(vec![], vec![]);
+        let script = move |connection, request: &ProtoMessage| {
+            if connection == 0 && request.payload_type == ProtoOaSubscribeSpotsReq::TYPE {
+                return vec![Action::Close];
+            }
+
+            if connection == 1
+                && request.payload_type == ProtoOaAccountAuthReq::TYPE
+                && let Some(rx) = release_rx.lock().unwrap().take()
+            {
+                let _ = rx.recv();
+            }
+            answer(connection, request)
+        };
+        let (mut client, mut events, received, _tokens) = connected(script).await;
+        skip_instruments(&mut events).await;
+
+        client.subscribe_quotes(subscribe(XAUUSD)).unwrap();
+        testing::wait_until(&received, |frames| {
+            frames
+                .iter()
+                .any(|(c, f)| *c == 1 && f.payload_type == ProtoOaAccountAuthReq::TYPE)
+        })
+        .await;
+
+        assert!(
+            client.is_disconnected(),
+            "client reported connected while session was recovering"
+        );
+
+        // Repeated connect times out while recovery is stalled
+        tokio::time::pause();
+        let timed_out = client.connect().await;
+        tokio::time::resume();
+        assert!(
+            timed_out.is_err(),
+            "repeated connect succeeded while session was still recovering"
+        );
+        assert!(client.is_disconnected());
+
+        // Once recovery completes, a later connect retry waits for it and becomes ready without
+        // opening connection 2.
+        {
+            let retry = client.connect();
+            tokio::pin!(retry);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                retry.as_mut().poll(&mut cx).is_pending(),
+                "retry did not wait on recovering session"
+            );
+            release_tx.send(()).unwrap();
+            retry.await.unwrap();
+        }
+        assert!(client.is_connected());
+        assert!(
+            received.lock().unwrap().iter().all(|(c, _)| *c <= 1),
+            "retry tore down recovering session instead of waiting on connection 1"
+        );
+        client.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_rebuilds_after_terminal_session_failure() {
+        let mut answer = peer(vec![], vec![]);
+        let script = move |connection, request: &ProtoMessage| {
+            if connection == 0 && request.payload_type == ProtoOaSubscribeSpotsReq::TYPE {
+                return vec![Action::Close];
+            }
+
+            if connection == 1 && request.payload_type == ProtoOaApplicationAuthReq::TYPE {
+                return vec![replay::<ProtoOaErrorRes>(request, APPLICATION_AUTH_REFUSED)];
+            }
+            answer(connection, request)
+        };
+        let (mut client, mut events, received, _tokens) = connected(script).await;
+        skip_instruments(&mut events).await;
+
+        client.subscribe_quotes(subscribe(XAUUSD)).unwrap();
+        testing::wait_until(&received, |frames| {
+            frames
+                .iter()
+                .any(|(c, f)| *c == 1 && f.payload_type == ProtoOaApplicationAuthReq::TYPE)
+        })
+        .await;
+        nautilus_common::testing::wait_until_async(
+            || {
+                let failed = client.is_disconnected()
+                    && client.session.as_ref().is_none_or(|s| !s.is_recovering());
+                async move { failed }
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        client.connect().await.unwrap();
+        assert!(client.is_connected());
+        assert!(
+            received.lock().unwrap().iter().any(|(c, _)| *c == 2),
+            "retry did not rebuild session after terminal auth failure"
+        );
+        client.disconnect().await.unwrap();
     }
 }
