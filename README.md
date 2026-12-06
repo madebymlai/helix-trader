@@ -5,7 +5,7 @@
 
 **The trading desk layer for [NautilusTrader](https://github.com/nautechsystems/nautilus_trader), in pure Rust.**
 
-Write strategy logic, not infrastructure. Helix Trader adds everything a desk needs to take rule-based and ML strategies from historical data to live multi-venue execution in one config and one binary.
+Helix Trader adds everything a desk needs to take rule-based and ML strategies from historical data to live multi-venue execution, all from one config and one binary.
 
 ## What Helix solves
 
