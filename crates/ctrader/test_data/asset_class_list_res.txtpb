@@ -1,0 +1,27 @@
+# Captured from a cTrader broker's demo (2026-12-06), protobuf port 5035:
+# the account's asset classes, trimmed to Forex, Metals, Indices and US Equities (CFDs).
+# Scrubbed: ctidTraderAccountId replaced by the fake 1000001.
+# The .bin is the payload; this is its text form, from:
+#   protoc -I ../proto --decode=ProtoOAAssetClassListRes OpenApiMessages.proto < asset_class_list_res.bin
+# Message: ProtoOAAssetClassListRes
+ctidTraderAccountId: 1000001
+assetClass {
+  id: 1
+  name: "Forex"
+  sortingNumber: 1500
+}
+assetClass {
+  id: 2
+  name: "Metals"
+  sortingNumber: 500
+}
+assetClass {
+  id: 3
+  name: "Indices"
+  sortingNumber: 2000
+}
+assetClass {
+  id: 6
+  name: "US Equities (CFDs)"
+  sortingNumber: 3500
+}

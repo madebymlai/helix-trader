@@ -554,18 +554,21 @@ mod tests {
     use crate::{
         common::messages::{
             Payload, ProtoMessage, ProtoOaAccountAuthReq, ProtoOaAccountDisconnectEvent,
-            ProtoOaApplicationAuthReq, ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaErrorRes,
+            ProtoOaApplicationAuthReq, ProtoOaAssetClassListReq, ProtoOaAssetClassListRes,
+            ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaErrorRes,
             ProtoOaGetDynamicLeverageByIdReq, ProtoOaGetTickDataReq, ProtoOaRefreshTokenReq,
             ProtoOaSpotEvent, ProtoOaSubscribeSpotsReq, ProtoOaSymbolByIdReq, ProtoOaSymbolByIdRes,
-            ProtoOaSymbolsListReq, ProtoOaSymbolsListRes, ProtoOaTraderReq, ProtoOaTraderRes,
-            ProtoOaUnsubscribeSpotsReq, ProtoOaUnsubscribeSpotsRes,
+            ProtoOaSymbolCategoryListReq, ProtoOaSymbolCategoryListRes, ProtoOaSymbolsListReq,
+            ProtoOaSymbolsListRes, ProtoOaTraderReq, ProtoOaTraderRes, ProtoOaUnsubscribeSpotsReq,
+            ProtoOaUnsubscribeSpotsRes,
         },
         session::ticks::Tick,
         testing::{
-            self, ACCOUNT_ID, APPLICATION_AUTH_REFUSED, ASSET_LIST_RES, Action, CLIENT, Received,
-            SPOT_EVENT_EURUSD_FIRST, SPOT_EVENT_XAUUSD_FIRST, SYMBOL_BY_ID_RES, SYMBOLS_LIST_RES,
-            TRADER_RES, UNSUBSCRIBE_SPOTS_RES, VENUE, accept_auth, dynamic_leverage_answer, event,
-            replay, reply, spots_answer, tick_answer,
+            self, ACCOUNT_ID, APPLICATION_AUTH_REFUSED, ASSET_CLASS_LIST_RES, ASSET_LIST_RES,
+            Action, CLIENT, Received, SPOT_EVENT_EURUSD_FIRST, SPOT_EVENT_XAUUSD_FIRST,
+            SYMBOL_BY_ID_RES, SYMBOL_CATEGORY_LIST_RES, SYMBOLS_LIST_RES, TRADER_RES,
+            UNSUBSCRIBE_SPOTS_RES, VENUE, accept_auth, dynamic_leverage_answer, event, replay,
+            reply, spots_answer, tick_answer,
         },
     };
 
@@ -601,6 +604,18 @@ mod tests {
             match request.payload_type {
                 t if t == ProtoOaAssetListReq::TYPE => {
                     vec![replay::<ProtoOaAssetListRes>(request, ASSET_LIST_RES)]
+                }
+                t if t == ProtoOaAssetClassListReq::TYPE => {
+                    vec![replay::<ProtoOaAssetClassListRes>(
+                        request,
+                        ASSET_CLASS_LIST_RES,
+                    )]
+                }
+                t if t == ProtoOaSymbolCategoryListReq::TYPE => {
+                    vec![replay::<ProtoOaSymbolCategoryListRes>(
+                        request,
+                        SYMBOL_CATEGORY_LIST_RES,
+                    )]
                 }
                 t if t == ProtoOaSymbolsListReq::TYPE => {
                     vec![replay::<ProtoOaSymbolsListRes>(request, SYMBOLS_LIST_RES)]

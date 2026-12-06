@@ -722,4 +722,21 @@ mod tests {
 
         assert!(err.to_string().contains("1.16011"), "{err}");
     }
+
+    #[rstest]
+    fn an_index_cfd_merges_quotes_at_its_price_and_size_precisions() {
+        let us500 = InstrumentAny::Cfd(testing::instrument("US500"));
+        let bid = side(None, &[tick(1_792_591_200_040, 682_125_000)]);
+        let ask = side(None, &[tick(1_792_591_200_040, 682_155_000)]);
+
+        let merged = merge(&us500, &bid, &ask).unwrap();
+
+        let q = merged.quotes[0];
+        assert_eq!(q.instrument_id, us500.id());
+        assert_eq!(q.bid_price, Price::from("6821.25"));
+        assert_eq!(q.ask_price, Price::from("6821.55"));
+        assert_eq!(q.bid_size, Quantity::from("250.0"));
+        assert_eq!(q.ask_size, Quantity::from("250.0"));
+        assert_eq!(q.bid_size.precision, 1);
+    }
 }

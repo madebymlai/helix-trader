@@ -27,6 +27,7 @@ pub(crate) struct DemoBroker {
     /// It is the lower of the account's leverage and the symbol's first tier.
     gold_leverage: u32,
     eurusd_leverage: u32,
+    us500_leverage: u32,
 
     /// The ounces of gold's synthetic quote size, which is its maximum order.
     gold_quote_size: u32,
@@ -53,6 +54,7 @@ const BROKERS: [DemoBroker; 2] = [
         connection: ic::connection,
         gold_leverage: 30,
         eurusd_leverage: 30,
+        us500_leverage: 30,
         gold_quote_size: 10_000,
         commission_currency: "EUR",
         gold_commission: |price| {
@@ -70,6 +72,7 @@ const BROKERS: [DemoBroker; 2] = [
         connection: pepperstone::connection,
         gold_leverage: 20,
         eurusd_leverage: 30,
+        us500_leverage: 20,
         gold_quote_size: 5_000,
         commission_currency: "USD",
         gold_commission: |_| 0.10..=0.11,
@@ -124,6 +127,10 @@ impl DemoBroker {
         InstrumentId::from(format!("EURUSD.{}", self.venue).as_str())
     }
 
+    pub(crate) fn us500(&self) -> InstrumentId {
+        InstrumentId::from(format!("US500.{}", self.venue).as_str())
+    }
+
     pub(crate) fn account_id(&self) -> AccountId {
         AccountId::from(format!("{}-DEMO", self.venue).as_str())
     }
@@ -134,6 +141,10 @@ impl DemoBroker {
 
     pub(crate) fn eurusd_margin(&self) -> Decimal {
         Decimal::ONE / Decimal::from(self.eurusd_leverage)
+    }
+
+    pub(crate) fn us500_margin(&self) -> Decimal {
+        Decimal::ONE / Decimal::from(self.us500_leverage)
     }
 
     pub(crate) fn gold_quote_size(&self) -> Quantity {

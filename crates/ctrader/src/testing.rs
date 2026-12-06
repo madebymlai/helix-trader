@@ -24,11 +24,12 @@ use super::{
         messages::{
             Payload, ProtoHeartbeatEvent, ProtoMessage, ProtoOaAccountAuthReq,
             ProtoOaAccountAuthRes, ProtoOaAccountsTokenInvalidatedEvent, ProtoOaApplicationAuthReq,
-            ProtoOaApplicationAuthRes, ProtoOaAssetListRes, ProtoOaErrorRes,
-            ProtoOaGetDynamicLeverageByIdReq, ProtoOaGetDynamicLeverageByIdRes,
+            ProtoOaApplicationAuthRes, ProtoOaAssetClassListRes, ProtoOaAssetListRes,
+            ProtoOaErrorRes, ProtoOaGetDynamicLeverageByIdReq, ProtoOaGetDynamicLeverageByIdRes,
             ProtoOaGetTickDataReq, ProtoOaGetTickDataRes, ProtoOaRefreshTokenReq,
             ProtoOaRefreshTokenRes, ProtoOaSubscribeSpotsReq, ProtoOaSubscribeSpotsRes,
-            ProtoOaSymbolByIdRes, ProtoOaSymbolsListRes, ProtoOaTickData, frame,
+            ProtoOaSymbolByIdRes, ProtoOaSymbolCategoryListRes, ProtoOaSymbolsListRes,
+            ProtoOaTickData, frame,
         },
         parse,
         token::TokenPair,
@@ -67,12 +68,18 @@ pub(crate) const ACCOUNT_AUTH_RES: &[u8] = include_bytes!("../test_data/account_
 pub(crate) const ACCOUNT_AUTH_TOKEN_INVALID: &[u8] =
     include_bytes!("../test_data/account_auth_token_invalid.bin");
 pub(crate) const ASSET_LIST_RES: &[u8] = include_bytes!("../test_data/asset_list_res.bin");
+pub(crate) const ASSET_CLASS_LIST_RES: &[u8] =
+    include_bytes!("../test_data/asset_class_list_res.bin");
+pub(crate) const SYMBOL_CATEGORY_LIST_RES: &[u8] =
+    include_bytes!("../test_data/symbol_category_list_res.bin");
 pub(crate) const SYMBOLS_LIST_RES: &[u8] = include_bytes!("../test_data/symbols_list_res.bin");
 pub(crate) const SYMBOL_BY_ID_RES: &[u8] = include_bytes!("../test_data/symbol_by_id_res.bin");
 pub(crate) const DYNAMIC_LEVERAGE_XAUUSD_RES: &[u8] =
     include_bytes!("../test_data/dynamic_leverage_xauusd_res.bin");
 pub(crate) const DYNAMIC_LEVERAGE_EURUSD_RES: &[u8] =
     include_bytes!("../test_data/dynamic_leverage_eurusd_res.bin");
+pub(crate) const DYNAMIC_LEVERAGE_US500_RES: &[u8] =
+    include_bytes!("../test_data/dynamic_leverage_us500_res.bin");
 pub(crate) const EXPECTED_MARGIN_EURUSD_RES: &[u8] =
     include_bytes!("../test_data/expected_margin_eurusd_res.bin");
 pub(crate) const SYMBOL_BY_ID_UNKNOWN: &[u8] =
@@ -189,12 +196,13 @@ pub(crate) fn dynamic_leverage_answer(request: &ProtoMessage) -> Action {
     let captured = match asked.leverage_id {
         52_543 => DYNAMIC_LEVERAGE_XAUUSD_RES,
         52_531 => DYNAMIC_LEVERAGE_EURUSD_RES,
+        1_019 => DYNAMIC_LEVERAGE_US500_RES,
         other => panic!("no leverage {other} captured"),
     };
     replay::<ProtoOaGetDynamicLeverageByIdRes>(request, captured)
 }
 
-/// The captured XAUUSD or EURUSD on the made-up venue, at a margin of 5%.
+/// The captured XAUUSD, EURUSD or US500 on the made-up venue, at a margin of 5%.
 pub(crate) fn instrument(name: &str) -> Cfd {
     let light = ProtoOaSymbolsListRes::decode(SYMBOLS_LIST_RES)
         .unwrap()
@@ -209,11 +217,20 @@ pub(crate) fn instrument(name: &str) -> Cfd {
         .find(|s| s.symbol_id == light.symbol_id)
         .unwrap();
     let assets = parse::assets_by_id(ProtoOaAssetListRes::decode(ASSET_LIST_RES).unwrap().asset);
+    let categories = parse::Categories::new(
+        ProtoOaAssetClassListRes::decode(ASSET_CLASS_LIST_RES)
+            .unwrap()
+            .asset_class,
+        ProtoOaSymbolCategoryListRes::decode(SYMBOL_CATEGORY_LIST_RES)
+            .unwrap()
+            .symbol_category,
+    );
     parse::cfd(
         &light,
         &details,
         Venue::from(VENUE),
         &assets,
+        &categories,
         Decimal::new(5, 2),
         UnixNanos::default(),
     )

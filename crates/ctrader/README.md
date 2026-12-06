@@ -1,6 +1,6 @@
 # cTrader
 
-Broker-agnostic NautilusTrader adapter for Spotware's cTrader Open API. It provides FX and metals instrument definitions, historical and live quotes, and hedging-account execution over a single cTrader protocol session.
+Broker-agnostic NautilusTrader adapter for Spotware's cTrader Open API. It provides FX, metals, and index CFD instrument definitions, historical and live quotes, and hedging-account execution over a single cTrader protocol session.
 
 Only quotes are served (`SERVED_DATA`); `quoted` rejects all other series kinds. Callers supply broker identity (venue name, `<venue>-DEMO`/`<venue>-LIVE` account naming, and `CTraderAccountVars` environment variable names; the account's `demo`/`live` environment selects Spotware's endpoint).
 
@@ -60,7 +60,7 @@ Live quotes derive from cTrader spot events merged by the same millisecond rule:
 
 ### Identity and CFDs
 
-Instrument IDs use `<SYMBOL>.<VENUE>` (resolved by symbol name because numeric cTrader symbol IDs vary by server). Known currency-backed symbols decode as Nautilus `Cfd` instruments (`FX` asset class for fiat bases like `EUR`, `Commodity` for metals like `XAU`). Indices and equities are rejected.
+Instrument IDs use `<SYMBOL>.<VENUE>` (resolved by symbol name because numeric cTrader symbol IDs vary by server). Currency-backed and index symbols decode as Nautilus `Cfd` instruments ([`common/parse.rs`](src/common/parse.rs)); equities, non-currency commodities, bonds, and spread-betting contracts are rejected.
 
 ### Margins
 

@@ -1,0 +1,15 @@
+# Captured from a cTrader broker's demo (2026-12-06), protobuf port 5035:
+# the dynamic leverage of US500 (its leverageId 1019): one tier, 1:200
+# (leverage in cents, as ProtoOATrader.leverageInCents).
+# Scrubbed: ctidTraderAccountId replaced by the fake 1000001.
+# The .bin is the payload; this is its text form, from:
+#   protoc -I ../proto --decode=ProtoOAGetDynamicLeverageByIDRes OpenApiMessages.proto < dynamic_leverage_us500_res.bin
+# Message: ProtoOAGetDynamicLeverageByIDRes
+ctidTraderAccountId: 1000001
+leverage {
+  leverageId: 1019
+  tiers {
+    volume: 25000
+    leverage: 20000
+  }
+}

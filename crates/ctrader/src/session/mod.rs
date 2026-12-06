@@ -25,14 +25,16 @@ use super::{
     common::{
         account::CTraderAccount,
         messages::{
-            self, CTraderError, ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaDeal,
-            ProtoOaDealListByPositionIdReq, ProtoOaDealListByPositionIdRes, ProtoOaDealListReq,
-            ProtoOaDealListRes, ProtoOaDynamicLeverage, ProtoOaGetDynamicLeverageByIdReq,
+            self, CTraderError, ProtoOaAssetClassListReq, ProtoOaAssetClassListRes,
+            ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaDeal, ProtoOaDealListByPositionIdReq,
+            ProtoOaDealListByPositionIdRes, ProtoOaDealListReq, ProtoOaDealListRes,
+            ProtoOaDynamicLeverage, ProtoOaGetDynamicLeverageByIdReq,
             ProtoOaGetDynamicLeverageByIdRes, ProtoOaGetTickDataReq, ProtoOaGetTickDataRes,
             ProtoOaOrder, ProtoOaOrderDetailsReq, ProtoOaOrderDetailsRes, ProtoOaOrderListReq,
             ProtoOaOrderListRes, ProtoOaQuoteType, ProtoOaReconcileReq, ProtoOaReconcileRes,
-            ProtoOaSymbolByIdReq, ProtoOaSymbolByIdRes, ProtoOaSymbolsListReq,
-            ProtoOaSymbolsListRes, ProtoOaTraderReq, ProtoOaTraderRes, TradeRequest,
+            ProtoOaSymbolByIdReq, ProtoOaSymbolByIdRes, ProtoOaSymbolCategoryListReq,
+            ProtoOaSymbolCategoryListRes, ProtoOaSymbolsListReq, ProtoOaSymbolsListRes,
+            ProtoOaTraderReq, ProtoOaTraderRes, TradeRequest,
         },
         parse,
     },
@@ -381,7 +383,8 @@ impl CTraderSession {
     /// - An id is not on the session's venue, before any request.
     /// - A request fails.
     /// - The broker lists no symbol of that name.
-    /// - A symbol's assets are not both currencies Nautilus knows.
+    /// - A symbol is neither a currency-backed CFD nor an index CFD, or belongs to a refused
+    ///   category (spread betting, test).
     pub async fn instruments(&self, ids: &[InstrumentId]) -> anyhow::Result<Vec<InstrumentAny>> {
         let symbols = self.symbols(ids).await?;
         Ok(symbols.into_iter().map(|s| s.instrument).collect())
@@ -393,22 +396,44 @@ impl CTraderSession {
             parse::ensure_on(id, venue)?;
         }
         let account = self.account_id.get();
-        let assets: ProtoOaAssetListRes = self
-            .client
-            .request(&ProtoOaAssetListReq {
-                ctid_trader_account_id: account,
-                ..Default::default()
-            })
-            .await
-            .with_context(|| format!("requesting the {venue} assets"))?;
-        let list: ProtoOaSymbolsListRes = self
-            .client
-            .request(&ProtoOaSymbolsListReq {
-                ctid_trader_account_id: account,
-                ..Default::default()
-            })
-            .await
-            .with_context(|| format!("requesting the {venue} symbols"))?;
+        let (assets, asset_classes, symbol_categories, list) = tokio::try_join!(
+            async {
+                self.client
+                    .request::<_, ProtoOaAssetListRes>(&ProtoOaAssetListReq {
+                        ctid_trader_account_id: account,
+                        ..Default::default()
+                    })
+                    .await
+                    .with_context(|| format!("requesting the {venue} assets"))
+            },
+            async {
+                self.client
+                    .request::<_, ProtoOaAssetClassListRes>(&ProtoOaAssetClassListReq {
+                        ctid_trader_account_id: account,
+                        ..Default::default()
+                    })
+                    .await
+                    .with_context(|| format!("requesting the {venue} asset classes"))
+            },
+            async {
+                self.client
+                    .request::<_, ProtoOaSymbolCategoryListRes>(&ProtoOaSymbolCategoryListReq {
+                        ctid_trader_account_id: account,
+                        ..Default::default()
+                    })
+                    .await
+                    .with_context(|| format!("requesting the {venue} symbol categories"))
+            },
+            async {
+                self.client
+                    .request::<_, ProtoOaSymbolsListRes>(&ProtoOaSymbolsListReq {
+                        ctid_trader_account_id: account,
+                        ..Default::default()
+                    })
+                    .await
+                    .with_context(|| format!("requesting the {venue} symbols"))
+            },
+        )?;
         let listed: HashMap<&str, _> = list
             .symbol
             .iter()
@@ -469,6 +494,8 @@ impl CTraderSession {
             leverages.insert(leverage_id, answer.leverage);
         }
         let assets = parse::assets_by_id(assets.asset);
+        let categories =
+            parse::Categories::new(asset_classes.asset_class, symbol_categories.symbol_category);
         let ts_init = get_atomic_clock_realtime().get_time_ns();
         light
             .into_iter()
@@ -479,7 +506,7 @@ impl CTraderSession {
                     .with_context(|| format!("{venue} returned no details of {name}"))?;
                 let symbol_leverage = symbol.leverage_id.and_then(|id| leverages.get(&id));
                 let margin = parse::margin(name, venue, account_leverage, symbol_leverage)?;
-                let cfd = parse::cfd(light, symbol, venue, &assets, margin, ts_init)?;
+                let cfd = parse::cfd(light, symbol, venue, &assets, &categories, margin, ts_init)?;
                 Ok(CTraderSymbol {
                     instrument: InstrumentAny::Cfd(cfd),
                     symbol_id: light.symbol_id,
@@ -683,7 +710,7 @@ mod tests {
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
         accounts::{AccountAny, MarginAccount},
-        enums::{AccountType, OrderSide, OrderType},
+        enums::{AccountType, AssetClass, OrderSide, OrderType},
         events::{AccountState, OrderEventAny},
         identifiers::AccountId,
         instruments::{Cfd, Instrument},
@@ -701,9 +728,10 @@ mod tests {
         *,
     };
     use crate::testing::{
-        self, ACCOUNT_ID, ASSET_LIST_RES, Action, Received, SPOT_EVENT_EURUSD_FIRST,
-        SPOT_EVENT_XAUUSD_FIRST, SYMBOL_BY_ID_RES, SYMBOLS_LIST_RES, TRADER_RES, VENUE,
-        accept_auth, replay, reply, spots_answer, tick_answer,
+        self, ACCOUNT_ID, ASSET_CLASS_LIST_RES, ASSET_LIST_RES, Action, Received,
+        SPOT_EVENT_EURUSD_FIRST, SPOT_EVENT_XAUUSD_FIRST, SYMBOL_BY_ID_RES,
+        SYMBOL_CATEGORY_LIST_RES, SYMBOLS_LIST_RES, TRADER_RES, VENUE, accept_auth, replay, reply,
+        spots_answer, tick_answer,
     };
 
     fn fixtures_peer(connection: usize, request: &ProtoMessage) -> Vec<Action> {
@@ -736,6 +764,12 @@ mod tests {
             }
             t if t == ProtoOaAssetListReq::TYPE => {
                 replay::<ProtoOaAssetListRes>(request, ASSET_LIST_RES)
+            }
+            t if t == ProtoOaAssetClassListReq::TYPE => {
+                replay::<ProtoOaAssetClassListRes>(request, ASSET_CLASS_LIST_RES)
+            }
+            t if t == ProtoOaSymbolCategoryListReq::TYPE => {
+                replay::<ProtoOaSymbolCategoryListRes>(request, SYMBOL_CATEGORY_LIST_RES)
             }
             t if t == ProtoOaSymbolsListReq::TYPE => {
                 replay::<ProtoOaSymbolsListRes>(request, SYMBOLS_LIST_RES)
@@ -797,7 +831,7 @@ mod tests {
         let requests = requests(&received);
         let mut types: Vec<u32> = requests.iter().map(|f| f.payload_type).collect();
         types.sort_unstable();
-        assert_eq!(types, [2112, 2114, 2116, 2121, 2177, 2177]);
+        assert_eq!(types, [2112, 2114, 2116, 2121, 2153, 2160, 2177, 2177]);
         let details = requests
             .iter()
             .find(|f| f.payload_type == ProtoOaSymbolByIdReq::TYPE)
@@ -973,9 +1007,14 @@ mod tests {
         session.disconnect().await;
     }
 
-    /// The order's value, about 3,590 EUR, is above the balance. The margin at 1:30, about 120 EUR,
-    /// is below it.
-    fn risk_check_of_one_ounce(xau: Cfd, eur: InstrumentAny) -> (Vec<OrderEventAny>, usize) {
+    /// Submits a market order on `cfd` priced at `bid`/`ask` against a 1,000 EUR margin account.
+    fn risk_check(
+        cfd: Cfd,
+        eur: InstrumentAny,
+        bid: &str,
+        ask: &str,
+        quantity: Quantity,
+    ) -> (Vec<OrderEventAny>, usize) {
         let (events, saved_events) = get_typed_into_message_saving_handler::<OrderEventAny>(None);
         msgbus::register_order_event_endpoint(MessagingSwitchboard::exec_engine_process(), events);
         let (commands, saved_commands) =
@@ -984,26 +1023,30 @@ mod tests {
             MessagingSwitchboard::exec_engine_queue_execute(),
             commands,
         );
-        let gold = xau.id;
+        let cfd_id = cfd.id;
+        let cfd_size = cfd.max_quantity.unwrap_or_else(|| Quantity::from(10_000));
         let mut cache = Cache::default();
-        let quote = |id: InstrumentId, bid: &str, ask: &str| {
+        let quote = |id: InstrumentId, bid: &str, ask: &str, size: Quantity| {
             QuoteTick::new(
                 id,
                 Price::from(bid),
                 Price::from(ask),
-                Quantity::from(10_000),
-                Quantity::from(10_000),
+                size,
+                size,
                 UnixNanos::default(),
                 UnixNanos::default(),
             )
         };
+        cache.add_quote(quote(cfd_id, bid, ask, cfd_size)).unwrap();
         cache
-            .add_quote(quote(xau.id, "4017.96", "4018.01"))
+            .add_quote(quote(
+                eur.id(),
+                "1.11964",
+                "1.11965",
+                Quantity::from(10_000),
+            ))
             .unwrap();
-        cache
-            .add_quote(quote(eur.id(), "1.11964", "1.11965"))
-            .unwrap();
-        cache.add_instrument(InstrumentAny::Cfd(xau)).unwrap();
+        cache.add_instrument(InstrumentAny::Cfd(cfd)).unwrap();
         cache.add_instrument(eur).unwrap();
         let account = AccountState::new(
             AccountId::from("ACMEFX-DEMO"),
@@ -1024,9 +1067,9 @@ mod tests {
             .add_account(AccountAny::Margin(MarginAccount::new(account, true)))
             .unwrap();
         let order = OrderTestBuilder::new(OrderType::Market)
-            .instrument_id(gold)
+            .instrument_id(cfd_id)
             .side(OrderSide::Buy)
-            .quantity(Quantity::from(1))
+            .quantity(quantity)
             .build();
         cache.add_order(order.clone(), None, None, false).unwrap();
         let cache = Rc::new(RefCell::new(cache));
@@ -1053,28 +1096,28 @@ mod tests {
         )
     }
 
-    async fn gold_and_euro_dollar() -> (Cfd, InstrumentAny) {
+    async fn cfd_and_euro_dollar(symbol: &str) -> (Cfd, InstrumentAny) {
         let (session, _) = connected().await;
         let mut instruments = session
             .instruments(&[
-                InstrumentId::from("XAUUSD.ACMEFX"),
+                InstrumentId::from(format!("{symbol}.ACMEFX").as_str()),
                 InstrumentId::from("EURUSD.ACMEFX"),
             ])
             .await
             .unwrap();
         session.disconnect().await;
         let eur = instruments.pop().unwrap();
-        let Some(InstrumentAny::Cfd(xau)) = instruments.pop() else {
-            panic!("no gold")
+        let Some(InstrumentAny::Cfd(cfd)) = instruments.pop() else {
+            panic!("no {symbol}")
         };
-        (xau, eur)
+        (cfd, eur)
     }
 
     #[tokio::test]
     async fn an_ounce_of_gold_worth_more_than_the_balance_passes_on_the_broker_s_margin() {
-        let (xau, eur) = gold_and_euro_dollar().await;
+        let (xau, eur) = cfd_and_euro_dollar("XAUUSD").await;
 
-        let (events, sent) = risk_check_of_one_ounce(xau, eur);
+        let (events, sent) = risk_check(xau, eur, "4017.96", "4018.01", Quantity::from(1));
 
         assert!(events.is_empty(), "{events:?}");
         assert_eq!(sent, 1);
@@ -1082,11 +1125,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_ounce_of_gold_at_margins_of_one_is_denied() {
-        let (mut xau, eur) = gold_and_euro_dollar().await;
+        let (mut xau, eur) = cfd_and_euro_dollar("XAUUSD").await;
         xau.margin_init = Decimal::ONE;
         xau.margin_maint = Decimal::ONE;
 
-        let (events, sent) = risk_check_of_one_ounce(xau, eur);
+        let (events, sent) = risk_check(xau, eur, "4017.96", "4018.01", Quantity::from(1));
 
         let [OrderEventAny::Denied(denied)] = events.as_slice() else {
             panic!("{events:?}")
@@ -1098,5 +1141,62 @@ mod tests {
             "{denied:?}"
         );
         assert_eq!(sent, 0);
+    }
+
+    #[tokio::test]
+    async fn an_index_cfd_order_worth_more_than_the_balance_passes_on_the_broker_s_margin() {
+        let (us500, eur) = cfd_and_euro_dollar("US500").await;
+
+        let (events, sent) = risk_check(us500, eur, "6821.25", "6821.55", Quantity::from("0.5"));
+
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(sent, 1);
+    }
+
+    #[tokio::test]
+    async fn an_index_cfd_order_at_margins_of_one_is_denied() {
+        let (mut us500, eur) = cfd_and_euro_dollar("US500").await;
+        us500.margin_init = Decimal::ONE;
+        us500.margin_maint = Decimal::ONE;
+
+        let (events, sent) = risk_check(us500, eur, "6821.25", "6821.55", Quantity::from("0.5"));
+
+        let [OrderEventAny::Denied(denied)] = events.as_slice() else {
+            panic!("{events:?}")
+        };
+        assert!(
+            denied
+                .reason
+                .starts_with("INITIAL_MARGIN_EXCEEDS_FREE_BALANCE"),
+            "{denied:?}"
+        );
+        assert_eq!(sent, 0);
+    }
+
+    #[tokio::test]
+    async fn instruments_loads_an_index_cfd_from_the_captured_categories() {
+        let (session, _) = connected().await;
+
+        let instruments = session
+            .instruments(&[InstrumentId::from("US500.ACMEFX")])
+            .await
+            .unwrap();
+        session.disconnect().await;
+
+        let [InstrumentAny::Cfd(us500)] = instruments.as_slice() else {
+            panic!("not one CFD: {instruments:?}");
+        };
+        assert_eq!(us500.id, InstrumentId::from("US500.ACMEFX"));
+        assert_eq!(us500.asset_class, AssetClass::Index);
+        assert_eq!(us500.base_currency, None);
+        assert_eq!(us500.quote_currency, Currency::from("USD"));
+        assert_eq!(us500.size_precision, 1);
+        assert_eq!(us500.size_increment, Quantity::from("0.1"));
+        assert_eq!(us500.lot_size, Some(Quantity::from("1.0")));
+        let expected_margin = Decimal::ONE_HUNDRED / Decimal::from(3_000);
+        assert_eq!(
+            (us500.margin_init, us500.margin_maint),
+            (expected_margin, expected_margin)
+        );
     }
 }
