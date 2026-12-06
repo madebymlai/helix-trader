@@ -42,15 +42,12 @@ use serde::Deserialize;
 
 use crate::{
     model::{
-        self, ModelPart, ModelStrategy,
-        blueprint::ModelBlueprint,
-        decide,
-        features::FeatureSet,
-        handle::{Mode, ModelHandle},
+        self, ModelPart, ModelStrategy, blueprint::ModelBlueprint, decide, features::FeatureSet,
+        handle::ModelHandle,
     },
     strategy::{
-        Declaration, Part, Series, StandardConfig, Visitor, conversions::Rates, orders,
-        risk::Stake, warmup::Warmup,
+        Declaration, Mode, Part, Runnable, Series, StandardConfig, Visitor, conversions::Rates,
+        orders, risk::Stake, warmup::Warmup,
     },
 };
 
@@ -154,6 +151,24 @@ impl ModelStrategy for ModelOptionFlow {
     }
 }
 
+impl Runnable for ModelOptionFlow {
+    type Params = ModelOptionFlowParams;
+
+    fn new(config: ModelOptionFlowConfig, mode: Mode) -> anyhow::Result<Self> {
+        let model = ModelHandle::from_config(&config, &mode)?;
+        Ok(Self {
+            core: StrategyCore::new_checked(config.base.clone())?,
+            model,
+            stake: config.stake(),
+            rates: config.rates(),
+        })
+    }
+
+    fn warmup(&self) -> Rc<Warmup> {
+        self.model.warmup()
+    }
+}
+
 /// Hands the strategy to `visitor` as one trading on a model (`strategy::Visitor`).
 pub fn visit<V: Visitor>(visitor: V) -> V::Output {
     visitor.model::<ModelOptionFlow>()
@@ -213,9 +228,11 @@ impl DataActor for ModelOptionFlow {
 
 #[cfg(all(test, feature = "strategy-tests"))]
 mod tests {
+    use nautilus_trading::strategy::Strategy;
     use rstest::rstest;
 
     use super::*;
+    use crate::{model::handle::SettledRows, venues::StreamLimits};
 
     #[rstest]
     fn the_example_config_loads() {
@@ -236,5 +253,45 @@ mod tests {
         );
         assert_eq!(base.order_id_tag, None);
         assert_eq!(base.oms_type, None);
+    }
+
+    enum TestMode {
+        Backtest,
+        Live,
+        Dataset,
+    }
+
+    #[rstest]
+    #[case::backtest(TestMode::Backtest)]
+    #[case::live(TestMode::Live)]
+    #[case::dataset(TestMode::Dataset)]
+    fn runnable_constructs_across_modes(#[case] kind: TestMode) {
+        let models = tempfile::tempdir().unwrap();
+        let mode = match kind {
+            TestMode::Backtest => crate::strategy::Mode::Backtest {
+                models: models.path().to_path_buf(),
+                deciding_from: jiff::Timestamp::UNIX_EPOCH,
+            },
+            TestMode::Live => crate::strategy::Mode::Live {
+                models: models.path().to_path_buf(),
+                limits: StreamLimits::default(),
+            },
+            TestMode::Dataset => crate::strategy::Mode::Dataset {
+                rows: SettledRows::default(),
+            },
+        };
+        let config =
+            ModelOptionFlowConfig::load(include_str!("../../../../config/model_option_flow.toml"))
+                .unwrap();
+
+        let strategy = <ModelOptionFlow as crate::strategy::Runnable>::new(config, mode).unwrap();
+
+        assert_eq!(
+            strategy.external_order_instrument_ids(),
+            Some(vec![InstrumentId::from("XAUUSD.ICMARKETS")])
+        );
+        crate::strategy::Runnable::warmup(&strategy)
+            .cache_config()
+            .unwrap();
     }
 }

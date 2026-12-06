@@ -9,7 +9,7 @@ use nautilus_common::{actor::DataActorNative, component::Component};
 use nautilus_trading::strategy::{Strategy, StrategyNative};
 
 use super::{Part, StandardConfig, warmup::Warmup};
-use crate::model::ModelStrategy;
+use crate::model::{ModelStrategy, handle::Mode};
 
 /// Handles a strategy for the command line, by its kind.
 ///
@@ -52,6 +52,25 @@ pub trait PlainStrategy:
     ///
     /// Returns an error if the config is invalid.
     fn live(config: StandardConfig<Self::Params>) -> anyhow::Result<Self>;
+
+    /// Returns the warmup. A live node sizes its cache from it.
+    fn warmup(&self) -> Rc<Warmup>;
+}
+
+/// A strategy the command line runs, built from its config and run mode.
+pub trait Runnable:
+    Strategy + StrategyNative + DataActorNative + Component + Debug + Sized + 'static
+{
+    /// The strategy's part of its config.
+    type Params: Part;
+
+    /// Creates the strategy for `config` in `mode`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the config is invalid, the mode is unsupported, or Nautilus refuses
+    /// the base.
+    fn new(config: StandardConfig<Self::Params>, mode: Mode) -> anyhow::Result<Self>;
 
     /// Returns the warmup. A live node sizes its cache from it.
     fn warmup(&self) -> Rc<Warmup>;

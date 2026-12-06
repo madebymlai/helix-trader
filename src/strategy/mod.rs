@@ -52,6 +52,8 @@ mod standard;
 include!(concat!(env!("OUT_DIR"), "/strategies.rs"));
 
 pub use indicators::{AtrArgs, Declaration, Declared, EmaArgs, IndicatorArgs, IndicatorsConfig};
-pub use kind::{PlainStrategy, Visitor};
+pub use kind::{PlainStrategy, Runnable, Visitor};
 pub use session::Session;
 pub use standard::{DataConfig, Part, Series, StandardConfig, TradeConfig, TradedInstrument};
+
+pub use crate::model::handle::Mode;

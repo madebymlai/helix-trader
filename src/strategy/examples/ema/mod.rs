@@ -48,7 +48,8 @@ use serde::Deserialize;
 
 use self::signal::Signal;
 use crate::strategy::{
-    Declaration, Declared, EmaArgs, Part, PlainStrategy, Series, StandardConfig, Visitor,
+    Declaration, Declared, EmaArgs, Mode, Part, PlainStrategy, Runnable, Series, StandardConfig,
+    Visitor,
     orders::{self, Bracket, Exits, Trade},
     requirements::DataRequirements,
     subscriptions::Subscriptions,
@@ -306,6 +307,24 @@ impl PlainStrategy for EmaCross {
 
     fn live(config: EmaCrossConfig) -> anyhow::Result<Self> {
         Self::live(config)
+    }
+
+    fn warmup(&self) -> Rc<Warmup> {
+        Self::warmup(self)
+    }
+}
+
+impl Runnable for EmaCross {
+    type Params = EmaParams;
+
+    fn new(config: EmaCrossConfig, mode: Mode) -> anyhow::Result<Self> {
+        match mode {
+            Mode::Backtest { deciding_from, .. } => Self::backtest(config, deciding_from),
+            Mode::Live { .. } => Self::live(config),
+            Mode::Dataset { .. } => {
+                anyhow::bail!("EmaCross trades on no model and cannot run in dataset mode")
+            }
+        }
     }
 
     fn warmup(&self) -> Rc<Warmup> {

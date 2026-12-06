@@ -42,15 +42,12 @@ use serde::Deserialize;
 
 use crate::{
     model::{
-        self, ModelPart, ModelStrategy,
-        blueprint::ModelBlueprint,
-        decide,
-        features::FeatureSet,
-        handle::{Mode, ModelHandle},
+        self, ModelPart, ModelStrategy, blueprint::ModelBlueprint, decide, features::FeatureSet,
+        handle::ModelHandle,
     },
     strategy::{
-        Declaration, Part, Series, StandardConfig, Visitor, conversions::Rates, orders,
-        risk::Stake, warmup::Warmup,
+        Declaration, Mode, Part, Runnable, Series, StandardConfig, Visitor, conversions::Rates,
+        orders, risk::Stake, warmup::Warmup,
     },
 };
 
@@ -148,6 +145,24 @@ impl ModelStrategy for ModelEma {
     }
 
     /// Returns the warmup of the model handle.
+    fn warmup(&self) -> Rc<Warmup> {
+        self.model.warmup()
+    }
+}
+
+impl Runnable for ModelEma {
+    type Params = ModelEmaParams;
+
+    fn new(config: ModelEmaConfig, mode: Mode) -> anyhow::Result<Self> {
+        let model = ModelHandle::from_config(&config, &mode)?;
+        Ok(Self {
+            core: StrategyCore::new_checked(config.base.clone())?,
+            model,
+            stake: config.stake(),
+            rates: config.rates(),
+        })
+    }
+
     fn warmup(&self) -> Rc<Warmup> {
         self.model.warmup()
     }
@@ -365,7 +380,8 @@ mod tests {
             deciding_from: jiff::Timestamp::UNIX_EPOCH,
         };
 
-        let strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
+        let strategy =
+            <ModelEma as ModelStrategy>::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
 
         assert_eq!(
             strategy.external_order_instrument_ids(),
@@ -386,7 +402,8 @@ mod tests {
             models: models.to_path_buf(),
             deciding_from: jiff::Timestamp::UNIX_EPOCH,
         };
-        let mut strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
+        let mut strategy =
+            <ModelEma as ModelStrategy>::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         clock.borrow_mut().advance_time(UnixNanos::from(now), true);
         clock
@@ -488,5 +505,106 @@ mod tests {
             clock.next_time_ns(alert),
             Some(UnixNanos::from(NOW + 10 * MINUTE))
         );
+    }
+
+    #[rstest]
+    fn runnable_in_backtest_mode_warms_up_until_deciding_from() {
+        let aud = InstrumentAny::CurrencyPair(audusd_sim());
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache.borrow_mut().add_instrument(aud).unwrap();
+        let models = tempfile::tempdir().unwrap();
+        let deciding_from =
+            jiff::Timestamp::from_nanosecond(i128::from(NOW + 60 * MINUTE)).unwrap();
+        let mode = crate::strategy::Mode::Backtest {
+            models: models.path().to_path_buf(),
+            deciding_from,
+        };
+        let mut strategy = <ModelEma as crate::strategy::Runnable>::new(
+            ModelEmaConfig::load(CONFIG).unwrap(),
+            mode,
+        )
+        .unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().advance_time(UnixNanos::from(NOW), true);
+        clock
+            .borrow_mut()
+            .register_default_handler(TimeEventCallback::from(|_: TimeEvent| {}));
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+        strategy
+            .core
+            .register(TraderId::from("HELIX-001"), clock.clone(), cache, portfolio)
+            .unwrap();
+        DataActor::on_start(&mut strategy).unwrap();
+
+        let warmup = crate::strategy::Runnable::warmup(&strategy);
+        assert!(warmup.is_warming());
+        assert_eq!(
+            strategy.external_order_instrument_ids(),
+            Some(vec![InstrumentId::from("AUD/USD.SIM")])
+        );
+
+        clock
+            .borrow_mut()
+            .advance_time(UnixNanos::from(deciding_from), true);
+        assert!(!warmup.is_warming());
+    }
+
+    #[rstest]
+    fn runnable_in_live_mode_constructs_with_model_handle() {
+        let models = tempfile::tempdir().unwrap();
+        let mode = crate::strategy::Mode::Live {
+            models: models.path().to_path_buf(),
+            limits: crate::venues::StreamLimits::default(),
+        };
+
+        let strategy = <ModelEma as crate::strategy::Runnable>::new(
+            ModelEmaConfig::load(CONFIG).unwrap(),
+            mode,
+        )
+        .unwrap();
+
+        assert_eq!(
+            strategy.external_order_instrument_ids(),
+            Some(vec![InstrumentId::from("AUD/USD.SIM")])
+        );
+        crate::strategy::Runnable::warmup(&strategy)
+            .cache_config()
+            .unwrap();
+    }
+
+    #[rstest]
+    fn runnable_in_dataset_mode_starts_without_warmup_gate() {
+        let aud = InstrumentAny::CurrencyPair(audusd_sim());
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache.borrow_mut().add_instrument(aud).unwrap();
+        let mode = crate::strategy::Mode::Dataset {
+            rows: crate::model::handle::SettledRows::default(),
+        };
+        let mut strategy = <ModelEma as crate::strategy::Runnable>::new(
+            ModelEmaConfig::load(CONFIG).unwrap(),
+            mode,
+        )
+        .unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().advance_time(UnixNanos::from(NOW), true);
+        clock
+            .borrow_mut()
+            .register_default_handler(TimeEventCallback::from(|_: TimeEvent| {}));
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+        strategy
+            .core
+            .register(TraderId::from("HELIX-001"), clock, cache, portfolio)
+            .unwrap();
+        DataActor::on_start(&mut strategy).unwrap();
+
+        assert!(!crate::strategy::Runnable::warmup(&strategy).is_warming());
     }
 }

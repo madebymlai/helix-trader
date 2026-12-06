@@ -1,4 +1,3 @@
-use rstest::rstest;
 use std::{cell::RefCell, rc::Rc};
 
 use nautilus_common::{
@@ -23,6 +22,7 @@ use nautilus_model::{
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
 use nautilus_portfolio::portfolio::Portfolio;
+use rstest::rstest;
 
 use super::*;
 use crate::strategy::risk::Stake;
@@ -543,4 +543,83 @@ fn live_it_warms_up_its_conversion_pairs_quotes_then_subscribes_to_them_from_its
         })
         .collect();
     assert_eq!(warmed_to, [Some(UnixNanos::from(NOW))]);
+}
+
+#[rstest]
+fn runnable_in_backtest_mode_warms_up_until_deciding_from() {
+    let (handler, sent) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let models = tempfile::tempdir().unwrap();
+    let deciding_from = Timestamp::from_nanosecond(i128::from(NOW + 60 * MINUTE)).unwrap();
+    let mode = crate::strategy::Mode::Backtest {
+        models: models.path().to_path_buf(),
+        deciding_from,
+    };
+    let strategy =
+        <EmaCross as crate::strategy::Runnable>::new(EmaCrossConfig::load(CONFIG).unwrap(), mode)
+            .unwrap();
+    let (mut strategy, clock) = register(
+        strategy,
+        &holding(InstrumentAny::CurrencyPair(audusd_sim())),
+        NOW,
+    );
+
+    DataActor::on_start(&mut strategy).unwrap();
+
+    let warmup = crate::strategy::Runnable::warmup(&strategy);
+    assert!(warmup.is_warming());
+    let requests: Vec<_> = sent
+        .get_messages()
+        .into_iter()
+        .filter(|command| matches!(command, DataCommand::Request(_)))
+        .collect();
+    assert!(requests.is_empty(), "{requests:?}");
+
+    clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(deciding_from), true);
+    assert!(!warmup.is_warming());
+}
+
+#[rstest]
+fn runnable_in_live_mode_requests_its_warmup_at_start() {
+    let (handler, sent) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+    let models = tempfile::tempdir().unwrap();
+    let mode = crate::strategy::Mode::Live {
+        models: models.path().to_path_buf(),
+        limits: crate::venues::StreamLimits::default(),
+    };
+    let strategy = <EmaCross as crate::strategy::Runnable>::new(converting(), mode).unwrap();
+    let (mut strategy, _) = register(strategy, &holding(ic_aud()), NOW);
+
+    DataActor::on_start(&mut strategy).unwrap();
+
+    assert!(crate::strategy::Runnable::warmup(&strategy).is_warming());
+    let has_request = sent
+        .get_messages()
+        .iter()
+        .any(|command| matches!(command, DataCommand::Request(_)));
+    assert!(has_request, "{:?}", sent.get_messages());
+}
+
+#[rstest]
+fn runnable_refuses_dataset_mode() {
+    let mode = crate::model::handle::Mode::Dataset {
+        rows: crate::model::handle::SettledRows::default(),
+    };
+    let err =
+        <EmaCross as crate::strategy::Runnable>::new(EmaCrossConfig::load(CONFIG).unwrap(), mode)
+            .unwrap_err();
+    let message = err.to_string().to_lowercase();
+    assert!(
+        message.contains("dataset") || message.contains("model"),
+        "{err}"
+    );
 }
