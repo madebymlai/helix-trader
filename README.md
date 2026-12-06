@@ -3,9 +3,9 @@
   <img src="docs/assets/banner.svg" alt="helix trader" width="100%">
 </p>
 
-**End-to-end systematic trading in pure Rust, built on [NautilusTrader](https://github.com/nautechsystems/nautilus_trader).**
+**The trading desk layer for [NautilusTrader](https://github.com/nautechsystems/nautilus_trader), in pure Rust.**
 
-Helix Trader handles the desk infrastructure around your strategies: historical data collection, walk-forward ML, out-of-sample backtesting, and live execution from one config and one binary, so strategy code stays focused on trading logic.
+Write strategy logic, not infrastructure. Helix Trader adds everything a desk needs to take rule-based and ML strategies from historical data to live multi-venue execution in one config and one binary.
 
 ## What Helix solves
 
