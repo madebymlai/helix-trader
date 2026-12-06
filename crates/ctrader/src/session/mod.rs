@@ -25,14 +25,16 @@ use super::{
     common::{
         account::CTraderAccount,
         messages::{
-            self, CTraderError, ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaDeal,
-            ProtoOaDealListByPositionIdReq, ProtoOaDealListByPositionIdRes, ProtoOaDealListReq,
-            ProtoOaDealListRes, ProtoOaDynamicLeverage, ProtoOaGetDynamicLeverageByIdReq,
+            self, CTraderError, ProtoOaAssetClassListReq, ProtoOaAssetClassListRes,
+            ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaDeal, ProtoOaDealListByPositionIdReq,
+            ProtoOaDealListByPositionIdRes, ProtoOaDealListReq, ProtoOaDealListRes,
+            ProtoOaDynamicLeverage, ProtoOaGetDynamicLeverageByIdReq,
             ProtoOaGetDynamicLeverageByIdRes, ProtoOaGetTickDataReq, ProtoOaGetTickDataRes,
             ProtoOaOrder, ProtoOaOrderDetailsReq, ProtoOaOrderDetailsRes, ProtoOaOrderListReq,
             ProtoOaOrderListRes, ProtoOaQuoteType, ProtoOaReconcileReq, ProtoOaReconcileRes,
-            ProtoOaSymbolByIdReq, ProtoOaSymbolByIdRes, ProtoOaSymbolsListReq,
-            ProtoOaSymbolsListRes, ProtoOaTraderReq, ProtoOaTraderRes, TradeRequest,
+            ProtoOaSymbolByIdReq, ProtoOaSymbolByIdRes, ProtoOaSymbolCategoryListReq,
+            ProtoOaSymbolCategoryListRes, ProtoOaSymbolsListReq, ProtoOaSymbolsListRes,
+            ProtoOaTraderReq, ProtoOaTraderRes, TradeRequest,
         },
         parse,
     },
@@ -381,7 +383,8 @@ impl CTraderSession {
     /// - An id is not on the session's venue, before any request.
     /// - A request fails.
     /// - The broker lists no symbol of that name.
-    /// - A symbol's assets are not both currencies Nautilus knows.
+    /// - A symbol is neither a currency-backed CFD nor an index CFD, or belongs to a refused
+    ///   category (spread betting, test).
     pub async fn instruments(&self, ids: &[InstrumentId]) -> anyhow::Result<Vec<InstrumentAny>> {
         let symbols = self.symbols(ids).await?;
         Ok(symbols.into_iter().map(|s| s.instrument).collect())
@@ -393,22 +396,44 @@ impl CTraderSession {
             parse::ensure_on(id, venue)?;
         }
         let account = self.account_id.get();
-        let assets: ProtoOaAssetListRes = self
-            .client
-            .request(&ProtoOaAssetListReq {
-                ctid_trader_account_id: account,
-                ..Default::default()
-            })
-            .await
-            .with_context(|| format!("requesting the {venue} assets"))?;
-        let list: ProtoOaSymbolsListRes = self
-            .client
-            .request(&ProtoOaSymbolsListReq {
-                ctid_trader_account_id: account,
-                ..Default::default()
-            })
-            .await
-            .with_context(|| format!("requesting the {venue} symbols"))?;
+        let (assets, asset_classes, symbol_categories, list) = tokio::try_join!(
+            async {
+                self.client
+                    .request::<_, ProtoOaAssetListRes>(&ProtoOaAssetListReq {
+                        ctid_trader_account_id: account,
+                        ..Default::default()
+                    })
+                    .await
+                    .with_context(|| format!("requesting the {venue} assets"))
+            },
+            async {
+                self.client
+                    .request::<_, ProtoOaAssetClassListRes>(&ProtoOaAssetClassListReq {
+                        ctid_trader_account_id: account,
+                        ..Default::default()
+                    })
+                    .await
+                    .with_context(|| format!("requesting the {venue} asset classes"))
+            },
+            async {
+                self.client
+                    .request::<_, ProtoOaSymbolCategoryListRes>(&ProtoOaSymbolCategoryListReq {
+                        ctid_trader_account_id: account,
+                        ..Default::default()
+                    })
+                    .await
+                    .with_context(|| format!("requesting the {venue} symbol categories"))
+            },
+            async {
+                self.client
+                    .request::<_, ProtoOaSymbolsListRes>(&ProtoOaSymbolsListReq {
+                        ctid_trader_account_id: account,
+                        ..Default::default()
+                    })
+                    .await
+                    .with_context(|| format!("requesting the {venue} symbols"))
+            },
+        )?;
         let listed: HashMap<&str, _> = list
             .symbol
             .iter()
@@ -469,6 +494,8 @@ impl CTraderSession {
             leverages.insert(leverage_id, answer.leverage);
         }
         let assets = parse::assets_by_id(assets.asset);
+        let categories =
+            parse::Categories::new(asset_classes.asset_class, symbol_categories.symbol_category);
         let ts_init = get_atomic_clock_realtime().get_time_ns();
         light
             .into_iter()
@@ -479,7 +506,7 @@ impl CTraderSession {
                     .with_context(|| format!("{venue} returned no details of {name}"))?;
                 let symbol_leverage = symbol.leverage_id.and_then(|id| leverages.get(&id));
                 let margin = parse::margin(name, venue, account_leverage, symbol_leverage)?;
-                let cfd = parse::cfd(light, symbol, venue, &assets, margin, ts_init)?;
+                let cfd = parse::cfd(light, symbol, venue, &assets, &categories, margin, ts_init)?;
                 Ok(CTraderSymbol {
                     instrument: InstrumentAny::Cfd(cfd),
                     symbol_id: light.symbol_id,
@@ -683,7 +710,7 @@ mod tests {
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
         accounts::{AccountAny, MarginAccount},
-        enums::{AccountType, OrderSide, OrderType},
+        enums::{AccountType, AssetClass, OrderSide, OrderType},
         events::{AccountState, OrderEventAny},
         identifiers::AccountId,
         instruments::{Cfd, Instrument},
@@ -701,9 +728,10 @@ mod tests {
         *,
     };
     use crate::testing::{
-        self, ACCOUNT_ID, ASSET_LIST_RES, Action, Received, SPOT_EVENT_EURUSD_FIRST,
-        SPOT_EVENT_XAUUSD_FIRST, SYMBOL_BY_ID_RES, SYMBOLS_LIST_RES, TRADER_RES, VENUE,
-        accept_auth, replay, reply, spots_answer, tick_answer,
+        self, ACCOUNT_ID, ASSET_CLASS_LIST_RES, ASSET_LIST_RES, Action, Received,
+        SPOT_EVENT_EURUSD_FIRST, SPOT_EVENT_XAUUSD_FIRST, SYMBOL_BY_ID_RES,
+        SYMBOL_CATEGORY_LIST_RES, SYMBOLS_LIST_RES, TRADER_RES, VENUE, accept_auth, replay, reply,
+        spots_answer, tick_answer,
     };
 
     fn fixtures_peer(connection: usize, request: &ProtoMessage) -> Vec<Action> {
@@ -736,6 +764,12 @@ mod tests {
             }
             t if t == ProtoOaAssetListReq::TYPE => {
                 replay::<ProtoOaAssetListRes>(request, ASSET_LIST_RES)
+            }
+            t if t == ProtoOaAssetClassListReq::TYPE => {
+                replay::<ProtoOaAssetClassListRes>(request, ASSET_CLASS_LIST_RES)
+            }
+            t if t == ProtoOaSymbolCategoryListReq::TYPE => {
+                replay::<ProtoOaSymbolCategoryListRes>(request, SYMBOL_CATEGORY_LIST_RES)
             }
             t if t == ProtoOaSymbolsListReq::TYPE => {
                 replay::<ProtoOaSymbolsListRes>(request, SYMBOLS_LIST_RES)
@@ -797,7 +831,7 @@ mod tests {
         let requests = requests(&received);
         let mut types: Vec<u32> = requests.iter().map(|f| f.payload_type).collect();
         types.sort_unstable();
-        assert_eq!(types, [2112, 2114, 2116, 2121, 2177, 2177]);
+        assert_eq!(types, [2112, 2114, 2116, 2121, 2153, 2160, 2177, 2177]);
         let details = requests
             .iter()
             .find(|f| f.payload_type == ProtoOaSymbolByIdReq::TYPE)
@@ -1098,5 +1132,32 @@ mod tests {
             "{denied:?}"
         );
         assert_eq!(sent, 0);
+    }
+
+    #[tokio::test]
+    async fn instruments_loads_an_index_cfd_from_the_captured_categories() {
+        let (session, _) = connected().await;
+
+        let instruments = session
+            .instruments(&[InstrumentId::from("US500.ACMEFX")])
+            .await
+            .unwrap();
+        session.disconnect().await;
+
+        let [InstrumentAny::Cfd(us500)] = instruments.as_slice() else {
+            panic!("not one CFD: {instruments:?}");
+        };
+        assert_eq!(us500.id, InstrumentId::from("US500.ACMEFX"));
+        assert_eq!(us500.asset_class, AssetClass::Index);
+        assert_eq!(us500.base_currency, None);
+        assert_eq!(us500.quote_currency, Currency::from("USD"));
+        assert_eq!(us500.size_precision, 1);
+        assert_eq!(us500.size_increment, Quantity::from("0.1"));
+        assert_eq!(us500.lot_size, Some(Quantity::from("1.0")));
+        let expected_margin = Decimal::ONE_HUNDRED / Decimal::from(3_000);
+        assert_eq!(
+            (us500.margin_init, us500.margin_maint),
+            (expected_margin, expected_margin)
+        );
     }
 }

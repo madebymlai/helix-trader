@@ -1668,19 +1668,22 @@ mod tests {
         common::messages::{
             Payload, ProtoMessage, ProtoOaAccountAuthReq, ProtoOaAccountAuthRes,
             ProtoOaAccountDisconnectEvent, ProtoOaAccountType, ProtoOaApplicationAuthReq,
-            ProtoOaAssetListReq, ProtoOaAssetListRes, ProtoOaClosePositionDetail, ProtoOaDeal,
+            ProtoOaAssetClassListReq, ProtoOaAssetClassListRes, ProtoOaAssetListReq,
+            ProtoOaAssetListRes, ProtoOaClosePositionDetail, ProtoOaDeal,
             ProtoOaDealListByPositionIdReq, ProtoOaDealListByPositionIdRes, ProtoOaDealListReq,
             ProtoOaDealListRes, ProtoOaDealStatus, ProtoOaErrorRes, ProtoOaOrder,
             ProtoOaOrderListReq, ProtoOaOrderListRes, ProtoOaOrderStatus,
             ProtoOaOrderTriggerMethod, ProtoOaOrderType, ProtoOaPosition, ProtoOaPositionStatus,
             ProtoOaReconcileReq, ProtoOaReconcileRes, ProtoOaRefreshTokenReq, ProtoOaSymbolByIdReq,
-            ProtoOaSymbolByIdRes, ProtoOaSymbolsListReq, ProtoOaSymbolsListRes, ProtoOaTimeInForce,
-            ProtoOaTradeData, ProtoOaTradeSide, ProtoOaTraderReq, ProtoOaTraderRes,
+            ProtoOaSymbolByIdRes, ProtoOaSymbolCategoryListReq, ProtoOaSymbolCategoryListRes,
+            ProtoOaSymbolsListReq, ProtoOaSymbolsListRes, ProtoOaTimeInForce, ProtoOaTradeData,
+            ProtoOaTradeSide, ProtoOaTraderReq, ProtoOaTraderRes,
         },
         data::CTraderDataClient,
         testing::{
-            self, ACCOUNT_AUTH_TOKEN_INVALID, ACCOUNT_ID, APPLICATION_AUTH_REFUSED, ASSET_LIST_RES,
-            Action, CLIENT, DEAL_LIST_RES_EMPTY, RECONCILE_RES_EMPTY, Received, SYMBOL_BY_ID_RES,
+            self, ACCOUNT_AUTH_TOKEN_INVALID, ACCOUNT_ID, APPLICATION_AUTH_REFUSED,
+            ASSET_CLASS_LIST_RES, ASSET_LIST_RES, Action, CLIENT, DEAL_LIST_RES_EMPTY,
+            RECONCILE_RES_EMPTY, Received, SYMBOL_BY_ID_RES, SYMBOL_CATEGORY_LIST_RES,
             SYMBOLS_LIST_RES, TRADER_RES, VENUE, accept_auth, event, replay, reply, token_refused,
         },
     };
@@ -1748,6 +1751,12 @@ mod tests {
             let answer = match request.payload_type {
                 t if t == ProtoOaAssetListReq::TYPE => {
                     replay::<ProtoOaAssetListRes>(request, ASSET_LIST_RES)
+                }
+                t if t == ProtoOaAssetClassListReq::TYPE => {
+                    replay::<ProtoOaAssetClassListRes>(request, ASSET_CLASS_LIST_RES)
+                }
+                t if t == ProtoOaSymbolCategoryListReq::TYPE => {
+                    replay::<ProtoOaSymbolCategoryListRes>(request, SYMBOL_CATEGORY_LIST_RES)
                 }
                 t if t == ProtoOaSymbolsListReq::TYPE => {
                     replay::<ProtoOaSymbolsListRes>(request, SYMBOLS_LIST_RES)

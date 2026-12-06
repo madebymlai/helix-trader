@@ -10,6 +10,7 @@ Released on TBD (UTC).
 - Added live runs of option series whose IB symbols only start alike across venues, such as `GC.XCEC` beside `G.OPRA`
 - Added live option series on any CME Group product, IB's chain asked on the exchange of the underlying's MIC rather than a product table
 - Added `lse::CmeGroupVenue`, the MICs of CME, CBOT, NYMEX and COMEX, which helix's routing table and LSE's client take CME Globex contracts under
+- Added index CFD support (`AssetClass::Index`, `base_currency: None`) to `ctrader` for cash and forward indices, refusing spread-betting and test symbols
 
 ### Breaking Changes
 

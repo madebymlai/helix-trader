@@ -1,0 +1,31 @@
+# Captured from a cTrader broker's demo (2026-12-06), protobuf port 5035:
+# the account's symbol categories, trimmed to Forex (1), Metals (2), Indices (3) and US Equities (6).
+# Scrubbed: ctidTraderAccountId replaced by the fake 1000001.
+# The .bin is the payload; this is its text form, from:
+#   protoc -I ../proto --decode=ProtoOASymbolCategoryListRes OpenApiMessages.proto < symbol_category_list_res.bin
+# Message: ProtoOASymbolCategoryListRes
+ctidTraderAccountId: 1000001
+symbolCategory {
+  id: 1
+  assetClassId: 1
+  name: "Default Category"
+  sortingNumber: 1500
+}
+symbolCategory {
+  id: 2
+  assetClassId: 2
+  name: "Default Category"
+  sortingNumber: 500
+}
+symbolCategory {
+  id: 3
+  assetClassId: 3
+  name: "Default Category"
+  sortingNumber: 2000
+}
+symbolCategory {
+  id: 6
+  assetClassId: 6
+  name: "Default Category"
+  sortingNumber: 3500
+}
