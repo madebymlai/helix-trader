@@ -39,10 +39,13 @@ use helix_trader::{
     backtest::Backtest,
     live::{self, Recording},
     model::{
-        ModelStrategy, dataset,
+        dataset,
         handle::{Mode, SettledRows},
     },
-    strategy::model_ema::{ModelEma, ModelEmaConfig},
+    strategy::{
+        Runnable,
+        model_ema::{ModelEma, ModelEmaConfig},
+    },
 };
 use jiff::Timestamp;
 use nautilus_common::{
@@ -325,7 +328,11 @@ fn streamed_dataset() {
     let config = ModelEmaConfig::load(MODEL_EMA_CONFIG).unwrap();
     let (first, last) = dataset::days(start, end);
 
-    let built = ModelEma::dataset(&config, &catalog)
+    let built = config
+        .blueprint()
+        .unwrap()
+        .unwrap()
+        .dataset(&catalog)
         .unwrap()
         .build(first, last, |from, to| {
             let requirements = config.data_requirements();

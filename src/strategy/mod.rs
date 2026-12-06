@@ -13,18 +13,17 @@
 //! hooks and Nautilus' own order API. It exposes:
 //! - the constructor
 //! - the config
-//! - `visit`, which hands the strategy to a visitor by its kind (`PlainStrategy` or
-//!   `model::ModelStrategy`)
+//! - `visit`, which hands the strategy to a visitor (`Visitor::visit`) as a `Runnable`
 //!
 //! Pure modules beside it turn bars into decisions and are tested without an engine. The EMA's
 //! `signal.rs` is one. Trades go through `orders`.
 //!
 //! Strategies share a config struct and functions, never a base type. `StandardConfig` holds the
 //! tables that every strategy's TOML has beside the strategy's own. The strategy's own is its
-//! `Part`, which answers the series it reads. A strategy trading on a learned model holds the
-//! harness' types (`model::features::FeatureSet`, `model::handle::ModelHandle`) and implements
-//! `model::ModelStrategy`. Its part builds the features (`model::ModelPart`). `model_ema` is the
-//! example.
+//! `Part`, which answers the series it reads and, for a model strategy (`Part::TAKES_MODEL`), its
+//! features (`Part::features`). A strategy trading on a learned model holds the harness' types
+//! (`model::features::FeatureSet`, `model::handle::ModelHandle`) and builds its handle with
+//! `ModelHandle::from_config`. `model_ema` is the example.
 //!
 //! Strategies trade on bars that Nautilus builds from source bars (IB's 1-minute bars, OKX's
 //! candles) or from ticks (quotes, or trades for LAST bars). Each strategy holds:
@@ -52,7 +51,7 @@ mod standard;
 include!(concat!(env!("OUT_DIR"), "/strategies.rs"));
 
 pub use indicators::{AtrArgs, Declaration, Declared, EmaArgs, IndicatorArgs, IndicatorsConfig};
-pub use kind::{PlainStrategy, Runnable, Visitor};
+pub use kind::{Runnable, Visitor};
 pub use session::Session;
 pub use standard::{DataConfig, Part, Series, StandardConfig, TradeConfig, TradedInstrument};
 

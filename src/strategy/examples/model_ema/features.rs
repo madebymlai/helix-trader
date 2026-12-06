@@ -7,12 +7,11 @@
 
 use std::rc::Rc;
 
+use super::ModelEmaConfig;
 use crate::{
     model::features::FeatureSet,
     strategy::{Declared, EmaArgs, Series},
 };
-
-use super::ModelEmaConfig;
 
 pub(super) const FAST: Declared<EmaArgs> = Declared::new("fast");
 pub(super) const SLOW: Declared<EmaArgs> = Declared::new("slow");
@@ -61,7 +60,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::{model::ModelPart, strategy::model_ema::ModelEmaParams};
+    use crate::strategy::{Part, model_ema::ModelEmaParams};
 
     const GOLD: &str = "XAUUSD.ICMARKETS-1-MINUTE-MID-INTERNAL";
     const SILVER: &str = "XAGUSD.ICMARKETS-1-MINUTE-MID-INTERNAL";
@@ -104,7 +103,9 @@ mod tests {
     "#;
 
     fn features_of(toml: &str) -> Rc<FeatureSet> {
-        ModelEmaParams::features(&ModelEmaConfig::load(toml).unwrap()).unwrap()
+        ModelEmaParams::features(&ModelEmaConfig::load(toml).unwrap())
+            .unwrap()
+            .unwrap()
     }
 
     fn with_silver() -> String {

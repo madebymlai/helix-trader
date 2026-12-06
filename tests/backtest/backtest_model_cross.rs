@@ -27,10 +27,7 @@ use std::{
 };
 
 use arrow::{array::TimestampNanosecondArray, record_batch::RecordBatch};
-use helix_trader::{
-    model::ModelStrategy,
-    strategy::model_cross::{ModelCross, ModelCrossConfig},
-};
+use helix_trader::strategy::model_cross::ModelCrossConfig;
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::live::block_on_nautilus_with;
 use nautilus_persistence::backend::parquet::io::{
@@ -200,8 +197,13 @@ fn the_dataset_has_rows_only_at_the_grid_ticks_after_a_cross_and_each_trade_ente
         2,
         "{trained}"
     );
-    let dataset =
-        ModelCross::dataset(&ModelCrossConfig::load(CONFIG).unwrap(), catalog.path()).unwrap();
+    let dataset = ModelCrossConfig::load(CONFIG)
+        .unwrap()
+        .blueprint()
+        .unwrap()
+        .unwrap()
+        .dataset(catalog.path())
+        .unwrap();
     let rows: Vec<Timestamp> = dataset
         .read(day(20), day(24))
         .unwrap()

@@ -131,7 +131,7 @@ Net R for a position is `realized_pnl_amount / r_amount`. Because Nautilus only 
 
 ## Model retraining
 
-For model strategies, `--models` selects the shared model store. Dataset builds always use the commission, balance, and latency declared in `[model].dataset` (see [Targets and datasets](../model/README.md#targets-and-datasets)), while `--commission`, `--balance`, and `--latency` apply only to the backtest's simulated account. The report prints both `Run at:` and `Models trained at:` costs (including latency when set).
+For model strategies (`StandardConfig::blueprint`), `--models` selects the shared model store. Dataset builds always use the commission, balance, and latency declared in `[model].dataset` (see [Targets and datasets](../model/README.md#targets-and-datasets)), while `--commission`, `--balance`, and `--latency` apply only to the backtest's simulated account. The report prints both `Run at:` and `Models trained at:` costs (including latency when set).
 
 Backtests never train models; they trade whatever model sets `train` has already published (see [Scheduling](../model/README.md#scheduling)) and load the latest valid model set at each decision boundary (see [Store, validity and versions](../model/README.md#store-validity-and-versions)):
 

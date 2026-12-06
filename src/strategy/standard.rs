@@ -66,10 +66,10 @@ pub trait Part: DeserializeOwned + Debug + Clone {
     /// The indicators the strategy's code reads, features included. `[indicators]` configures no
     /// others.
     const INDICATORS: &'static [&'static dyn Declaration] = &[];
-    /// Whether the strategy trades on a model (`model::ModelStrategy`).
+    /// Whether the strategy trades on a model.
     ///
     /// If so, its TOML has a `[model]`, it trades one instrument and it builds its features
-    /// (`model::ModelPart`).
+    /// (`Part::features`).
     const TAKES_MODEL: bool = false;
     /// Whether the strategy sizes by risk at `[trade] risk` (`StandardConfig::stake`).
     ///

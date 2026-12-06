@@ -22,14 +22,16 @@ use std::{
 use helix_trader::{
     backtest::Backtest,
     model::{
-        ModelPart, ModelStrategy,
         config::Level,
         handle::Mode,
         launcher::{Launcher, RetrainActor, Retrained},
         learner::TrainingSet,
         store::{ModelRole, ModelStore, StoredModel},
     },
-    strategy::model_ema::{ModelEma, ModelEmaConfig, ModelEmaParams},
+    strategy::{
+        Part, Runnable,
+        model_ema::{ModelEma, ModelEmaConfig, ModelEmaParams},
+    },
 };
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{
@@ -149,7 +151,10 @@ fn train_failed(config: &Path, catalog: &Path, models: &Path, at: Timestamp) -> 
 }
 
 fn model_store(config: &str, models: &Path) -> ModelStore {
-    ModelEma::blueprint(&ModelEmaConfig::load(config).unwrap())
+    ModelEmaConfig::load(config)
+        .unwrap()
+        .blueprint()
+        .unwrap()
         .unwrap()
         .model_store(models)
         .unwrap()
@@ -175,8 +180,8 @@ fn publish(models: &Path, at: Timestamp) {
 
 fn publish_with(models: &Path, at: Timestamp, change: impl FnOnce(&mut StoredModel)) {
     let config = ModelEmaConfig::load(CONFIG).unwrap();
-    let blueprint = ModelEma::blueprint(&config).unwrap();
-    let features = ModelEmaParams::features(&config).unwrap();
+    let blueprint = config.blueprint().unwrap().unwrap();
+    let features = ModelEmaParams::features(&config).unwrap().unwrap();
     let names = features
         .level(Level::Primary)
         .side_names(&config.model().target.payoff_names());

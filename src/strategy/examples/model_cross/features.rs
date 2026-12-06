@@ -12,12 +12,11 @@
 
 use std::rc::Rc;
 
+use super::{ModelCrossConfig, cross::CrossArgs};
 use crate::{
     model::features::FeatureSet,
     strategy::{Declared, EmaArgs, Series},
 };
-
-use super::{ModelCrossConfig, cross::CrossArgs};
 
 pub(super) const FAST: Declared<EmaArgs> = Declared::new("fast");
 pub(super) const SLOW: Declared<EmaArgs> = Declared::new("slow");
@@ -83,8 +82,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        model::{ModelPart, features::NoEvent},
-        strategy::model_cross::ModelCrossParams,
+        model::features::NoEvent,
+        strategy::{Part, model_cross::ModelCrossParams},
     };
 
     const GOLD: &str = "XAUUSD.ICMARKETS-1-MINUTE-MID-INTERNAL";
@@ -132,7 +131,9 @@ mod tests {
     "#;
 
     fn features_of(toml: &str) -> Rc<FeatureSet> {
-        ModelCrossParams::features(&ModelCrossConfig::load(toml).unwrap()).unwrap()
+        ModelCrossParams::features(&ModelCrossConfig::load(toml).unwrap())
+            .unwrap()
+            .unwrap()
     }
 
     /// A bar of gold closing at `close`, at the end of minute `minute`.

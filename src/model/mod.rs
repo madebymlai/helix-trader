@@ -30,12 +30,11 @@
 //!   model to trade on at its start, and it scores its models out of sample after.
 //! - `meta`: meta-labeling.
 //!
-//! `ModelStrategy` is what a strategy trading on a model gives the harness. The binary's backtest,
-//! live, train and dataset runs are generic over it. The strategy's part of the config builds its
-//! features (`ModelPart`). From those, the harness answers what the strategy reads (`reads`), and
-//! the load checks `[data]` against that. The blueprint (`ModelStrategy::blueprint`) is built once
-//! for each strategy and handed to the strategy (`ModelStrategy::with_blueprint`), which builds
-//! its model handle from it.
+//! A strategy trading on a model implements `strategy::Runnable`, sets `Part::TAKES_MODEL = true`,
+//! builds its features in `Part::features`, and delegates `Part::reads` to `reads`. From those, the
+//! harness checks `[data]` against what the features and target read. `StandardConfig::blueprint`
+//! derives the validated `ModelBlueprint`, and `ModelHandle::from_config` builds the strategy's
+//! handle for the run mode.
 
 pub mod blueprint;
 pub mod calibration;
@@ -59,39 +58,9 @@ pub mod targets;
 pub mod train;
 pub mod walk;
 
-use std::{fmt::Debug, path::Path, rc::Rc};
+use nautilus_common::config::{ConfigError, ConfigResult};
 
-use nautilus_common::{
-    actor::DataActorNative,
-    component::Component,
-    config::{ConfigError, ConfigResult},
-};
-use nautilus_trading::strategy::{Strategy, StrategyNative};
-
-use self::{
-    blueprint::ModelBlueprint, dataset::Dataset, features::FeatureSet, handle::Mode,
-    train::Training, walk::WalkForward,
-};
-use crate::strategy::{Part, Series, StandardConfig, requirements::catalog_keys, warmup::Warmup};
-
-/// The part of a strategy trading on a model (`Part::TAKES_MODEL`) that builds the features its
-/// model decides on.
-///
-/// The load and every run build the features here, so the features checked against `[data]` are
-/// the features that run.
-pub trait ModelPart: Part {
-    /// Builds the features its model decides on from `config`.
-    ///
-    /// It builds one feature for each indicator it declares (`Part::INDICATORS`), from that
-    /// indicator's table in `config.indicators`. The load calls
-    /// it once those tables build.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the strategy cannot build them from `config`, reporting its own errors
-    /// each under its field.
-    fn features(config: &StandardConfig<Self>) -> ConfigResult<Rc<FeatureSet>>;
-}
+use crate::strategy::{Part, Series, StandardConfig, requirements::catalog_keys};
 
 /// Returns what a strategy trading on a model reads (`Part::reads`).
 ///
@@ -150,107 +119,9 @@ pub fn reads<P: Part>(config: &StandardConfig<P>) -> ConfigResult<Vec<Series>> {
     Ok(read)
 }
 
-/// A strategy trading on a model, as the binary runs it.
-///
-/// Its model handle, dataset, training and walk forward are built from its model's blueprint
-/// (`blueprint`).
-pub trait ModelStrategy:
-    Strategy + StrategyNative + DataActorNative + Component + Debug + Sized + 'static
-{
-    /// The part of the config that trades on a model.
-    type Params: ModelPart;
-
-    /// Returns the strategy for `config`, deciding on the model that `blueprint` describes.
-    ///
-    /// The strategy's model handle is built in `mode` (`ModelHandle::new`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the handle cannot be built in `mode`, or if Nautilus refuses the base.
-    fn with_blueprint(
-        config: StandardConfig<Self::Params>,
-        blueprint: ModelBlueprint,
-        mode: Mode,
-    ) -> anyhow::Result<Self>;
-
-    /// Returns the warmup of the model handle. A live node sizes its cache from it.
-    fn warmup(&self) -> Rc<Warmup>;
-
-    /// Returns the strategy for `config`, deciding on a blueprint built from it.
-    ///
-    /// Each call builds its own blueprint, and so its own features. The strategy's handle feeds
-    /// those features.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `blueprint` or `with_blueprint` fails.
-    fn new(config: StandardConfig<Self::Params>, mode: Mode) -> anyhow::Result<Self> {
-        let blueprint = Self::blueprint(&config)?;
-        Self::with_blueprint(config, blueprint, mode)
-    }
-
-    /// Returns the blueprint for the model of the strategy `config`.
-    ///
-    /// It is built from the strategy's features, model config and data requirements.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `ModelPart::features` or `ModelBlueprint::new` fails.
-    fn blueprint(config: &StandardConfig<Self::Params>) -> anyhow::Result<ModelBlueprint> {
-        let features = <Self::Params as ModelPart>::features(config)?;
-        ModelBlueprint::new(
-            config.strategy_id(),
-            features,
-            config.model(),
-            config.data_requirements(),
-        )
-    }
-
-    /// Returns the dataset that the strategy `config` describes, in the catalog at `catalog`.
-    ///
-    /// Its replay runs the strategy in `Mode::Dataset`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `blueprint` or `ModelBlueprint::dataset` fails.
-    fn dataset(config: &StandardConfig<Self::Params>, catalog: &Path) -> anyhow::Result<Dataset> {
-        Self::blueprint(config)?.dataset(catalog)
-    }
-
-    /// Returns the training for the model of the strategy `config`.
-    ///
-    /// It trains on the dataset at `catalog` and stores the models under `models`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `blueprint` or `ModelBlueprint::training` fails.
-    fn training(
-        config: &StandardConfig<Self::Params>,
-        catalog: &Path,
-        models: &Path,
-    ) -> anyhow::Result<Training> {
-        Self::blueprint(config)?.training(catalog, models)
-    }
-
-    /// Returns the backtests for the model of the strategy `config`.
-    ///
-    /// They run on the dataset at `catalog` and the models under `models`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `blueprint` or `ModelBlueprint::walk_forward` fails.
-    fn walk_forward(
-        config: &StandardConfig<Self::Params>,
-        catalog: &Path,
-        models: &Path,
-    ) -> anyhow::Result<WalkForward> {
-        Self::blueprint(config)?.walk_forward(catalog, models)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::slice;
+    use std::{rc::Rc, slice};
 
     use jiff::SignedDuration;
     use nautilus_common::config::ConfigError;
@@ -265,7 +136,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        model::features::{Feature, LastValueArgs, ReadCustom},
+        model::features::{Feature, FeatureSet, LastValueArgs, ReadCustom},
         strategy::{Declaration, Declared, EmaArgs, IndicatorArgs},
     };
 

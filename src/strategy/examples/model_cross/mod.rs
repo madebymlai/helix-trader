@@ -21,7 +21,7 @@
 //!
 //! A `[model.meta]` table adds a meta model, which takes or leaves each trade (`model::meta`).
 //!
-//! In a dataset run (`Mode::Dataset`, see `model::ModelStrategy`) the strategy places no trade of
+//! In a dataset run (`Mode::Dataset`, see `strategy::Runnable`) the strategy places no trade of
 //! its own. The handle opens the target of each decision through the same module and is handed
 //! the order and position events.
 
@@ -46,10 +46,7 @@ use nautilus_trading::{
 use serde::Deserialize;
 
 use crate::{
-    model::{
-        self, ModelPart, ModelStrategy, blueprint::ModelBlueprint, decide, features::FeatureSet,
-        handle::ModelHandle,
-    },
+    model::{self, decide, features::FeatureSet, handle::ModelHandle},
     strategy::{
         Declaration, Mode, Part, Runnable, Series, StandardConfig, Visitor, conversions::Rates,
         orders, risk::Stake, warmup::Warmup,
@@ -106,56 +103,12 @@ impl Part for ModelCrossParams {
     }
 }
 
-impl ModelPart for ModelCrossParams {
-    /// Builds the averages of each bars series and the cross, warmed over the warmup.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `data.series` lists no bars series, or not exactly one of the traded
-    /// instrument. The error is reported under that field.
-    fn features(config: &ModelCrossConfig) -> ConfigResult<Rc<FeatureSet>> {
-        features::features(config)
-            .map_err(|e| ConfigError::invalid_value("data.series", format!("{e:#}")))
-    }
-}
-
 #[derive(Debug)]
 pub struct ModelCross {
     core: StrategyCore,
     model: Rc<ModelHandle>,
     stake: Stake,
     rates: Rates,
-}
-
-impl ModelStrategy for ModelCross {
-    type Params = ModelCrossParams;
-
-    /// Creates the strategy, which decides on the model of `blueprint`.
-    ///
-    /// Live, it requests its warmup at start.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `ModelHandle::new` fails, or if Nautilus refuses the base
-    /// (`StrategyCore::new_checked`).
-    fn with_blueprint(
-        config: ModelCrossConfig,
-        blueprint: ModelBlueprint,
-        mode: Mode,
-    ) -> anyhow::Result<Self> {
-        let model = ModelHandle::new(&blueprint, &mode)?;
-        Ok(Self {
-            core: StrategyCore::new_checked(config.base.clone())?,
-            model,
-            stake: config.stake(),
-            rates: config.rates(),
-        })
-    }
-
-    /// Returns the warmup of the model handle.
-    fn warmup(&self) -> Rc<Warmup> {
-        self.model.warmup()
-    }
 }
 
 impl Runnable for ModelCross {
@@ -176,9 +129,9 @@ impl Runnable for ModelCross {
     }
 }
 
-/// Hands the strategy to `visitor` as one trading on a model (`strategy::Visitor`).
+/// Hands the strategy to `visitor` (`strategy::Visitor`).
 pub fn visit<V: Visitor>(visitor: V) -> V::Output {
-    visitor.model::<ModelCross>()
+    visitor.visit::<ModelCross>()
 }
 
 nautilus_strategy!(ModelCross, {
@@ -270,29 +223,27 @@ mod tests {
     fn runnable_constructs_across_modes(#[case] kind: TestMode) {
         let models = tempfile::tempdir().unwrap();
         let mode = match kind {
-            TestMode::Backtest => crate::strategy::Mode::Backtest {
+            TestMode::Backtest => Mode::Backtest {
                 models: models.path().to_path_buf(),
                 deciding_from: jiff::Timestamp::UNIX_EPOCH,
             },
-            TestMode::Live => crate::strategy::Mode::Live {
+            TestMode::Live => Mode::Live {
                 models: models.path().to_path_buf(),
                 limits: StreamLimits::default(),
             },
-            TestMode::Dataset => crate::strategy::Mode::Dataset {
+            TestMode::Dataset => Mode::Dataset {
                 rows: SettledRows::default(),
             },
         };
         let config =
             ModelCrossConfig::load(include_str!("../../../../config/model_cross.toml")).unwrap();
 
-        let strategy = <ModelCross as crate::strategy::Runnable>::new(config, mode).unwrap();
+        let strategy = ModelCross::new(config, mode).unwrap();
 
         assert_eq!(
             strategy.external_order_instrument_ids(),
             Some(vec![InstrumentId::from("XAUUSD.ICMARKETS")])
         );
-        crate::strategy::Runnable::warmup(&strategy)
-            .cache_config()
-            .unwrap();
+        strategy.warmup().cache_config().unwrap();
     }
 }

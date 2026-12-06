@@ -17,7 +17,7 @@
 //!
 //! A `[model.meta]` table adds a meta model, which takes or leaves each trade (`model::meta`).
 //!
-//! In a dataset run (`Mode::Dataset`, see `model::ModelStrategy`) the strategy places no trade of
+//! In a dataset run (`Mode::Dataset`, see `strategy::Runnable`) the strategy places no trade of
 //! its own. The handle opens the target of each decision through the same module and is handed
 //! the order and position events.
 
@@ -41,10 +41,7 @@ use nautilus_trading::{
 use serde::Deserialize;
 
 use crate::{
-    model::{
-        self, ModelPart, ModelStrategy, blueprint::ModelBlueprint, decide, features::FeatureSet,
-        handle::ModelHandle,
-    },
+    model::{self, decide, features::FeatureSet, handle::ModelHandle},
     strategy::{
         Declaration, Mode, Part, Runnable, Series, StandardConfig, Visitor, conversions::Rates,
         orders, risk::Stake, warmup::Warmup,
@@ -98,56 +95,12 @@ impl Part for ModelEmaParams {
     }
 }
 
-impl ModelPart for ModelEmaParams {
-    /// Builds the averages of each bars series, warmed over the warmup.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `data.series` lists no bars series. The error is reported under that
-    /// field.
-    fn features(config: &ModelEmaConfig) -> ConfigResult<Rc<FeatureSet>> {
-        features::features(config)
-            .map_err(|e| ConfigError::invalid_value("data.series", format!("{e:#}")))
-    }
-}
-
 #[derive(Debug)]
 pub struct ModelEma {
     core: StrategyCore,
     model: Rc<ModelHandle>,
     stake: Stake,
     rates: Rates,
-}
-
-impl ModelStrategy for ModelEma {
-    type Params = ModelEmaParams;
-
-    /// Creates the strategy, which decides on the model of `blueprint`.
-    ///
-    /// Live, it requests its warmup at start.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `ModelHandle::new` fails, or if Nautilus refuses the base
-    /// (`StrategyCore::new_checked`).
-    fn with_blueprint(
-        config: ModelEmaConfig,
-        blueprint: ModelBlueprint,
-        mode: Mode,
-    ) -> anyhow::Result<Self> {
-        let model = ModelHandle::new(&blueprint, &mode)?;
-        Ok(Self {
-            core: StrategyCore::new_checked(config.base.clone())?,
-            model,
-            stake: config.stake(),
-            rates: config.rates(),
-        })
-    }
-
-    /// Returns the warmup of the model handle.
-    fn warmup(&self) -> Rc<Warmup> {
-        self.model.warmup()
-    }
 }
 
 impl Runnable for ModelEma {
@@ -168,9 +121,9 @@ impl Runnable for ModelEma {
     }
 }
 
-/// Hands the strategy to `visitor` as one trading on a model (`strategy::Visitor`).
+/// Hands the strategy to `visitor` (`strategy::Visitor`).
 pub fn visit<V: Visitor>(visitor: V) -> V::Output {
-    visitor.model::<ModelEma>()
+    visitor.visit::<ModelEma>()
 }
 
 nautilus_strategy!(ModelEma, {
@@ -380,8 +333,7 @@ mod tests {
             deciding_from: jiff::Timestamp::UNIX_EPOCH,
         };
 
-        let strategy =
-            <ModelEma as ModelStrategy>::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
+        let strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
 
         assert_eq!(
             strategy.external_order_instrument_ids(),
@@ -402,8 +354,7 @@ mod tests {
             models: models.to_path_buf(),
             deciding_from: jiff::Timestamp::UNIX_EPOCH,
         };
-        let mut strategy =
-            <ModelEma as ModelStrategy>::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
+        let mut strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         clock.borrow_mut().advance_time(UnixNanos::from(now), true);
         clock
@@ -515,15 +466,11 @@ mod tests {
         let models = tempfile::tempdir().unwrap();
         let deciding_from =
             jiff::Timestamp::from_nanosecond(i128::from(NOW + 60 * MINUTE)).unwrap();
-        let mode = crate::strategy::Mode::Backtest {
+        let mode = Mode::Backtest {
             models: models.path().to_path_buf(),
             deciding_from,
         };
-        let mut strategy = <ModelEma as crate::strategy::Runnable>::new(
-            ModelEmaConfig::load(CONFIG).unwrap(),
-            mode,
-        )
-        .unwrap();
+        let mut strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         clock.borrow_mut().advance_time(UnixNanos::from(NOW), true);
         clock
@@ -540,7 +487,7 @@ mod tests {
             .unwrap();
         DataActor::on_start(&mut strategy).unwrap();
 
-        let warmup = crate::strategy::Runnable::warmup(&strategy);
+        let warmup = strategy.warmup();
         assert!(warmup.is_warming());
         assert_eq!(
             strategy.external_order_instrument_ids(),
@@ -556,24 +503,18 @@ mod tests {
     #[rstest]
     fn runnable_in_live_mode_constructs_with_model_handle() {
         let models = tempfile::tempdir().unwrap();
-        let mode = crate::strategy::Mode::Live {
+        let mode = Mode::Live {
             models: models.path().to_path_buf(),
             limits: crate::venues::StreamLimits::default(),
         };
 
-        let strategy = <ModelEma as crate::strategy::Runnable>::new(
-            ModelEmaConfig::load(CONFIG).unwrap(),
-            mode,
-        )
-        .unwrap();
+        let strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
 
         assert_eq!(
             strategy.external_order_instrument_ids(),
             Some(vec![InstrumentId::from("AUD/USD.SIM")])
         );
-        crate::strategy::Runnable::warmup(&strategy)
-            .cache_config()
-            .unwrap();
+        strategy.warmup().cache_config().unwrap();
     }
 
     #[rstest]
@@ -581,14 +522,10 @@ mod tests {
         let aud = InstrumentAny::CurrencyPair(audusd_sim());
         let cache = Rc::new(RefCell::new(Cache::default()));
         cache.borrow_mut().add_instrument(aud).unwrap();
-        let mode = crate::strategy::Mode::Dataset {
+        let mode = Mode::Dataset {
             rows: crate::model::handle::SettledRows::default(),
         };
-        let mut strategy = <ModelEma as crate::strategy::Runnable>::new(
-            ModelEmaConfig::load(CONFIG).unwrap(),
-            mode,
-        )
-        .unwrap();
+        let mut strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         clock.borrow_mut().advance_time(UnixNanos::from(NOW), true);
         clock
@@ -605,6 +542,6 @@ mod tests {
             .unwrap();
         DataActor::on_start(&mut strategy).unwrap();
 
-        assert!(!crate::strategy::Runnable::warmup(&strategy).is_warming());
+        assert!(!strategy.warmup().is_warming());
     }
 }

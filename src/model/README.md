@@ -10,7 +10,7 @@ Reference examples (bound by the [examples disclaimer](../strategy/examples/READ
 
 ## Authoring and decisions
 
-A model strategy's `Part` sets `TAKES_MODEL = true`, builds its `FeatureSet` via `ModelPart::features`, and delegates `Part::reads` to `model::reads`. Implement `ModelStrategy` (`blueprint` builds the validated config blueprint; `with_blueprint` creates `ModelHandle::new(&blueprint, &mode)` per mode) and export `visit` with `visitor.model::<S>()`.
+A model strategy's `Part` sets `TAKES_MODEL = true`, builds its `FeatureSet` via `Part::features`, and delegates `Part::reads` to `model::reads`. Implement `strategy::Runnable` (`Runnable::new` creates `ModelHandle::from_config(&config, &mode)`, which derives `StandardConfig::blueprint`) and export `visit` with `visitor.visit::<S>()`.
 
 `ModelHandle` makes decisions but never submits orders directly. The strategy forwards order and time events to the handle (routing time events to `orders::on_time_event` first) and calls `orders::arm_open_trades` on start.
 
