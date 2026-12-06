@@ -459,6 +459,7 @@ impl DataClient for LseDataClient {
     // Begins shutting down the tasks, which `disconnect` or the next `connect` finishes
     fn stop(&mut self) -> anyhow::Result<()> {
         log::debug!("Stopping {}", self.client_id);
+        self.connected = false;
         self.tasks.begin_shutdown();
         self.streams.begin_shutdown();
         Ok(())
@@ -472,9 +473,12 @@ impl DataClient for LseDataClient {
         self.stop()
     }
 
-    /// Returns whether the client is connected and its tasks are not shut down.
+    /// Returns whether the client is connected and its tasks and streams are ready.
     fn is_connected(&self) -> bool {
-        self.connected && self.tasks.is_open()
+        self.connected
+            && self.tasks.is_open()
+            && !self.data_sender.is_closed()
+            && self.streams.is_ready()
     }
 
     fn is_disconnected(&self) -> bool {
@@ -495,8 +499,32 @@ impl DataClient for LseDataClient {
         if self.is_connected() {
             return Ok(());
         }
+        anyhow::ensure!(
+            !self.data_sender.is_closed(),
+            "{} data event receiver is closed",
+            self.client_id
+        );
 
-        if !self.tasks.is_open() {
+        if self.connected && self.tasks.is_open() && self.streams.is_recovering() {
+            if let Err(e) = self
+                .streams
+                .wait_until_ready(crate::websocket::client::AUTH_TIMEOUT)
+                .await
+            {
+                log::error!("{} not connected: {e:#}", self.client_id);
+                return Err(e);
+            }
+
+            if !self.is_connected() {
+                let e = anyhow::anyhow!("{} lost readiness while recovering", self.client_id);
+                log::error!("{} not connected: {e:#}", self.client_id);
+                return Err(e);
+            }
+            return Ok(());
+        }
+        self.connected = false;
+
+        if !self.tasks.is_open() || self.streams.has_resources() {
             self.teardown().await?;
             self.tasks.start_generation().map_err(|e| {
                 anyhow::anyhow!("reopening the {} request tasks: {e}", self.client_id)
@@ -504,6 +532,18 @@ impl DataClient for LseDataClient {
         }
 
         if let Err(e) = self.streams.open().await {
+            log::error!("{} not connected: {e:#}", self.client_id);
+            return Err(e);
+        }
+
+        if !self.tasks.is_open() || self.data_sender.is_closed() || !self.streams.is_ready() {
+            if let Err(cleanup) = self.teardown().await {
+                log::warn!(
+                    "{} cleanup after failed connect: {cleanup:#}",
+                    self.client_id
+                );
+            }
+            let e = anyhow::anyhow!("{} lost readiness during connect", self.client_id);
             log::error!("{} not connected: {e:#}", self.client_id);
             return Err(e);
         }

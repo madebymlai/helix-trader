@@ -23,18 +23,23 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
 };
 
 use ahash::AHashSet;
 use anyhow::Context;
-use nautilus_common::live::dst::time::{self, Duration};
+use nautilus_common::live::dst::time::{self, Duration, Instant};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::task::TaskSlot;
 use nautilus_network::{
     Message, RECONNECTED,
+    mode::ConnectionMode,
     websocket::{
-        CloseHandler, EpochMessageHandler, SubscriptionState, WebSocketClient, WebSocketConfig,
+        AuthTracker, CloseHandler, EpochMessageHandler, SubscriptionState, WebSocketClient,
+        WebSocketConfig, auth::AuthState,
     },
 };
 
@@ -45,7 +50,7 @@ use super::{
 };
 use crate::common::{consts::LseSocket, credential::LseCredential};
 
-const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
 // As often as LSE's Python client sends it, which keeps every socket open ("The Python client")
 const KEEPALIVE_SECS: u64 = 25;
@@ -97,6 +102,10 @@ pub struct LseWebSocketClient {
     cmd_tx: tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
     // `disconnect` joins it
     handler: TaskSlot<()>,
+    connection_mode: Arc<AtomicU8>,
+    connection_epoch: Arc<AtomicU64>,
+    ready_epoch: Arc<AtomicU64>,
+    auth: AuthTracker,
     // In capitals: LSE matches symbols in any case
     listed: AHashSet<String>,
     max_subscriptions: Option<usize>,
@@ -166,6 +175,11 @@ impl LseWebSocketClient {
             .connect()
             .await
             .with_context(|| format!("connecting to LSE's {name}"))?;
+        let connection_mode = client.connection_mode_atomic();
+        let connection_epoch = client.connection_epoch_atomic();
+        let ready_epoch = Arc::new(AtomicU64::new(u64::MAX));
+        let auth = AuthTracker::new();
+        client.set_auth_tracker(auth.clone(), false);
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         cmd_tx
             .send(HandlerCommand::SetClient(client))
@@ -180,6 +194,8 @@ impl LseWebSocketClient {
             raw_rx,
             out,
             authenticating: Some(authenticated_tx),
+            auth: auth.clone(),
+            ready_epoch: Arc::clone(&ready_epoch),
             subscriptions: SubscriptionState::new(TOPIC_DELIMITER),
             epoch: 0,
             authenticated: false,
@@ -194,11 +210,21 @@ impl LseWebSocketClient {
             socket,
             cmd_tx,
             handler: task,
+            connection_mode,
+            connection_epoch,
+            ready_epoch,
+            auth,
             listed: AHashSet::new(),
             max_subscriptions: None,
         };
+        let deadline = Instant::now() + AUTH_TIMEOUT;
         let refused = match time::timeout(AUTH_TIMEOUT, authenticated_rx).await {
             Ok(Ok(Ok(authenticated))) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Err(e) = connected.wait_until_active(remaining).await {
+                    connected.disconnect().await;
+                    return Err(e.context(format!("LSE's {name} lost readiness during connect")));
+                }
                 connected.listed = authenticated
                     .symbols
                     .into_iter()
@@ -213,6 +239,62 @@ impl LseWebSocketClient {
         };
         connected.disconnect().await;
         anyhow::bail!(refused)
+    }
+
+    fn is_handler_alive(&self) -> bool {
+        !self.cmd_tx.is_closed() && self.handler.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    /// Returns whether the handler is running, the transport is active, and the current connection
+    /// epoch is authenticated.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.is_handler_alive()
+            && ConnectionMode::from_atomic(&self.connection_mode).is_active()
+            && self.auth.is_authenticated()
+            && self.ready_epoch.load(Ordering::Acquire)
+                == self.connection_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns whether the socket is live and recovering (reconnecting or authenticating again).
+    #[must_use]
+    pub fn is_recovering(&self) -> bool {
+        if !self.is_handler_alive() || self.is_active() {
+            return false;
+        }
+        let mode = ConnectionMode::from_atomic(&self.connection_mode);
+        !mode.is_disconnect() && !mode.is_closed() && self.auth.auth_state() != AuthState::Failed
+    }
+
+    /// Waits for a recovering socket to become active and authenticated within `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the socket stops recovering (fails or closes) or does not become active
+    /// within `timeout`.
+    pub async fn wait_until_active(&self, timeout: Duration) -> anyhow::Result<()> {
+        let name = self.socket.name();
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            if self.is_active() {
+                return Ok(());
+            }
+
+            if !self.is_recovering() {
+                anyhow::bail!("LSE's {name} stopped while recovering");
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("LSE's {name} did not recover within {timeout:?}");
+            }
+
+            if self.auth.is_authenticated() {
+                time::sleep(remaining.min(Duration::from_millis(10))).await;
+            } else {
+                let _ = self.auth.wait_for_authenticated(remaining).await;
+            }
+        }
     }
 
     /// Returns whether the socket lists `symbol` to the key, in any case. LSE accepts a
@@ -361,6 +443,8 @@ struct LseWsHandler {
     raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
     out: tokio::sync::mpsc::UnboundedSender<LseWsMessage>,
     authenticating: Option<tokio::sync::oneshot::Sender<Result<LseWsAuthenticated, LseWsRefusal>>>,
+    auth: AuthTracker,
+    ready_epoch: Arc<AtomicU64>,
     subscriptions: SubscriptionState,
     // The connection the handler speaks on: 0, then each replacement's
     epoch: u64,
@@ -412,6 +496,8 @@ impl LseWsHandler {
         if let Some(client) = self.client.take() {
             client.disconnect().await;
         }
+        self.auth
+            .fail(format!("LSE's {} closed", self.socket.name()));
     }
 
     async fn receive(&mut self, epoch: u64, message: Message) {
@@ -477,6 +563,9 @@ impl LseWsHandler {
 
     async fn authenticated(&mut self, authenticated: LseWsAuthenticated) {
         self.authenticated = true;
+        self.ready_epoch.store(self.epoch, Ordering::Release);
+        self.auth.succeed();
+
         if let Some(waiting) = self.authenticating.take() {
             let _ = waiting.send(Ok(authenticated));
         }
@@ -499,6 +588,7 @@ impl LseWsHandler {
         if !self.authenticated {
             match self.authenticating.take() {
                 Some(waiting) => {
+                    self.auth.fail(refusal.to_string());
                     let _ = waiting.send(Err(refusal));
                 }
                 None => log::error!("LSE's {name} refused the key: {refusal}"),
@@ -536,6 +626,7 @@ impl LseWsHandler {
         );
         self.epoch = epoch;
         self.authenticated = false;
+        self.auth.invalidate();
         self.unanswered.clear();
 
         if matches!(self.gap, Gap::Closed) {

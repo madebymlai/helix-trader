@@ -934,7 +934,7 @@ const GOLD_SPOT_MINUTE_BARS: &str = "XAU/USD-COMMODITIES.LSEDGE-1-MINUTE-LAST-EX
 async fn the_factory_creates_the_client_named_lse_on_no_venue() {
     let lse = MockLse::start(vec![]);
 
-    let (client, _) = connected(&lse, true).await;
+    let (client, _events) = connected(&lse, true).await;
 
     assert_eq!(client.client_id(), ClientId::from("LSE"));
     assert_eq!(client.venue(), None);
@@ -3406,4 +3406,215 @@ async fn lse_s_refusal_of_a_key_of_no_nasdaq_plan_is_the_request_s_failure_namin
     for part in ["403", "plan-required", "required plan: Nasdaq Lite"] {
         assert!(reason.contains(part), "{part}: {reason}");
     }
+}
+
+#[tokio::test]
+async fn connect_rolls_back_if_a_socket_closes_terminally_before_connect_returns() {
+    use std::sync::Arc;
+
+    let data = Arc::new(MockLseSocket::start(|connection, frame| {
+        if connection == 0 && frame["action"].as_str() == Some("auth") {
+            let mut actions = socket_answer(WS_AUTHENTICATED_DATA, WS_TICKS_DATA, frame);
+            actions.push(SocketAction::Hold);
+            actions.push(SocketAction::Send(
+                r#"{"type":"error","code":"CONNECTION_REPLACED","message":"replaced"}"#.to_owned(),
+            ));
+            actions.push(SocketAction::Close(1008, "connection replaced".to_owned()));
+            return actions;
+        }
+        socket_answer(WS_AUTHENTICATED_DATA, WS_TICKS_DATA, frame)
+    }));
+    let data_peer = Arc::clone(&data);
+    let london = MockLseSocket::start(move |connection, frame| {
+        if connection == 0 && frame["action"].as_str() == Some("auth") {
+            data_peer.release();
+            data_peer.wait_closed(1);
+        }
+        socket_answer(WS_AUTHENTICATED_LONDON, WS_TICKS_LONDON, frame)
+    });
+    let config = LseDataClientConfig::builder()
+        .api_key(SecretString::from(API_KEY))
+        .base_url_ws_data(data.url().to_string())
+        .base_url_ws_london(london.url().to_string())
+        .stream_ids(vec![
+            InstrumentId::from(GOLD_FUTURES),
+            InstrumentId::from("VOD-UK_STOCKS.LSEDGE"),
+        ])
+        .build();
+    let (mut client, connected, _events) = connecting(&config, vec![gold_futures()]).await;
+
+    assert!(
+        connected.is_err(),
+        "connect succeeded after data-ws closed terminally before london-ws finished"
+    );
+    assert!(client.is_disconnected());
+    assert!(
+        london.received().iter().any(|(c, _)| *c == 0),
+        "london-ws was never opened during attempt 1"
+    );
+    london.wait_closed(1);
+
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    assert!(london.received().iter().any(|(c, _)| *c == 1));
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_rolls_back_when_data_receiver_closes_during_connect() {
+    use std::sync::Mutex;
+
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(Some(release_rx));
+    let data =
+        MockLseSocket::start(|_, frame| socket_answer(WS_AUTHENTICATED_DATA, WS_TICKS_DATA, frame));
+    let london = MockLseSocket::start(move |connection, frame| {
+        if connection == 0
+            && frame["action"].as_str() == Some("auth")
+            && let Some(rx) = release_rx.lock().unwrap().take()
+        {
+            let _ = rx.recv();
+        }
+        socket_answer(WS_AUTHENTICATED_LONDON, WS_TICKS_LONDON, frame)
+    });
+    let config = LseDataClientConfig::builder()
+        .api_key(SecretString::from(API_KEY))
+        .base_url_ws_data(data.url().to_string())
+        .base_url_ws_london(london.url().to_string())
+        .stream_ids(vec![
+            InstrumentId::from(GOLD_FUTURES),
+            InstrumentId::from("VOD-UK_STOCKS.LSEDGE"),
+        ])
+        .build();
+    let events = events();
+    let factory = LseDataClientFactory::new();
+    let mut client = factory
+        .create(
+            factory.name(),
+            &config,
+            cache_of(vec![gold_futures()]),
+            node_clock(),
+        )
+        .unwrap();
+
+    let result = {
+        let connect = client.connect();
+        tokio::pin!(connect);
+        tokio::select! {
+            res = &mut connect => panic!("connect finished before london-ws auth was released: {res:?}"),
+            _ = london.wait_until(|r| r.iter().any(|(c, f)| *c == 0 && f["action"] == "auth")) => {}
+        }
+        // Synchronously close the event receiver while connect is parked on london-ws
+        drop(events);
+        release_tx.send(()).unwrap();
+        connect.await
+    };
+
+    assert!(
+        result.is_err(),
+        "connect succeeded after data event receiver closed"
+    );
+    assert!(client.is_disconnected());
+    data.wait_closed(1);
+    london.wait_closed(1);
+}
+
+#[tokio::test]
+async fn repeated_connect_waits_for_recovering_socket_then_retry_succeeds() {
+    use std::{future::Future, sync::Mutex};
+
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(Some(release_rx));
+    let socket = MockLseSocket::start(move |connection, frame| {
+        if connection == 0 && frame["action"].as_str() == Some("subscribe") {
+            return vec![SocketAction::Close(1012, "restart".to_owned())];
+        }
+
+        if connection == 1
+            && frame["action"].as_str() == Some("auth")
+            && let Some(rx) = release_rx.lock().unwrap().take()
+        {
+            let _ = rx.recv();
+        }
+        data_ws_answer(frame)
+    });
+    let (mut client, connected, _events) = streaming(&socket, &[GOLD_FUTURES], true).await;
+    connected.unwrap();
+    assert!(client.is_connected());
+
+    client.subscribe_quotes(quotes_of(&[GOLD_FUTURES])).unwrap();
+    socket
+        .wait_until(|received| {
+            received
+                .iter()
+                .any(|(c, frame)| *c == 1 && frame["action"].as_str() == Some("auth"))
+        })
+        .await;
+
+    assert!(
+        client.is_disconnected(),
+        "LSE client reported connected while socket was recovering"
+    );
+
+    tokio::time::pause();
+    let timed_out = client.connect().await;
+    tokio::time::resume();
+    assert!(
+        timed_out.is_err(),
+        "repeated connect succeeded while socket was still recovering"
+    );
+    assert!(client.is_disconnected());
+
+    {
+        let retry = client.connect();
+        tokio::pin!(retry);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            retry.as_mut().poll(&mut cx).is_pending(),
+            "retry did not wait on recovering socket"
+        );
+        release_tx.send(()).unwrap();
+        retry.await.unwrap();
+    }
+    assert!(client.is_connected());
+    assert!(
+        socket.received().iter().all(|(c, _)| *c <= 1),
+        "retry tore down recovering socket instead of waiting on connection 1"
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_rebuilds_after_terminal_socket_close() {
+    let socket = MockLseSocket::start(|connection, frame| {
+        if connection == 0 && frame["action"].as_str() == Some("subscribe") {
+            return vec![
+                SocketAction::Send(
+                    r#"{"type":"error","code":"KEY_REVOKED","message":"revoked"}"#.to_owned(),
+                ),
+                SocketAction::Close(1008, "revoked".to_owned()),
+            ];
+        }
+        data_ws_answer(frame)
+    });
+    let (mut client, connected, _events) = streaming(&socket, &[GOLD_FUTURES], true).await;
+    connected.unwrap();
+
+    client.subscribe_quotes(quotes_of(&[GOLD_FUTURES])).unwrap();
+    wait_until_async(
+        || {
+            let disconnected = client.is_disconnected();
+            async move { disconnected }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    assert!(
+        socket.received().iter().any(|(c, _)| *c == 1),
+        "retry did not reopen socket after terminal close"
+    );
+    client.disconnect().await.unwrap();
 }

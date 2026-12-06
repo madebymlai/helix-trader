@@ -49,20 +49,28 @@
 
 mod handler;
 
-use std::{fmt::Debug, sync::Arc, time::Duration};
+use std::{
+    fmt::Debug,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::Context;
-use nautilus_common::live::dst::time;
+use nautilus_common::live::dst::time::{self, Instant};
 use nautilus_live::{
     SocketControl,
     task::{TaskJoinOutcome, TaskSlot, finish_task},
 };
 use nautilus_network::{
     Message,
+    mode::ConnectionMode,
     ratelimiter::{RateLimiter, clock::MonotonicClock, quota::Quota},
     websocket::{
         AuthTracker, EpochMessageHandler, SubscriptionState, WebSocketClient, WebSocketConfig,
-        split_topic,
+        auth::AuthState, split_topic,
     },
 };
 use ustr::Ustr;
@@ -86,7 +94,7 @@ pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 /// session until requests time out.
 const DEAD_PEER_TIMEOUT_SECS: u64 = 90;
 
-const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -159,6 +167,9 @@ pub(crate) type TradeSent = tokio::sync::oneshot::Receiver<Result<(), CTraderErr
 pub(super) struct CTraderWebSocketClient {
     cmd_tx: tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
     handler: TaskSlot<()>,
+    connection_mode: Arc<AtomicU8>,
+    connection_epoch: Arc<AtomicU64>,
+    ready_epoch: Arc<AtomicU64>,
     subscriptions: SubscriptionState,
     auth: AuthTracker,
     historical: RateLimiter<Ustr, MonotonicClock>,
@@ -221,6 +232,9 @@ impl CTraderWebSocketClient {
             .await
             .with_context(|| format!("connecting to cTrader at {url}"))?;
         let reconnect = client.reconnect_handle();
+        let connection_mode = client.connection_mode_atomic();
+        let connection_epoch = client.connection_epoch_atomic();
+        let ready_epoch = Arc::new(AtomicU64::new(u64::MAX));
 
         // The transport invalidates the authentication when the connection drops and fails it once
         // closed, while its reconnect buffer waits for it, and the handler's frames, which are
@@ -239,6 +253,7 @@ impl CTraderWebSocketClient {
             credential,
             tokens,
             auth.clone(),
+            Arc::clone(&ready_epoch),
             subscriptions.clone(),
             cmd_rx,
             raw_rx,
@@ -255,20 +270,88 @@ impl CTraderWebSocketClient {
         let connected = Self {
             cmd_tx,
             handler: handler_task,
+            connection_mode,
+            connection_epoch,
+            ready_epoch,
             subscriptions,
             auth: auth.clone(),
             historical,
             socket,
         };
 
+        let deadline = Instant::now() + AUTH_TIMEOUT;
+
         match auth
             .wait_for_result::<String>(AUTH_TIMEOUT, authenticated)
             .await
         {
-            Ok(()) => Ok((connected, spot_rx)),
+            Ok(()) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Err(e) = connected.wait_until_ready(remaining).await {
+                    connected.disconnect().await;
+                    return Err(e.context("cTrader session lost readiness during connect"));
+                }
+                Ok((connected, spot_rx))
+            }
             Err(reason) => {
                 connected.disconnect().await;
                 anyhow::bail!("authenticating on cTrader: {reason}")
+            }
+        }
+    }
+
+    fn is_handler_alive(&self) -> bool {
+        !self.cmd_tx.is_closed() && self.handler.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    /// Returns whether the handler is running, the transport is active, and the current connection
+    /// epoch is authenticated.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.is_handler_alive()
+            && ConnectionMode::from_atomic(&self.connection_mode).is_active()
+            && self.auth.is_authenticated()
+            && self.ready_epoch.load(Ordering::Acquire)
+                == self.connection_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns whether the session is live and recovering (reconnecting, renewing its token, or
+    /// authenticating again).
+    pub(crate) fn is_recovering(&self) -> bool {
+        if !self.is_handler_alive() || self.is_ready() {
+            return false;
+        }
+        let mode = ConnectionMode::from_atomic(&self.connection_mode);
+        !mode.is_disconnect() && !mode.is_closed() && self.auth.auth_state() != AuthState::Failed
+    }
+
+    /// Waits for a recovering session to become ready within `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session stops recovering (fails or closes) or does not become ready
+    /// within `timeout`.
+    pub(crate) async fn wait_until_ready(&self, timeout: Duration) -> anyhow::Result<()> {
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            if self.is_ready() {
+                return Ok(());
+            }
+
+            if !self.is_recovering() {
+                anyhow::bail!("cTrader session stopped while recovering");
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("cTrader session did not recover within {timeout:?}");
+            }
+
+            if self.auth.is_authenticated() {
+                // Transport transitioned to reconnect or a newer epoch before the handler
+                // invalidated auth; recheck briefly.
+                time::sleep(remaining.min(Duration::from_millis(10))).await;
+            } else {
+                let _ = self.auth.wait_for_authenticated(remaining).await;
             }
         }
     }

@@ -41,7 +41,13 @@
 //! the frame was sent. The outcome comes as trade events (`TradeEvents`). A trade request still
 //! waiting when the session fails or the connection closes was never sent, and says so.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use jiff::Timestamp;
 use nautilus_common::live::dst::time::{self, Duration, Instant, MissedTickBehavior};
@@ -183,6 +189,8 @@ pub(super) struct CTraderWsHandler {
     /// Also invalidated on a new account auth on the same connection, so historical requests take
     /// no slots meanwhile.
     auth: AuthTracker,
+    /// The transport connection epoch that last completed authentication (`u64::MAX` until ready).
+    ready_epoch: Arc<AtomicU64>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
     spot_tx: tokio::sync::mpsc::UnboundedSender<ProtoOaSpotEvent>,
@@ -204,10 +212,12 @@ pub(super) struct CTraderWsHandler {
 }
 
 impl CTraderWsHandler {
+    #[expect(clippy::too_many_arguments, reason = "handler dependencies")]
     pub(super) fn new(
         credential: CTraderCredential,
         tokens: TokenPair,
         auth: AuthTracker,
+        ready_epoch: Arc<AtomicU64>,
         subscriptions: SubscriptionState,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
         raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
@@ -223,6 +233,7 @@ impl CTraderWsHandler {
             renewed: false,
             wake: None,
             auth,
+            ready_epoch,
             cmd_rx,
             raw_rx,
             spot_tx,
@@ -324,6 +335,7 @@ impl CTraderWsHandler {
             // Fails the authentication, which the transport tracks
             client.disconnect().await;
         }
+        self.auth.fail("cTrader session closed");
         self.fail_pending(&CTraderError::ConnectionLost);
         for queued in self.queued.drain(..) {
             queued.awaiting.fail(CTraderError::ConnectionLost);
@@ -581,6 +593,7 @@ impl CTraderWsHandler {
                 .max(jiff::SignedDuration::ZERO);
             Instant::now() + wait.unsigned_abs()
         });
+        self.ready_epoch.store(self.connection, Ordering::Release);
         self.auth.succeed();
 
         // All subscriptions on a new connection, or those changed meanwhile after a new account

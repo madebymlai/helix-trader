@@ -322,6 +322,7 @@ pub struct MockExchangeStream {
     keys: Arc<Mutex<Vec<Option<String>>>>,
     released: Released,
     open_beside: OpenBeside,
+    closed: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl MockExchangeStream {
@@ -364,12 +365,17 @@ impl MockExchangeStream {
         let released: Released = Arc::default();
         let open: Open = Arc::default();
         let open_beside: OpenBeside = Arc::default();
+        let closed_count: Arc<(Mutex<usize>, Condvar)> = Arc::default();
         let (log, key_log, release) = (
             Arc::clone(&received),
             Arc::clone(&keys),
             Arc::clone(&released),
         );
-        let (open_log, beside_log) = (Arc::clone(&open), Arc::clone(&open_beside));
+        let (open_log, beside_log, closed_log) = (
+            Arc::clone(&open),
+            Arc::clone(&open_beside),
+            Arc::clone(&closed_count),
+        );
         let script = Arc::new(Mutex::new(script));
 
         std::thread::spawn(move || {
@@ -383,7 +389,11 @@ impl MockExchangeStream {
                     Arc::clone(&script),
                     Arc::clone(&release),
                 );
-                let (open, beside) = (Arc::clone(&open_log), Arc::clone(&beside_log));
+                let (open, beside, closed_log) = (
+                    Arc::clone(&open_log),
+                    Arc::clone(&beside_log),
+                    Arc::clone(&closed_log),
+                );
                 let accepted =
                     tungstenite::accept_hdr(stream, |request: &Request, response: Response| {
                         let key = request
@@ -412,10 +422,14 @@ impl MockExchangeStream {
                 std::thread::spawn(move || {
                     let closed = || {
                         let (connections, signal) = &*open;
-                        connections
-                            .lock()
-                            .expect("not poisoned")
-                            .retain(|(of, _)| *of != this);
+                        let mut connections = connections.lock().expect("not poisoned");
+                        let before = connections.len();
+                        connections.retain(|(of, _)| *of != this);
+                        if connections.len() < before {
+                            let (count, closed_signal) = &*closed_log;
+                            *count.lock().expect("not poisoned") += 1;
+                            closed_signal.notify_all();
+                        }
                         signal.notify_all();
                     };
                     let mut answered = false;
@@ -510,7 +524,26 @@ impl MockExchangeStream {
             keys,
             released,
             open_beside,
+            closed: closed_count,
         }
+    }
+
+    /// Blocks up to 10 s until at least `count` peer connections have closed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fewer than `count` connections close within 10 s.
+    pub fn wait_closed(&self, count: usize) {
+        let (closed, signal) = &*self.closed;
+        let guard = closed.lock().expect("not poisoned");
+        let (guard, _) = signal
+            .wait_timeout_while(guard, Duration::from_secs(10), |n| *n < count)
+            .expect("not poisoned");
+        assert!(
+            *guard >= count,
+            "expected at least {count} closed connections, saw {}",
+            *guard
+        );
     }
 
     /// Returns each connection's first subscription, by the connection, with the other

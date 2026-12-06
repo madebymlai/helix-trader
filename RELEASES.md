@@ -24,6 +24,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed `ctrader` and `lse` clients to verify live session readiness on `connect`, roll back partial starts and wait for recovering sessions
 - Fixed dataset replays (`Mode::Dataset`) to suppress target brackets before `deciding_from` via `Warmup::backtest`
 - Fixed backtests to warm up over `[start - warmup, end]`, suppress warmup decisions via `Warmup::backtest` and report returns from `--start`
 - Fixed live warmup on futures roots to request historical contract slices and deliver rolls in `ts_init` order across `[now - warmup, now]`
