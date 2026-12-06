@@ -16,11 +16,13 @@
 use helix_trader::{
     backtest::Backtest,
     model::{
-        ModelStrategy,
         handle::{Mode, SettledRows},
         targets::TargetRow,
     },
-    strategy::model_ema::{ModelEma, ModelEmaConfig},
+    strategy::{
+        Runnable,
+        model_ema::{ModelEma, ModelEmaConfig},
+    },
 };
 use jiff::{SignedDuration, Timestamp};
 use nautilus_model::{

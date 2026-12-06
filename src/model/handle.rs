@@ -134,6 +134,7 @@ use crate::{
     option_series::{Rotation, Rotator},
     rolls::{self, Roller},
     strategy::{
+        Part, StandardConfig,
         orders::{self, Trade},
         requirements::{CustomSeries, TickSeries},
         risk::R,
@@ -393,6 +394,26 @@ impl ModelHandle {
             bar_types,
             limits,
         }))
+    }
+
+    /// Builds the handle for the model of `config`, in `mode`.
+    ///
+    /// Derives the blueprint from `config` (`StandardConfig::blueprint`) and delegates to `new`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `config` has no model (`Part::TAKES_MODEL` is false).
+    /// - `StandardConfig::blueprint` fails.
+    /// - `new` fails.
+    pub fn from_config<P: Part>(
+        config: &StandardConfig<P>,
+        mode: &Mode,
+    ) -> anyhow::Result<Rc<Self>> {
+        let blueprint = config.blueprint()?.ok_or_else(|| {
+            anyhow::anyhow!("the config has no model (`Part::TAKES_MODEL` is false)")
+        })?;
+        Self::new(&blueprint, mode)
     }
 
     /// Starts the handle on `strategy`, from `on_start`.
@@ -4005,5 +4026,128 @@ mod tests {
             "{:?}",
             options.subscribed()
         );
+    }
+
+    #[rstest]
+    #[case::backtest(true)]
+    #[case::dataset(false)]
+    fn from_config_builds_a_handle_for_a_model_config(#[case] backtest: bool) {
+        use nautilus_common::config::{ConfigError, ConfigResult};
+        use serde::Deserialize;
+
+        use crate::{
+            model::reads,
+            strategy::{Part, StandardConfig},
+        };
+
+        #[derive(Debug, Clone, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Modeled {}
+
+        impl Part for Modeled {
+            const INSTRUMENTS: usize = 1;
+            const TAKES_MODEL: bool = true;
+
+            fn default_base() -> StrategyConfig {
+                StrategyConfig {
+                    strategy_id: Some(StrategyId::from("FROM_CONFIG-001")),
+                    ..Default::default()
+                }
+            }
+
+            fn features(config: &StandardConfig<Self>) -> ConfigResult<Option<Rc<FeatureSet>>> {
+                let features = last_mid(config.trade.instruments[0].instrument_id)
+                    .build()
+                    .map_err(|e| ConfigError::invalid_value("features", format!("{e:#}")))?;
+                Ok(Some(features))
+            }
+
+            fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
+                reads(config)
+            }
+        }
+
+        let toml = r#"
+            [data]
+            series = [{ data = "quotes", instrument_id = "XAUUSD.ICMARKETS" }]
+            warmup = "1h"
+
+            [trade]
+            instruments = [{ instrument_id = "XAUUSD.ICMARKETS" }]
+            risk = "0.5%"
+
+            [model]
+            dataset = { commission = { rate = "0.00003" }, balance = "10000000 USD" }
+            decision = { every = "1h" }
+            target = { limit = "30m", atr = { period = 1 } }
+            retrain = "24h"
+
+            [model.primary]
+            window = "48h"
+            label = { net_r = { margin = { long = "0.5R", short = "0.5R" } } }
+            min_horizons = 30
+            learner = { kind = "baseline" }
+        "#;
+        let config = StandardConfig::<Modeled>::load(toml).unwrap();
+        let models = tempfile::tempdir().unwrap();
+        let mode = if backtest {
+            Mode::Backtest {
+                models: models.path().to_path_buf(),
+                deciding_from: Timestamp::UNIX_EPOCH,
+            }
+        } else {
+            Mode::Dataset {
+                rows: SettledRows::default(),
+            }
+        };
+
+        let handle = ModelHandle::from_config(&config, &mode).unwrap();
+
+        assert_eq!(handle.strategy_id, StrategyId::from("FROM_CONFIG-001"));
+        assert_eq!(handle.traded, InstrumentId::from("XAUUSD.ICMARKETS"));
+    }
+
+    #[rstest]
+    fn from_config_refuses_a_config_with_no_model() {
+        use nautilus_common::config::ConfigResult;
+        use serde::Deserialize;
+
+        use crate::strategy::{Part, StandardConfig};
+
+        #[derive(Debug, Clone, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Plain {}
+
+        impl Part for Plain {
+            const INSTRUMENTS: usize = 1;
+
+            fn default_base() -> StrategyConfig {
+                StrategyConfig {
+                    strategy_id: Some(StrategyId::from("PLAIN_HANDLE-001")),
+                    ..Default::default()
+                }
+            }
+
+            fn reads(config: &StandardConfig<Self>) -> ConfigResult<Vec<Series>> {
+                Ok(config.data.series.clone())
+            }
+        }
+
+        let toml = r#"
+            [data]
+            series = [{ data = "quotes", instrument_id = "XAUUSD.ICMARKETS" }]
+            warmup = "1h"
+
+            [trade]
+            instruments = [{ instrument_id = "XAUUSD.ICMARKETS" }]
+            risk = "0.5%"
+        "#;
+        let config = StandardConfig::<Plain>::load(toml).unwrap();
+        let mode = Mode::Dataset {
+            rows: SettledRows::default(),
+        };
+
+        let err = ModelHandle::from_config(&config, &mode).unwrap_err();
+        assert!(err.to_string().contains("no model"), "{err}");
     }
 }

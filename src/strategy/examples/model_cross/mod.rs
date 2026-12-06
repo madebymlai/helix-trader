@@ -21,12 +21,14 @@
 //!
 //! A `[model.meta]` table adds a meta model, which takes or leaves each trade (`model::meta`).
 //!
-//! In a dataset run (`Mode::Dataset`, see `model::ModelStrategy`) the strategy places no trade of
+//! In a dataset run (`Mode::Dataset`, see `strategy::Runnable`) the strategy places no trade of
 //! its own. The handle opens the target of each decision through the same module and is handed
 //! the order and position events.
 
 mod cross;
 mod features;
+
+use std::rc::Rc;
 
 use nautilus_common::{
     actor::DataActor,
@@ -42,19 +44,12 @@ use nautilus_trading::{
     strategy::{StrategyConfig, StrategyCore},
 };
 use serde::Deserialize;
-use std::rc::Rc;
 
 use crate::{
-    model::{
-        self, ModelPart, ModelStrategy,
-        blueprint::ModelBlueprint,
-        decide,
-        features::FeatureSet,
-        handle::{Mode, ModelHandle},
-    },
+    model::{self, decide, features::FeatureSet, handle::ModelHandle},
     strategy::{
-        Declaration, Part, Series, StandardConfig, Visitor, conversions::Rates, orders,
-        risk::Stake, warmup::Warmup,
+        Declaration, Mode, Part, Runnable, Series, StandardConfig, Visitor, conversions::Rates,
+        orders, risk::Stake, warmup::Warmup,
     },
 };
 
@@ -90,22 +85,21 @@ impl Part for ModelCrossParams {
         }
     }
 
-    /// Returns what the features, the event filter and the target's ATR read (`model::reads`).
-    fn reads(config: &ModelCrossConfig) -> ConfigResult<Vec<Series>> {
-        model::reads(config)
-    }
-}
-
-impl ModelPart for ModelCrossParams {
     /// Builds the averages of each bars series and the cross, warmed over the warmup.
     ///
     /// # Errors
     ///
     /// Returns an error if `data.series` lists no bars series, or not exactly one of the traded
     /// instrument. The error is reported under that field.
-    fn features(config: &ModelCrossConfig) -> ConfigResult<Rc<FeatureSet>> {
+    fn features(config: &ModelCrossConfig) -> ConfigResult<Option<Rc<FeatureSet>>> {
         features::features(config)
+            .map(Some)
             .map_err(|e| ConfigError::invalid_value("data.series", format!("{e:#}")))
+    }
+
+    /// Returns what the features, the event filter and the target's ATR read (`model::reads`).
+    fn reads(config: &ModelCrossConfig) -> ConfigResult<Vec<Series>> {
+        model::reads(config)
     }
 }
 
@@ -117,23 +111,11 @@ pub struct ModelCross {
     rates: Rates,
 }
 
-impl ModelStrategy for ModelCross {
+impl Runnable for ModelCross {
     type Params = ModelCrossParams;
 
-    /// Creates the strategy, which decides on the model of `blueprint`.
-    ///
-    /// Live, it requests its warmup at start.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `ModelHandle::new` fails, or if Nautilus refuses the base
-    /// (`StrategyCore::new_checked`).
-    fn with_blueprint(
-        config: ModelCrossConfig,
-        blueprint: ModelBlueprint,
-        mode: Mode,
-    ) -> anyhow::Result<Self> {
-        let model = ModelHandle::new(&blueprint, &mode)?;
+    fn new(config: ModelCrossConfig, mode: Mode) -> anyhow::Result<Self> {
+        let model = ModelHandle::from_config(&config, &mode)?;
         Ok(Self {
             core: StrategyCore::new_checked(config.base.clone())?,
             model,
@@ -142,15 +124,14 @@ impl ModelStrategy for ModelCross {
         })
     }
 
-    /// Returns the warmup of the model handle.
     fn warmup(&self) -> Rc<Warmup> {
         self.model.warmup()
     }
 }
 
-/// Hands the strategy to `visitor` as one trading on a model (`strategy::Visitor`).
+/// Hands the strategy to `visitor` (`strategy::Visitor`).
 pub fn visit<V: Visitor>(visitor: V) -> V::Output {
-    visitor.model::<ModelCross>()
+    visitor.visit::<ModelCross>()
 }
 
 nautilus_strategy!(ModelCross, {
@@ -207,9 +188,11 @@ impl DataActor for ModelCross {
 
 #[cfg(all(test, feature = "strategy-tests"))]
 mod tests {
+    use nautilus_trading::strategy::Strategy;
     use rstest::rstest;
 
     use super::*;
+    use crate::{model::handle::SettledRows, venues::StreamLimits};
 
     #[rstest]
     fn the_example_config_loads() {
@@ -225,5 +208,42 @@ mod tests {
         assert_eq!(base.strategy_id, Some(StrategyId::from("MODEL_CROSS-001")));
         assert_eq!(base.order_id_tag, None);
         assert_eq!(base.oms_type, None);
+    }
+
+    enum TestMode {
+        Backtest,
+        Live,
+        Dataset,
+    }
+
+    #[rstest]
+    #[case::backtest(TestMode::Backtest)]
+    #[case::live(TestMode::Live)]
+    #[case::dataset(TestMode::Dataset)]
+    fn runnable_constructs_across_modes(#[case] kind: TestMode) {
+        let models = tempfile::tempdir().unwrap();
+        let mode = match kind {
+            TestMode::Backtest => Mode::Backtest {
+                models: models.path().to_path_buf(),
+                deciding_from: jiff::Timestamp::UNIX_EPOCH,
+            },
+            TestMode::Live => Mode::Live {
+                models: models.path().to_path_buf(),
+                limits: StreamLimits::default(),
+            },
+            TestMode::Dataset => Mode::Dataset {
+                rows: SettledRows::default(),
+            },
+        };
+        let config =
+            ModelCrossConfig::load(include_str!("../../../../config/model_cross.toml")).unwrap();
+
+        let strategy = ModelCross::new(config, mode).unwrap();
+
+        assert_eq!(
+            strategy.external_order_instrument_ids(),
+            Some(vec![InstrumentId::from("XAUUSD.ICMARKETS")])
+        );
+        strategy.warmup().cache_config().unwrap();
     }
 }

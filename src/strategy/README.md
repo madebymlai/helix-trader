@@ -13,7 +13,7 @@ The [example strategies](examples/README.md) demonstrate API mechanics only; rea
 
 For model strategies (levels, features, labels, learners, calibration, stores, meta-labeling), read the [model guide](../model/README.md) first. See [Backtest](../backtest/README.md) for replay semantics and [Live](../live/README.md) for node operations.
 
-1. **Create the strategy folder**: Put private strategies in `src/strategy/<name>/` and committed examples in `src/strategy/examples/<name>/`. Define a `Part` for strategy-specific config and validation, a constructor, thin Nautilus wiring, and pure decision logic. `Part::reads` must return the exact set of series the strategy subscribes to and feeds into indicators.
+1. **Create the strategy folder**: Put private strategies in `src/strategy/<name>/` and committed examples in `src/strategy/examples/<name>/`. Define a `Part` for strategy-specific config and validation (implementing `Part::features` when `TAKES_MODEL = true`), a constructor, thin Nautilus wiring, and pure decision logic. `Part::reads` must return the exact set of series the strategy subscribes to and feeds into indicators.
 2. **Manage indicator state**: Keep indicator state in at least one Nautilus `ActorIndicator` fed through `Warmup::feeding` (do not register it with Nautilus' built-in strategy indicator registry):
    - Forward every bar from `on_bar` to `Warmup::on_bar` so live bars queue until warmup finishes (see [Warmup](#warmup)).
    - Gate plain strategy decisions on `!Warmup::is_warming()` and indicator initialization directly. Model strategies let `ModelHandle` gate decisions on their own features and target.
@@ -24,7 +24,7 @@ For model strategies (levels, features, labels, learners, calibration, stores, m
    - **Rollers**: If reading ticks or custom series on a futures root, attach `rolls::Roller` (`Roller::live` / `Roller::replayed` for ticks; `Roller::custom_roots` for custom series), start it at the same timestamp as subscriptions, and forward its transitions from `on_time_event` to `Subscriptions::roll` ([Rolls](../rolls/README.md#roller-and-subscriptions)).
    - **Orders**: Submit risk-sized trades through `strategy::orders::Trade` (see [Orders and positions](#orders-and-positions)), reject inverse instruments with `orders::refuse_inverse`, forward time events to `orders::on_time_event`, and call `orders::arm_open_trades` on start. Strategies with `Part::SIZES_BY_RISK = false` size orders directly via Nautilus' API.
    - **Lifecycle order**: `nautilus_strategy!` invokes `Strategy::on_start` first (reactivating GTD timers when `manage_gtd_expiry` is enabled), then `DataActor::on_start`, where strategy startup belongs.
-4. **Export registration**: Export `pub fn visit<V: Visitor>(visitor: V) -> V::Output` from `mod.rs`, calling `visitor.plain::<S>()` for `PlainStrategy` or `visitor.model::<S>()` for model strategies. `build.rs` automatically discovers every `src/strategy/<name>/mod.rs` and `src/strategy/examples/<name>/mod.rs` as module `strategy::<name>` and CLI subcommand `<name>` (duplicate folder names fail the build). Plain strategies reject `train` and `dataset`.
+4. **Export registration**: Implement `strategy::Runnable` (`Runnable::new` takes `StandardConfig<Self::Params>` and `strategy::Mode`; plain strategies reject `Mode::Dataset`) and export `pub fn visit<V: Visitor>(visitor: V) -> V::Output` from `mod.rs`, calling `visitor.visit::<S>()`. `build.rs` automatically discovers every `src/strategy/<name>/mod.rs` and `src/strategy/examples/<name>/mod.rs` as module `strategy::<name>` and CLI subcommand `<name>` (duplicate folder names fail the build). Plain strategies reject `train`.
 5. **Test**: Unit-test pure decision logic and config validation, then verify wiring with a fixture backtest.
 
 ### Private strategies and formatting
@@ -40,7 +40,7 @@ Because `cargo fmt` does not traverse `build.rs`-generated `include!` files, run
 `StandardConfig::load` parses and validates the strategy TOML before any node starts:
 
 - `StandardConfig` owns `[base]`, `[data]`, `[indicators]`, `[trade]`, and (for model strategies) `[model]`, `[model.primary]`, and `[model.meta]` ([Levels and labels](../model/README.md#levels-and-labels)).
-- `Part` owns top-level strategy fields, instrument count, model/risk-sizing flags, defaults, declared indicators, and custom validation rules.
+- `Part` owns top-level strategy fields, instrument count, model/risk-sizing flags, defaults, declared indicators, optional `Part::features`, and custom validation rules. `StandardConfig::blueprint` derives `Option<ModelBlueprint>` from `Part::TAKES_MODEL` and `Part::features`.
 - Unknown TOML keys are rejected (except extra keys inside Nautilus' `bar_spec` deserializer). Parsing fails on the first syntax error; validation collects all rule violations.
 
 `[base]` automatically appends `[trade].instruments` to its external order claims (leaving conversion pairs and feature-only instruments unclaimed). Return these claims from `Strategy::external_order_instrument_ids` (Nautilus defaults to none) so live startup registers them ([Live claims](../live/README.md#external-order-claims)).

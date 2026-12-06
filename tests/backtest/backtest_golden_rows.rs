@@ -20,11 +20,13 @@ use std::{fmt::Write as _, fs, path::Path};
 use helix_trader::{
     backtest::Backtest,
     model::{
-        ModelStrategy,
         dataset::{self, DatasetRow},
         handle::{Mode, SettledRows},
     },
-    strategy::model_ema::{ModelEma, ModelEmaConfig},
+    strategy::{
+        Runnable,
+        model_ema::{ModelEma, ModelEmaConfig},
+    },
 };
 use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
@@ -82,7 +84,12 @@ fn the_rows_of_the_example_model_strategy_are_the_snapshots() {
         from - SignedDuration::from_hours(5),
         to + SignedDuration::from_hours(1),
     );
-    let dataset = ModelEma::dataset(&config, catalog.path()).unwrap();
+    let dataset = config
+        .blueprint()
+        .unwrap()
+        .unwrap()
+        .dataset(catalog.path())
+        .unwrap();
     let (first, last) = dataset::days(from, to - SignedDuration::from_nanos(1));
     dataset
         .build(first, last, |start, end| {

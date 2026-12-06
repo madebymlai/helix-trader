@@ -17,11 +17,13 @@
 //!
 //! A `[model.meta]` table adds a meta model, which takes or leaves each trade (`model::meta`).
 //!
-//! In a dataset run (`Mode::Dataset`, see `model::ModelStrategy`) the strategy places no trade of
+//! In a dataset run (`Mode::Dataset`, see `strategy::Runnable`) the strategy places no trade of
 //! its own. The handle opens the target of each decision through the same module and is handed
 //! the order and position events.
 
 mod features;
+
+use std::rc::Rc;
 
 use nautilus_common::{
     actor::DataActor,
@@ -37,19 +39,12 @@ use nautilus_trading::{
     strategy::{StrategyConfig, StrategyCore},
 };
 use serde::Deserialize;
-use std::rc::Rc;
 
 use crate::{
-    model::{
-        self, ModelPart, ModelStrategy,
-        blueprint::ModelBlueprint,
-        decide,
-        features::FeatureSet,
-        handle::{Mode, ModelHandle},
-    },
+    model::{self, decide, features::FeatureSet, handle::ModelHandle},
     strategy::{
-        Declaration, Part, Series, StandardConfig, Visitor, conversions::Rates, orders,
-        risk::Stake, warmup::Warmup,
+        Declaration, Mode, Part, Runnable, Series, StandardConfig, Visitor, conversions::Rates,
+        orders, risk::Stake, warmup::Warmup,
     },
 };
 
@@ -82,22 +77,21 @@ impl Part for ModelEmaParams {
         }
     }
 
-    /// Returns what the features and the target's ATR read (`model::reads`).
-    fn reads(config: &ModelEmaConfig) -> ConfigResult<Vec<Series>> {
-        model::reads(config)
-    }
-}
-
-impl ModelPart for ModelEmaParams {
     /// Builds the averages of each bars series, warmed over the warmup.
     ///
     /// # Errors
     ///
     /// Returns an error if `data.series` lists no bars series. The error is reported under that
     /// field.
-    fn features(config: &ModelEmaConfig) -> ConfigResult<Rc<FeatureSet>> {
+    fn features(config: &ModelEmaConfig) -> ConfigResult<Option<Rc<FeatureSet>>> {
         features::features(config)
+            .map(Some)
             .map_err(|e| ConfigError::invalid_value("data.series", format!("{e:#}")))
+    }
+
+    /// Returns what the features and the target's ATR read (`model::reads`).
+    fn reads(config: &ModelEmaConfig) -> ConfigResult<Vec<Series>> {
+        model::reads(config)
     }
 }
 
@@ -109,23 +103,11 @@ pub struct ModelEma {
     rates: Rates,
 }
 
-impl ModelStrategy for ModelEma {
+impl Runnable for ModelEma {
     type Params = ModelEmaParams;
 
-    /// Creates the strategy, which decides on the model of `blueprint`.
-    ///
-    /// Live, it requests its warmup at start.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `ModelHandle::new` fails, or if Nautilus refuses the base
-    /// (`StrategyCore::new_checked`).
-    fn with_blueprint(
-        config: ModelEmaConfig,
-        blueprint: ModelBlueprint,
-        mode: Mode,
-    ) -> anyhow::Result<Self> {
-        let model = ModelHandle::new(&blueprint, &mode)?;
+    fn new(config: ModelEmaConfig, mode: Mode) -> anyhow::Result<Self> {
+        let model = ModelHandle::from_config(&config, &mode)?;
         Ok(Self {
             core: StrategyCore::new_checked(config.base.clone())?,
             model,
@@ -134,15 +116,14 @@ impl ModelStrategy for ModelEma {
         })
     }
 
-    /// Returns the warmup of the model handle.
     fn warmup(&self) -> Rc<Warmup> {
         self.model.warmup()
     }
 }
 
-/// Hands the strategy to `visitor` as one trading on a model (`strategy::Visitor`).
+/// Hands the strategy to `visitor` (`strategy::Visitor`).
 pub fn visit<V: Visitor>(visitor: V) -> V::Output {
-    visitor.model::<ModelEma>()
+    visitor.visit::<ModelEma>()
 }
 
 nautilus_strategy!(ModelEma, {
@@ -199,7 +180,6 @@ impl DataActor for ModelEma {
 
 #[cfg(all(test, feature = "strategy-tests"))]
 mod tests {
-    use rstest::rstest;
     use std::{cell::RefCell, path::Path};
 
     use jiff::SignedDuration;
@@ -222,6 +202,7 @@ mod tests {
     };
     use nautilus_portfolio::portfolio::Portfolio;
     use nautilus_trading::strategy::Strategy;
+    use rstest::rstest;
     use rust_decimal::Decimal;
 
     use super::*;
@@ -475,5 +456,92 @@ mod tests {
             clock.next_time_ns(alert),
             Some(UnixNanos::from(NOW + 10 * MINUTE))
         );
+    }
+
+    #[rstest]
+    fn runnable_in_backtest_mode_warms_up_until_deciding_from() {
+        let aud = InstrumentAny::CurrencyPair(audusd_sim());
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache.borrow_mut().add_instrument(aud).unwrap();
+        let models = tempfile::tempdir().unwrap();
+        let deciding_from =
+            jiff::Timestamp::from_nanosecond(i128::from(NOW + 60 * MINUTE)).unwrap();
+        let mode = Mode::Backtest {
+            models: models.path().to_path_buf(),
+            deciding_from,
+        };
+        let mut strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().advance_time(UnixNanos::from(NOW), true);
+        clock
+            .borrow_mut()
+            .register_default_handler(TimeEventCallback::from(|_: TimeEvent| {}));
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+        strategy
+            .core
+            .register(TraderId::from("HELIX-001"), clock.clone(), cache, portfolio)
+            .unwrap();
+        DataActor::on_start(&mut strategy).unwrap();
+
+        let warmup = strategy.warmup();
+        assert!(warmup.is_warming());
+        assert_eq!(
+            strategy.external_order_instrument_ids(),
+            Some(vec![InstrumentId::from("AUD/USD.SIM")])
+        );
+
+        clock
+            .borrow_mut()
+            .advance_time(UnixNanos::from(deciding_from), true);
+        assert!(!warmup.is_warming());
+    }
+
+    #[rstest]
+    fn runnable_in_live_mode_constructs_with_model_handle() {
+        let models = tempfile::tempdir().unwrap();
+        let mode = Mode::Live {
+            models: models.path().to_path_buf(),
+            limits: crate::venues::StreamLimits::default(),
+        };
+
+        let strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
+
+        assert_eq!(
+            strategy.external_order_instrument_ids(),
+            Some(vec![InstrumentId::from("AUD/USD.SIM")])
+        );
+        strategy.warmup().cache_config().unwrap();
+    }
+
+    #[rstest]
+    fn runnable_in_dataset_mode_starts_without_warmup_gate() {
+        let aud = InstrumentAny::CurrencyPair(audusd_sim());
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache.borrow_mut().add_instrument(aud).unwrap();
+        let mode = Mode::Dataset {
+            rows: crate::model::handle::SettledRows::default(),
+        };
+        let mut strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().advance_time(UnixNanos::from(NOW), true);
+        clock
+            .borrow_mut()
+            .register_default_handler(TimeEventCallback::from(|_: TimeEvent| {}));
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            None,
+        )));
+        strategy
+            .core
+            .register(TraderId::from("HELIX-001"), clock, cache, portfolio)
+            .unwrap();
+        DataActor::on_start(&mut strategy).unwrap();
+
+        assert!(!strategy.warmup().is_warming());
     }
 }

@@ -48,7 +48,7 @@ use serde::Deserialize;
 
 use self::signal::Signal;
 use crate::strategy::{
-    Declaration, Declared, EmaArgs, Part, PlainStrategy, Series, StandardConfig, Visitor,
+    Declaration, Declared, EmaArgs, Mode, Part, Runnable, Series, StandardConfig, Visitor,
     orders::{self, Bracket, Exits, Trade},
     requirements::DataRequirements,
     subscriptions::Subscriptions,
@@ -292,20 +292,22 @@ fn exit_prices(close: Decimal, side: OrderSide) -> (Decimal, Decimal) {
     )
 }
 
-/// Hands the strategy to `visitor` as a plain strategy (`strategy::Visitor`).
+/// Hands the strategy to `visitor` (`strategy::Visitor`).
 pub fn visit<V: Visitor>(visitor: V) -> V::Output {
-    visitor.plain::<EmaCross>()
+    visitor.visit::<EmaCross>()
 }
 
-impl PlainStrategy for EmaCross {
+impl Runnable for EmaCross {
     type Params = EmaParams;
 
-    fn backtest(config: EmaCrossConfig, deciding_from: Timestamp) -> anyhow::Result<Self> {
-        Self::backtest(config, deciding_from)
-    }
-
-    fn live(config: EmaCrossConfig) -> anyhow::Result<Self> {
-        Self::live(config)
+    fn new(config: EmaCrossConfig, mode: Mode) -> anyhow::Result<Self> {
+        match mode {
+            Mode::Backtest { deciding_from, .. } => Self::backtest(config, deciding_from),
+            Mode::Live { .. } => Self::live(config),
+            Mode::Dataset { .. } => {
+                anyhow::bail!("EmaCross trades on no model and cannot run in dataset mode")
+            }
+        }
     }
 
     fn warmup(&self) -> Rc<Warmup> {

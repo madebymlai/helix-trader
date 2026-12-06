@@ -19,11 +19,11 @@
 
 use helix_trader::{
     backtest::Backtest,
-    model::{
-        ModelPart,
-        handle::{Mode, SettledRows},
+    model::handle::{Mode, SettledRows},
+    strategy::{
+        Part,
+        model_option_flow::{ModelOptionFlowConfig, ModelOptionFlowParams},
     },
-    strategy::model_option_flow::{ModelOptionFlowConfig, ModelOptionFlowParams},
 };
 use jiff::{SignedDuration, Timestamp};
 use nautilus_core::UnixNanos;
@@ -173,7 +173,7 @@ fn catalog() -> tempfile::TempDir {
 /// time and flow.
 fn rows() -> Vec<(Timestamp, f64)> {
     let config = ModelOptionFlowConfig::load(CONFIG).unwrap();
-    let features = ModelOptionFlowParams::features(&config).unwrap();
+    let features = ModelOptionFlowParams::features(&config).unwrap().unwrap();
     let options = config.data_requirements().options;
     let mut requirements = dataset::requirements();
     requirements.options.clone_from(&options);
@@ -386,7 +386,7 @@ mod on_october_s_future {
 
     fn rows() -> Vec<(Timestamp, f64)> {
         let config = ModelOptionFlowConfig::load(CONFIG).unwrap();
-        let features = ModelOptionFlowParams::features(&config).unwrap();
+        let features = ModelOptionFlowParams::features(&config).unwrap().unwrap();
         let options = config.data_requirements().options;
         let mut requirements = dataset::requirements();
         requirements.options.clone_from(&options);

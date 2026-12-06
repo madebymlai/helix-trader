@@ -1,58 +1,76 @@
-//! The kinds of strategy the command line runs.
+//! The interface the command line runs every strategy through.
 //!
-//! `StrategyName::visit` hands each strategy to the visitor method for its kind.
+//! `StrategyName::visit` hands each strategy to `Visitor::visit` as a `Runnable`.
 
 use std::{fmt::Debug, rc::Rc};
 
-use jiff::Timestamp;
 use nautilus_common::{actor::DataActorNative, component::Component};
 use nautilus_trading::strategy::{Strategy, StrategyNative};
 
 use super::{Part, StandardConfig, warmup::Warmup};
-use crate::model::ModelStrategy;
+use crate::model::handle::Mode;
 
-/// Handles a strategy for the command line, by its kind.
+/// Handles a strategy for the command line.
 ///
-/// The `visit` function in a strategy's folder calls the method for its kind with its type:
+/// The `visit` function in a strategy's folder calls `visit` with its type:
 ///
 /// ```ignore
 /// pub fn visit<V: Visitor>(visitor: V) -> V::Output {
-///     visitor.model::<ModelEma>()
+///     visitor.visit::<ModelEma>()
 /// }
 /// ```
 pub trait Visitor {
     type Output;
 
-    /// Works on a strategy that trades on no model.
-    fn plain<S: PlainStrategy>(self) -> Self::Output;
-
-    /// Works on a strategy that trades on a model.
-    fn model<S: ModelStrategy>(self) -> Self::Output;
+    /// Works on a strategy.
+    fn visit<S: Runnable>(self) -> Self::Output;
 }
 
-/// A strategy that trades on no model and is built from its config.
-pub trait PlainStrategy:
+/// A strategy the command line runs, built from its config and run mode.
+pub trait Runnable:
     Strategy + StrategyNative + DataActorNative + Component + Debug + Sized + 'static
 {
+    /// The strategy's part of its config.
     type Params: Part;
 
-    /// Creates the strategy as a backtest runs it, warming up until `deciding_from`.
+    /// Creates the strategy for `config` in `mode`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the config is invalid.
-    fn backtest(
-        config: StandardConfig<Self::Params>,
-        deciding_from: Timestamp,
-    ) -> anyhow::Result<Self>;
-
-    /// Creates the strategy as a live node runs it. It requests its warmup at start.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the config is invalid.
-    fn live(config: StandardConfig<Self::Params>) -> anyhow::Result<Self>;
+    /// Returns an error if the config is invalid, the mode is unsupported, or Nautilus refuses
+    /// the base.
+    fn new(config: StandardConfig<Self::Params>, mode: Mode) -> anyhow::Result<Self>;
 
     /// Returns the warmup. A live node sizes its cache from it.
     fn warmup(&self) -> Rc<Warmup>;
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::strategy::StrategyName;
+
+    struct TakesModel;
+
+    impl Visitor for TakesModel {
+        type Output = bool;
+
+        fn visit<S: Runnable>(self) -> Self::Output {
+            S::Params::TAKES_MODEL
+        }
+    }
+
+    #[rstest]
+    #[case::ema(StrategyName::Ema, false)]
+    #[case::model_ema(StrategyName::ModelEma, true)]
+    #[case::model_cross(StrategyName::ModelCross, true)]
+    #[case::model_option_flow(StrategyName::ModelOptionFlow, true)]
+    fn strategy_name_visits_each_runnable_strategy(
+        #[case] strategy: StrategyName,
+        #[case] takes_model: bool,
+    ) {
+        assert_eq!(strategy.visit(TakesModel), takes_model);
+    }
 }
