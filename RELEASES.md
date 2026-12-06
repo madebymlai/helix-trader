@@ -24,6 +24,7 @@ Released on TBD (UTC).
 
 ### Fixes
 
+- Fixed Databento definition requests during catalog fills to align to UTC midnight with a five-weekday lookback within each dataset's range
 - Fixed `ctrader` and `lse` clients to verify live session readiness on `connect`, roll back partial starts and wait for recovering sessions
 - Fixed dataset replays (`Mode::Dataset`) to suppress target brackets before `deciding_from` via `Warmup::backtest`
 - Fixed backtests to warm up over `[start - warmup, end]`, suppress warmup decisions via `Warmup::backtest` and report returns from `--start`

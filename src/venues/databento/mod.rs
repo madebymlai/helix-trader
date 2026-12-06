@@ -118,8 +118,8 @@ impl DatabentoHistory {
         })
     }
 
-    /// Returns `requests` (see `catalog::missing`), each limited to its dataset's end (see
-    /// `within`).
+    /// Returns `requests` (see `catalog::missing`), each aligned to Databento's daily definition
+    /// snapshots within its dataset's available range (see `within`).
     ///
     /// # Errors
     ///
@@ -148,21 +148,21 @@ impl DatabentoHistory {
             datasets.push(dataset.to_string());
         }
 
-        let mut ends: BTreeMap<String, Timestamp> = BTreeMap::new();
-        let mut within_ends = Vec::new();
+        let mut ranges: BTreeMap<String, (Timestamp, Timestamp)> = BTreeMap::new();
+        let mut adjusted = Vec::new();
 
         for (request, dataset) in requests.iter().zip(datasets) {
-            let end = match ends.get(&dataset) {
-                Some(&end) => end,
+            let (start, end) = match ranges.get(&dataset) {
+                Some(&range) => range,
                 None => {
-                    let end = self.end_of_dataset(&dataset).await?;
-                    ends.insert(dataset, end);
-                    end
+                    let range = self.range_of_dataset(&dataset).await?;
+                    ranges.insert(dataset, range);
+                    range
                 }
             };
-            within_ends.push(within(*request, end));
+            adjusted.push(within(*request, start, end));
         }
-        Ok(within_ends)
+        Ok(adjusted)
     }
 
     /// Returns the dataset Databento defines `venue`'s instruments in, with its exclusive end.
@@ -175,16 +175,17 @@ impl DatabentoHistory {
             .datasets
             .get_dataset_for_venue(&venue)
             .with_context(|| format!("Databento has no dataset of {venue}"))?;
-        Ok((dataset, self.end_of_dataset(&dataset).await?))
+        let (_, end) = self.range_of_dataset(&dataset).await?;
+        Ok((dataset, end))
     }
 
-    async fn end_of_dataset(&self, dataset: &str) -> anyhow::Result<Timestamp> {
+    async fn range_of_dataset(&self, dataset: &str) -> anyhow::Result<(Timestamp, Timestamp)> {
         let available = self
             .metadata
             .get_dataset_range(dataset)
             .await
             .with_context(|| format!("requesting the range of {dataset}"))?;
-        end_of(dataset, &available)
+        range_of(dataset, &available)
     }
 
     /// Writes into `catalog` the first definition Databento gives, from `definitions_from` to the
@@ -334,20 +335,16 @@ impl DatabentoHistory {
         day: Timestamp,
         available_end: Timestamp,
     ) -> anyhow::Result<Vec<OptionContract>> {
-        let request = within(
-            FillRequest {
-                data: FillData::Instrument(parent),
-                from: day,
-                to: day + DAY - NANO,
-            },
-            available_end,
-        );
-
         // A day cut short by the dataset's end is asked once whole: its file would hold it cut, and
         // a contract first defined in it counts from the next midnight anyway.
-        if request.to.duration_since(request.from) != DAY - NANO {
+        if day + DAY > available_end {
             return Ok(Vec::new());
         }
+        let request = FillRequest {
+            data: FillData::Instrument(parent),
+            from: day,
+            to: day + DAY - NANO,
+        };
         let path = definitions.files.of(dataset, parent, day);
 
         if !path.exists() {
@@ -468,15 +465,25 @@ pub async fn definitions_from(
     Ok(day)
 }
 
+/// Midnight UTC of `time`'s UTC day.
+fn utc_midnight(time: Timestamp) -> Timestamp {
+    time.to_zoned(TimeZone::UTC)
+        .start_of_day()
+        .expect("a fill's days are within jiff's range")
+        .timestamp()
+}
+
 /// Midnight UTC of the last weekday before `start`'s UTC day.
 fn last_weekday_before(start: Timestamp) -> Timestamp {
-    weekday_before(
-        start
-            .to_zoned(TimeZone::UTC)
-            .start_of_day()
-            .expect("a fill's days are within jiff's range")
-            .timestamp(),
-    )
+    weekday_before(utc_midnight(start))
+}
+
+/// Midnight UTC `count` weekdays before `day`, a midnight UTC.
+fn weekdays_before(mut day: Timestamp, count: usize) -> Timestamp {
+    for _ in 0..count {
+        day = weekday_before(day);
+    }
+    day
 }
 
 /// Midnight UTC of the last weekday before `day`, a midnight UTC.
@@ -724,11 +731,7 @@ fn parent_of(product: OptionProduct, venue: Venue) -> InstrumentId {
 
 /// Midnight UTC of `time`'s day.
 fn day_of(time: UnixNanos) -> Timestamp {
-    Timestamp::from(time)
-        .to_zoned(TimeZone::UTC)
-        .start_of_day()
-        .expect("a definition's day is within jiff's range")
-        .timestamp()
+    utc_midnight(Timestamp::from(time))
 }
 
 /// Whether Nautilus' Databento client and loader key a `GLBX.MDP3` instrument by the MIC of its
@@ -779,16 +782,20 @@ pub(crate) fn read_options(
     Ok(contracts)
 }
 
-/// Returns the exclusive end of `range`.
+/// Returns the half-open `[start, end)` range of `dataset`.
 ///
-/// Nautilus' client gives the end as the `Display` of Databento's `time::OffsetDateTime`, such as
-/// `2023-07-20 0:00:00.12 +00:00:00`, where:
+/// Nautilus' client gives each bound as the `Display` of Databento's `time::OffsetDateTime`, such
+/// as `2023-07-20 0:00:00.12 +00:00:00`, where:
 /// - The hour is unpadded.
 /// - The fraction runs to its last nonzero digit, with at least one digit.
 /// - The offset runs to the second.
-fn end_of(dataset: &str, range: &DatasetRange) -> anyhow::Result<Timestamp> {
-    Timestamp::strptime("%Y-%m-%d %H:%M:%S%.f %::z", &range.end)
-        .with_context(|| format!("reading the end of {dataset}, {}", range.end))
+fn range_of(dataset: &str, range: &DatasetRange) -> anyhow::Result<(Timestamp, Timestamp)> {
+    const FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f %::z";
+    let start = Timestamp::strptime(FORMAT, &range.start)
+        .with_context(|| format!("reading the start of {dataset}, {}", range.start))?;
+    let end = Timestamp::strptime(FORMAT, &range.end)
+        .with_context(|| format!("reading the end of {dataset}, {}", range.end))?;
+    Ok((start, end))
 }
 
 /// The UTC days of `[start, end]`, each cut to it.
@@ -809,32 +816,33 @@ fn days(start: Timestamp, end: Timestamp) -> Vec<(Timestamp, Timestamp)> {
     days
 }
 
-/// Limits `request` to end before `available_end`, which is exclusive.
+/// Aligns `request` to Databento's daily definition snapshots within `[available_start, available_end)`.
 ///
-/// Returns the request unchanged if it ends before `available_end`, else asks up to it and keeps at
-/// least the last whole UTC day before it.
+/// Databento snapshots active definitions at UTC midnight Monday to Friday (and at session open on
+/// `OPRA.PILLAR`, skipping exchange holidays), while Nautilus' `request_instrument` passes an
+/// explicit `start` verbatim and returns the latest record in the window. A gap starting after
+/// midnight (such as `+1 ns` after a stored midnight-ending chunk), an intraday sliver, a weekend
+/// or holiday gap, or a window clamped to `available_end` can otherwise contain no snapshot and
+/// fail with `Instrument not found`.
 ///
-/// Databento snapshots every active definition at each UTC midnight, Monday to Friday, for
-/// publishers that do not send them daily. Its docs say: "any request for definitions for a
-/// 24-hour period beginning at UTC midnight is guaranteed to include definitions for all
-/// instruments active during that time period" (Databento's docs, "Instrument definitions",
-/// "Snapshots"). A definition holds
-/// over its contract's life.
-fn within(request: FillRequest, available_end: Timestamp) -> FillRequest {
-    if request.to < available_end {
-        return request;
-    }
-
+/// Extending `to` to the end of its UTC day (clamped before `available_end`) and anchoring `from`
+/// at UTC midnight at least `WEEKDAYS_BEFORE` weekdays before `to`'s UTC day (clamped to
+/// `available_start`) guarantees a snapshot across weekends, exchange holidays, and morning
+/// session releases while keeping earlier `from` bounds intact.
+fn within(
+    request: FillRequest,
+    available_start: Timestamp,
+    available_end: Timestamp,
+) -> FillRequest {
     // Nautilus' client asks up to an instant past a closed window's end
-    let to = available_end - SignedDuration::from_nanos(1);
-    let last_day = available_end
-        .to_zoned(TimeZone::UTC)
-        .start_of_day()
-        .and_then(|midnight| midnight.yesterday())
-        .expect("a dataset's days are within jiff's range")
-        .timestamp();
+    let to = (utc_midnight(request.to) + DAY - NANO).min(available_end - NANO);
+    let lookback = weekdays_before(utc_midnight(to), WEEKDAYS_BEFORE);
+    let from = utc_midnight(request.from)
+        .min(lookback)
+        .max(available_start)
+        .min(to);
     FillRequest {
-        from: request.from.min(last_day),
+        from,
         to,
         ..request
     }
@@ -894,61 +902,105 @@ mod tests {
         assert_eq!(days(ts(start), ts(end)), asked);
     }
 
-    /// GLBX.MDP3's end is as captured on 13 November 2026.
+    /// GLBX.MDP3's range is as captured on 13 November 2026 (Friday).
     #[rstest]
-    #[case::before_the_end(
+    #[case::one_nanosecond_past_midnight_into_a_weekend(
+        ("2018-06-29T00:00:00.000000001Z", "2018-06-30T23:59:59.999999999Z"),
+        ("2018-06-25T00:00:00Z", "2018-06-30T23:59:59.999999999Z")
+    )]
+    #[case::wide_span_starting_off_midnight_floors_without_widening(
+        ("2018-06-01T00:00:00.000000001Z", "2018-06-30T23:59:59.999999999Z"),
+        ("2018-06-01T00:00:00Z", "2018-06-30T23:59:59.999999999Z")
+    )]
+    #[case::intraday_sliver_covers_prior_weekdays_and_full_utc_day(
+        ("2026-11-12T00:00:00.000000001Z", "2026-11-12T03:00:00Z"),
+        ("2026-11-05T00:00:00Z", "2026-11-12T23:59:59.999999999Z")
+    )]
+    #[case::weekend_only_gap_reaches_back_five_weekdays(
+        ("2026-11-07T00:00:00Z", "2026-11-08T23:59:59.999999999Z"),
+        ("2026-11-02T00:00:00Z", "2026-11-08T23:59:59.999999999Z")
+    )]
+    #[case::single_holiday_day_reaches_back_five_weekdays(
         ("2026-11-12T00:00:00Z", "2026-11-12T23:59:59.999999999Z"),
-        ("2026-11-12T00:00:00Z", "2026-11-12T23:59:59.999999999Z")
+        ("2026-11-05T00:00:00Z", "2026-11-12T23:59:59.999999999Z")
     )]
-    #[case::past_the_end_from_the_last_whole_day(
-        ("2026-11-12T00:00:00Z", "2026-11-13T23:59:59.999999999Z"),
-        ("2026-11-12T00:00:00Z", UP_TO_END)
+    #[case::past_the_end_from_earlier_than_lookback(
+        ("2026-11-01T12:00:00Z", "2026-11-13T23:59:59.999999999Z"),
+        ("2026-11-01T00:00:00Z", UP_TO_END)
     )]
-    #[case::past_the_end_from_within_the_last_whole_day(
+    #[case::past_the_end_from_within_the_last_week(
         ("2026-11-12T12:00:00Z", "2026-11-13T23:59:59.999999999Z"),
-        ("2026-11-12T00:00:00Z", UP_TO_END)
+        ("2026-11-06T00:00:00Z", UP_TO_END)
     )]
     #[case::around_the_end(
         ("2026-11-13T09:00:00Z", "2026-11-13T09:59:59.999999999Z"),
-        ("2026-11-12T00:00:00Z", UP_TO_END)
+        ("2026-11-06T00:00:00Z", UP_TO_END)
     )]
     #[case::starting_past_the_end(
         ("2026-11-13T12:00:00Z", "2026-11-13T12:59:59.999999999Z"),
-        ("2026-11-12T00:00:00Z", UP_TO_END)
+        ("2026-11-06T00:00:00Z", UP_TO_END)
     )]
-    fn a_definition_is_asked_within_its_dataset_s_end(
+    #[case::near_the_dataset_start_clamps_to_available_start(
+        ("2010-06-07T00:00:00.000000001Z", "2010-06-07T23:59:59.999999999Z"),
+        ("2010-06-06T00:00:00Z", "2010-06-07T23:59:59.999999999Z")
+    )]
+    fn a_definition_is_asked_from_utc_midnight_within_its_dataset_s_range(
         #[case] (from, to): (&str, &str),
         #[case] (within_from, within_to): (&str, &str),
     ) {
+        let start = ts("2010-06-06T00:00:00Z");
         let end = ts("2026-11-13T09:31:40.093383Z");
         assert_eq!(
-            within(definition(from, to), end),
+            within(definition(from, to), start, end),
             definition(within_from, within_to)
+        );
+    }
+
+    #[rstest]
+    fn a_definition_clamped_to_a_sunday_end_reaches_back_five_weekdays() {
+        let start = ts("2010-06-06T00:00:00Z");
+        let sunday_end = ts("2026-12-06T09:31:40.093383Z");
+        assert_eq!(
+            within(
+                definition("2026-12-05T00:00:00Z", "2026-12-06T23:59:59.999999999Z"),
+                start,
+                sunday_end
+            ),
+            definition("2026-11-30T00:00:00Z", "2026-12-06T09:31:40.093382999Z")
         );
     }
 
     const UP_TO_END: &str = "2026-11-13T09:31:40.093382999Z";
 
     #[rstest]
-    #[case::of_a_tenth_of_a_second("2023-07-20 0:00:00.0 +00:00:00", "2023-07-20T00:00:00Z")]
-    #[case::of_hundredths("2023-07-20 0:00:00.12 +00:00:00", "2023-07-20T00:00:00.12Z")]
+    #[case::of_a_tenth_of_a_second(
+        ("2010-06-06 0:00:00.0 +00:00:00", "2023-07-20 0:00:00.0 +00:00:00"),
+        ("2010-06-06T00:00:00Z", "2023-07-20T00:00:00Z")
+    )]
+    #[case::of_hundredths(
+        ("2018-05-01 0:00:00.0 +00:00:00", "2023-07-20 0:00:00.12 +00:00:00"),
+        ("2018-05-01T00:00:00Z", "2023-07-20T00:00:00.12Z")
+    )]
     #[case::of_nanoseconds(
-        "2023-07-20 12:34:56.123456789 +00:00:00",
-        "2023-07-20T12:34:56.123456789Z"
+        ("2013-04-01 0:00:00.0 +00:00:00", "2023-07-20 12:34:56.123456789 +00:00:00"),
+        ("2013-04-01T00:00:00Z", "2023-07-20T12:34:56.123456789Z")
     )]
     #[case::of_one_nanosecond(
-        "2026-07-14 3:33:20.000000001 +00:00:00",
-        "2026-07-14T03:33:20.000000001Z"
+        ("2010-06-06 0:00:00.0 +00:00:00", "2026-07-14 3:33:20.000000001 +00:00:00"),
+        ("2010-06-06T00:00:00Z", "2026-07-14T03:33:20.000000001Z")
     )]
-    fn the_dataset_end_nautilus_gives_reads_as_its_instant(
-        #[case] end: &str,
-        #[case] instant: &str,
+    fn the_dataset_range_nautilus_gives_reads_as_its_instants(
+        #[case] (start, end): (&str, &str),
+        #[case] (expected_start, expected_end): (&str, &str),
     ) {
         let range = DatasetRange {
-            start: String::new(),
+            start: start.to_string(),
             end: end.to_string(),
         };
-        assert_eq!(end_of("GLBX.MDP3", &range).unwrap(), ts(instant));
+        assert_eq!(
+            range_of("GLBX.MDP3", &range).unwrap(),
+            (ts(expected_start), ts(expected_end))
+        );
     }
 
     /// Databento's definition of `id` in `captured` (`test_data/`), as Nautilus' decoder gives it.

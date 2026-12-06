@@ -4,11 +4,11 @@
 
 Market history and live streams for these venues come from [LSE](../lse/README.md), and execution routes through [IB](../ib/README.md) (see the [routing table](../mod.rs)). Once a definition is stored in the catalog, Nautilus serves future requests locally without querying Databento.
 
-Set `DATABENTO_API_KEY` in the environment or `.env`. Helix reads the key and queries each dataset's available end whenever a CME Group, `XNAS`, or `OPRA` series has missing data.
+Set `DATABENTO_API_KEY` in the environment or `.env`. Helix reads the key and queries each dataset's available range whenever a CME Group, `XNAS`, or `OPRA` series has missing data.
 
 ## Definition window
 
-Before starting the node fill, Helix queries each dataset's available end because Databento lags real time and rejects requests past the end. Any definition window extending past that end is clamped to it while spanning at least the last full UTC day. Because Databento publishes daily Monday-to-Friday UTC midnight snapshots of all active instruments, one full UTC day covers every contract active in that span.
+Before starting the node fill, Helix queries each dataset's available `[start, end)` range because Databento lags real time and rejects requests outside the dataset bounds. Every single-instrument definition request ends at the end of its UTC day (clamped before the dataset's end) and starts at UTC midnight at least `WEEKDAYS_BEFORE` (5) weekdays before that day (clamped to the dataset's start, keeping earlier starts intact). Because Databento publishes daily snapshots at Monday-to-Friday UTC midnight (and at session open on `OPRA.PILLAR`, skipping exchange holidays) and Nautilus returns the latest record in the window, this avoids empty answers on `+1 ns` post-midnight gaps, intraday slivers, weekends, and exchange holidays.
 
 ## Instrument IDs
 
