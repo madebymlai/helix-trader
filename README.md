@@ -3,13 +3,9 @@
   <img src="docs/assets/banner.svg" alt="helix trader" width="100%">
 </p>
 
-# Helix Trader
+**End-to-end systematic trading in pure Rust, built on [NautilusTrader](https://github.com/nautechsystems/nautilus_trader).**
 
-**From raw market data to live orders in pure Rust, powered by [NautilusTrader](https://github.com/nautechsystems/nautilus_trader).**
-
-NautilusTrader gives you a fast event-driven engine, simulator, and portfolio accounting. Turning that engine into a working trading desk still means rebuilding the same hard plumbing every time: historical catalog fills, futures rolls, option chains, walk-forward ML without lookahead, cross-venue routing, risk sizing, and live state reconciliation.
-
-Helix Trader is that layer. One TOML config defines your instruments, feeds, costs, risk budget, and model schedule, and four commands take a strategy from data collection to live execution in one Rust binary, keeping strategy code focused on trading logic.
+Helix Trader handles the desk infrastructure around your strategies: historical data collection, walk-forward ML, out-of-sample backtesting, and live execution from one config and one binary, so strategy code stays focused on trading logic.
 
 ## What Helix solves
 
