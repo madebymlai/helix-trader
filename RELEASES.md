@@ -4,6 +4,7 @@ Released on TBD (UTC).
 
 ### Enhancements
 
+- Added `ZN.XCBT`, `6E.XCME` and `6J.XCME` to the futures roll calendar with the `third-wednesday-of-delivery-month` IMM rule
 - Added `Training::train_over` and `Dataset::prepare` so `train --from --to` replays missing dataset days once across a span with unsettled tail retention
 - Added `Feature::on_roll` and `EventFilter::on_roll` default hooks so multi-root indicators can reset only the rolling root while preserving history
 - Added live runs of option series whose IB symbols only start alike across venues, such as `GC.XCEC` beside `G.OPRA`
