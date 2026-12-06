@@ -15,22 +15,6 @@ Helix decouples market data from order execution per venue, pairing dedicated hi
 
 Live sessions validate feeds, instruments, and account configuration before connecting so errors surface at startup. Open orders and positions reconcile across restarts, and incoming live data records back into the local catalog for future research and retraining.
 
-## The workflow
-
-```sh
-# 1. Pull required instrument definitions and historical series into a local catalog
-helix-trader fill-catalog <strategy> --config <config.toml> --start ... --end ...
-
-# 2. (Model strategies) Build fingerprinted datasets and publish walk-forward models
-helix-trader train <strategy> --config <config.toml> --from ... --to ...
-
-# 3. Replay out of sample with explicit fees, balance, and optional latency
-helix-trader backtest <strategy> --config <config.toml> --start ... --end ...
-
-# 4. Run paper or live with warmup, Redis reconciliation, recording, and retrains
-helix-trader live <strategy> --config <config.toml>
-```
-
 ## Quick start
 
 ### Prerequisites
@@ -38,24 +22,35 @@ helix-trader live <strategy> --config <config.toml>
 - **Build tools**: Rust (minimum version in [Cargo.toml](Cargo.toml)), `clang`, `cmake`, `mold`, and `protoc` (linker settings in [.cargo/config.toml](.cargo/config.toml)).
 - **Live runtime**: Docker or Podman for IB Gateway and the Redis execution cache ([Live](src/live/README.md)).
 
-### Run an example
+### Build and run
 
-Helix ships minimal reference examples covering rule-based and model-driven strategies ([Example strategies](src/strategy/examples/README.md)).
-
-To run the maintained IC Markets example, complete the [IC Markets setup](src/venues/ic/README.md), create `.env` from [.env.example](.env.example), and run:
+Helix ships minimal reference examples covering rule-based (`ema`) and model-driven (`model_ema`) strategies ([Example strategies](src/strategy/examples/README.md)). Complete the [IC Markets setup](src/venues/ic/README.md), create `.env` from [.env.example](.env.example), and build the binary:
 
 ```sh
 cargo build --release
-target/release/helix-trader fill-catalog ema --config config/ema.toml \
-  --start 2026-01-01 --end 2026-10-01
-target/release/helix-trader backtest ema --config config/ema.toml \
-  --start 2026-02-01 --end 2026-10-01 \
-  --commission-rate 0.00003 --balance "10000 USD"
 ```
 
-Run `helix-trader <command> --help` for full CLI options.
+Four commands take a strategy from historical data to live execution (rule-based strategies skip `train`):
 
-Live trading can place real orders. Before running `live`, review [Live](src/live/README.md) and the target venue guide for account mode and credential setup, and validate on a paper or demo account first.
+```sh
+# 1. Pull required instrument definitions and historical series into a catalog
+target/release/helix-trader fill-catalog model_ema \
+  --config config/model_ema.toml --start 2026-01-01 --end 2026-10-01
+
+# 2. (Model strategies) Build datasets and publish walk-forward models
+target/release/helix-trader train model_ema \
+  --config config/model_ema.toml --from 2026-03-01 --to 2026-10-01
+
+# 3. Replay out of sample with explicit fees, balance, and optional latency
+target/release/helix-trader backtest model_ema \
+  --config config/model_ema.toml --start 2026-03-01 --end 2026-10-01 \
+  --commission-rate 0.00003 --balance "100000 USD"
+
+# 4. Run paper/demo or live with warmup, reconciliation, recording, and retrains
+target/release/helix-trader live model_ema --config config/model_ema.toml
+```
+
+Run `helix-trader <command> --help` for full CLI options. Live trading can place real orders; review [Live](src/live/README.md) and the target venue guide for account mode and credential setup, and run reference examples on paper or demo accounts only.
 
 ## Tests
 

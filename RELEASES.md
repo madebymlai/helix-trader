@@ -47,6 +47,7 @@ Released on TBD (UTC).
 
 ### Documentation Updates
 
+- Changed the root README to fold the workflow commands into Quick start using the `model_ema` example
 - Changed the root README opening and "What Helix solves" bullet list into a prose Introduction section
 - Changed the root README workflow snippet to fit within GitHub's code block width without horizontal scrolling
 - Changed the README banner to the emerald and cyan helix, keeping the previous one as `docs/assets/banner-backup.svg`
