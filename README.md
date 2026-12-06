@@ -3,21 +3,17 @@
   <img src="docs/assets/banner.svg" alt="helix trader" width="100%">
 </p>
 
-# Helix Trader
+## Introduction
 
-**From raw market data to live orders in pure Rust, powered by [NautilusTrader](https://github.com/nautechsystems/nautilus_trader).**
+Helix Trader is a pure-Rust trading system built on [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) for multi-asset, multi-venue strategies.
 
-NautilusTrader gives you a fast event-driven engine, simulator, and portfolio accounting. Turning that engine into a working trading desk still means rebuilding the same hard plumbing every time: historical catalog fills, futures rolls, option chains, walk-forward ML without lookahead, cross-venue routing, risk sizing, and live state reconciliation.
+Data collection, model training, out-of-sample backtesting, and live execution run from a single strategy implementation and configuration. Bar construction, warmup, risk sizing, currency conversion, and venue account semantics stay aligned between simulation and live runs, reducing deployment divergence while keeping strategy code focused on trading logic.
 
-Helix Trader is that layer. One TOML config defines your instruments, feeds, costs, risk budget, and model schedule, and four commands take a strategy from data collection to live execution in one Rust binary, keeping strategy code focused on trading logic.
+Model-driven strategies learn from full trade simulations, capturing spread, commissions, latency, and exit behavior in risk-normalized returns. Models train walk-forward with out-of-fold calibration and refresh on schedule during live runs without interrupting execution.
 
-## What Helix solves
+Helix decouples market data from order execution per venue, pairing dedicated historical and live feeds with execution brokers without changing strategy code. Contract lifecycles such as futures rolls and rotating option chains stay consistent across historical fills, backtests, and live sessions.
 
-- **Same code from research to live**: Backtests and live trading run the exact same strategy, bars, warmup, FX conversions, and broker position modes (netting or hedging), eliminating the rewrite and drift between what you test and what you trade.
-- **ML trained on net trade P&L**: Models train on simulated trades after spread, commission, latency, and exact exits rather than raw price moves. Walk-forward fits purge overlapping trades, calibrate predictions into expected R, support meta-labeling, and retrain live on schedule without pausing execution.
-- **Data feeds decoupled from brokers**: Stream institutional historical and live market data from dedicated feeds while executing through your broker across futures, options, equities, FX, and crypto, with no changes to strategy code.
-- **Futures rolls and option chains handled natively**: Build on futures roots and multi-expiry option chains directly. Helix tracks roll calendars, rotates active strikes as contracts list and expire, and keeps underlyings priced across historical fills, backtests, and live runs.
-- **Live sessions built to fail safe**: Startup checks reject unsupported feeds and misconfigured accounts before orders can fire, restarts reconcile open orders and positions, and live feeds record back to your catalog for future backtests and retrains.
+Live sessions validate feeds, instruments, and account configuration before connecting so errors surface at startup. Open orders and positions reconcile across restarts, and incoming live data records back into the local catalog for future research and retraining.
 
 ## The workflow
 

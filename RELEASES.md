@@ -47,7 +47,7 @@ Released on TBD (UTC).
 
 ### Documentation Updates
 
-- Changed the root README "What Helix solves" section to highlight distinct trading capabilities over implementation details
+- Changed the root README opening and "What Helix solves" bullet list into a prose Introduction section
 - Changed the root README workflow snippet to fit within GitHub's code block width without horizontal scrolling
 - Changed the README banner to the emerald and cyan helix, keeping the previous one as `docs/assets/banner-backup.svg`
 - Changed the documented reasons IB keeps its own catalog writer, after Nautilus' changes in `c09af0cc`
