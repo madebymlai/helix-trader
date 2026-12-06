@@ -36,6 +36,7 @@ Released on TBD (UTC).
 
 ### Internal Improvements
 
+- Changed the remaining out-of-line unit test files into inline `#[cfg(test)]` modules inside their parent source files
 - Changed the Nautilus pin to `c09af0cc` (0.70.0), Rust to 1.100.1 and `bollard` to 0.22.0, the versions Nautilus takes
 - Added `live::node::turn` and `lse::testing::node_turn`, held by a test while it builds a `LiveNode`: Nautilus now allows one a process
 - Changed the workspace lints to Nautilus': `default_trait_access`, `doc_markdown`, `explicit_deref_methods`, `large_digit_groups` and the semicolon lints

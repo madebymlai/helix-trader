@@ -207,7 +207,7 @@ Primary models regress realized net R at the reference stake over decisions in w
 - **One-sided primary**: Fits one model of that side's `Y_s`.
 - **Two-sided primary**: Fits two models on each decision row sharing weights, folds, and re-basing: a **level model** of mean R `(Y_L + Y_S) / 2` (capturing path-symmetric costs and bracket swing payoff) and a **side-call model** of spread R `Y_L - Y_S` (capturing directional move while canceling shared costs). Separate per-side trees would entangle direction and cost in every split.
 
-Validate any change to learner defaults against the synthetic calibration benchmarks in [`walk/calibrated.rs`](walk/calibrated.rs).
+Validate any change to learner defaults against the synthetic calibration benchmarks in [`walk.rs`](walk.rs) (`calibrated`).
 
 ### Out-of-fold calibration
 

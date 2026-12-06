@@ -11,7 +11,7 @@ In `[data].series`, `option_underlying` replaces `instrument_id` so the entry is
 - **Futures root** (listed in the roll calendar, e.g., `GC.XCEC`): Tracks options whose underlying is any dated contract of that root.
 - **Direct underlying** (e.g., `SPX.OPRA` or `SPXW.OPRA`): Tracks options directly on that underlying.
 
-An option's underlying is the value written by Nautilus' Databento decoder. On OPRA, Databento sets the underlying to the option root itself, so `SPX.OPRA` (monthlies) and `SPXW.OPRA` (weeklies) are separate series; listing product `SPXW` under `SPX.OPRA` is rejected (verified on captured definitions in [`tests.rs`](tests.rs)).
+An option's underlying is the value written by Nautilus' Databento decoder. On OPRA, Databento sets the underlying to the option root itself, so `SPX.OPRA` (monthlies) and `SPXW.OPRA` (weeklies) are separate series; listing product `SPXW` under `SPX.OPRA` is rejected (verified on captured definitions in [`mod.rs`](mod.rs)).
 
 Config validation rejects entries with empty or duplicate `products`, missing or zero `expiries`, invalid keys, unsupported venues, or data kinds other than `trades` (both the CME Group venues and `OPRA` serve option trades only; see [LSE](../venues/lse/README.md)).
 
