@@ -385,6 +385,7 @@ fn run(
         &requirements,
         &Mode::Dataset {
             rows: SettledRows::default(),
+            deciding_from: Timestamp::UNIX_EPOCH,
         },
     );
     let backtest = helix_trader::backtest::Backtest {

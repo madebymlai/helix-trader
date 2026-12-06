@@ -21,6 +21,7 @@
 
 use std::{path::Path, rc::Rc};
 
+use jiff::SignedDuration;
 use nautilus_model::identifiers::StrategyId;
 
 use super::{
@@ -97,6 +98,13 @@ impl ModelBlueprint {
             &self.requirements,
             &self.config.dataset,
         )
+    }
+
+    /// Returns the warmup duration that dataset replays prepend before their first missing day
+    /// (`FeatureSet::warmup`).
+    #[must_use]
+    pub fn dataset_warmup(&self) -> SignedDuration {
+        self.features.warmup()
     }
 
     /// Returns the dataset in the catalog at `catalog`.

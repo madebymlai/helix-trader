@@ -162,9 +162,14 @@ pub enum Mode {
         models: PathBuf,
         limits: StreamLimits,
     },
-    /// Opens the target of each decision at the reference stake of the dataset balance. Collects
-    /// the rows it settles in `rows`.
-    Dataset { rows: SettledRows },
+    /// Opens the target of each decision at the reference stake of the dataset balance, suppressing
+    /// decisions strictly before `deciding_from` so a dataset replay can warm up over
+    /// `[deciding_from - warmup, deciding_from)` without opening targets that would be discarded.
+    /// Collects the rows it settles in `rows`.
+    Dataset {
+        rows: SettledRows,
+        deciding_from: Timestamp,
+    },
 }
 
 /// The rows a dataset run settles, shared with its caller. A failure of the run takes their place:
@@ -305,8 +310,9 @@ impl ModelHandle {
         }
         let warmup = match mode {
             Mode::Live { .. } => Warmup::live(requirements),
-            Mode::Backtest { deciding_from, .. } => Warmup::backtest(requirements, *deciding_from),
-            Mode::Dataset { .. } => Warmup::replayed(requirements),
+            Mode::Backtest { deciding_from, .. } | Mode::Dataset { deciding_from, .. } => {
+                Warmup::backtest(requirements, *deciding_from)
+            }
         };
         let warmup = features.warmed(warmup);
         let instrument_ids = ticks.iter().map(|tick| tick.instrument_id).collect();
@@ -340,7 +346,7 @@ impl ModelHandle {
                     instrument_id: target.instrument_id,
                 }))
             }
-            Mode::Dataset { rows } => Serving::Dataset {
+            Mode::Dataset { rows, .. } => Serving::Dataset {
                 targets: Targets::sharing(
                     target.clone(),
                     rule,
@@ -1244,6 +1250,8 @@ mod tests {
         )
         .unwrap();
         started(&handle, &mut probe);
+        warm(&features, probe.clock().timestamp_ns());
+        assert!(features.initialized());
 
         // Warm and valid model at 11:00Z, but strictly before `deciding_from` (12:00Z).
         assert_eq!(decide_now(&handle, &mut probe).unwrap(), None);
@@ -1265,6 +1273,57 @@ mod tests {
         features.handle_quote(&fresh).unwrap();
 
         assert_eq!(level(decide_now(&handle, &mut probe).unwrap()), Some(r(8)));
+    }
+
+    #[rstest]
+    fn a_dataset_run_suppresses_targets_before_deciding_from_even_when_warm() {
+        let features = features();
+        let (mut probe, clock) = registered(at("2026-10-22T11:00:00Z"));
+        let rows = SettledRows::default();
+        let handle = ModelHandle::new(
+            &blueprint_of(&features, &config(), requirements()),
+            &Mode::Dataset {
+                rows,
+                deciding_from: at("2026-10-22T12:00:00Z"),
+            },
+        )
+        .unwrap();
+        started(&handle, &mut probe);
+        warm(&features, probe.clock().timestamp_ns());
+        assert!(features.initialized());
+
+        // Warm at 11:00Z, but strictly before `deciding_from` (12:00Z): opens no target orders.
+        assert_eq!(decide_now(&handle, &mut probe).unwrap(), None);
+        assert!(
+            probe
+                .cache()
+                .orders(None, None, None, None, None)
+                .is_empty()
+        );
+
+        // At `deciding_from` (12:00Z), fresh quote arrives and the handle opens the target orders.
+        clock
+            .borrow_mut()
+            .advance_time(UnixNanos::from(at("2026-10-22T12:00:00Z")), true);
+        let fresh = QuoteTick::new(
+            InstrumentId::from(AUD),
+            Price::from("0.69990"),
+            Price::from("0.70010"),
+            Quantity::from(1),
+            Quantity::from(1),
+            UnixNanos::from(at("2026-10-22T11:30:00Z")),
+            UnixNanos::from(at("2026-10-22T11:30:00Z")),
+        );
+        probe.cache_rc().borrow_mut().add_quote(fresh).unwrap();
+        features.handle_quote(&fresh).unwrap();
+
+        assert_eq!(decide_now(&handle, &mut probe).unwrap(), None);
+        assert!(
+            !probe
+                .cache()
+                .orders(None, None, None, None, None)
+                .is_empty()
+        );
     }
 
     #[rstest]
@@ -2270,6 +2329,7 @@ mod tests {
     fn dataset(_models: PathBuf) -> Mode {
         Mode::Dataset {
             rows: SettledRows::default(),
+            deciding_from: Timestamp::UNIX_EPOCH,
         }
     }
 
@@ -2426,6 +2486,7 @@ mod tests {
             &blueprint_of(&features, &config, requirements()),
             &Mode::Dataset {
                 rows: SettledRows::default(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         )
         .unwrap();
@@ -4098,6 +4159,7 @@ mod tests {
         } else {
             Mode::Dataset {
                 rows: SettledRows::default(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             }
         };
 
@@ -4145,6 +4207,7 @@ mod tests {
         let config = StandardConfig::<Plain>::load(toml).unwrap();
         let mode = Mode::Dataset {
             rows: SettledRows::default(),
+            deciding_from: Timestamp::UNIX_EPOCH,
         };
 
         let err = ModelHandle::from_config(&config, &mode).unwrap_err();

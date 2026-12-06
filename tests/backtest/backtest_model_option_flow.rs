@@ -183,6 +183,7 @@ fn rows() -> Vec<(Timestamp, f64)> {
         &requirements,
         &Mode::Dataset {
             rows: SettledRows::default(),
+            deciding_from: Timestamp::UNIX_EPOCH,
         },
     );
     let catalog = catalog();
@@ -396,6 +397,7 @@ mod on_october_s_future {
             &requirements,
             &Mode::Dataset {
                 rows: SettledRows::default(),
+                deciding_from: Timestamp::UNIX_EPOCH,
             },
         );
         let catalog = catalog();

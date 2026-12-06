@@ -458,6 +458,12 @@ impl Dataset {
         self.fingerprint
     }
 
+    /// Returns the warmup duration `build` and `prepare` prepend before the first missing day.
+    #[must_use]
+    pub const fn warmup(&self) -> SignedDuration {
+        self.warmup
+    }
+
     /// Returns the days `first` to `last` that the catalog does not cover, a partly covered day
     /// included.
     ///

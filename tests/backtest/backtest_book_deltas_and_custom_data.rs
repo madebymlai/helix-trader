@@ -19,7 +19,7 @@ use helix_trader::{
         warmup::CustomIndicator,
     },
 };
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use nautilus_common::actor::DataActor;
 use nautilus_core::UnixNanos;
 use nautilus_indicators::indicator::Indicator;
@@ -328,6 +328,7 @@ fn a_feature_on_custom_data_and_quotes_gets_both_replayed_in_time_order() {
         &requirements,
         &Mode::Dataset {
             rows: SettledRows::default(),
+            deciding_from: Timestamp::UNIX_EPOCH,
         },
     );
     let backtest = Backtest {

@@ -407,7 +407,14 @@ pub(crate) fn replay_of(
     to: Timestamp,
 ) -> anyhow::Result<Vec<TargetRow>> {
     let rows = SettledRows::default();
-    let (probe, _) = probe(features, config, &Mode::Dataset { rows: rows.clone() });
+    let (probe, _) = probe(
+        features,
+        config,
+        &Mode::Dataset {
+            rows: rows.clone(),
+            deciding_from: Timestamp::UNIX_EPOCH,
+        },
+    );
     backtest(catalog.path(), from, to).run_dataset(probe)?;
     rows.take()
 }
