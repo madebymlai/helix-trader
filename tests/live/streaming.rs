@@ -328,16 +328,20 @@ fn streamed_dataset() {
     let config = ModelEmaConfig::load(MODEL_EMA_CONFIG).unwrap();
     let (first, last) = dataset::days(start, end);
 
-    let built = config
+    let dataset = config
         .blueprint()
         .unwrap()
         .unwrap()
         .dataset(&catalog)
-        .unwrap()
+        .unwrap();
+    let built = dataset
         .build(first, last, |from, to| {
             let requirements = config.data_requirements();
             let rows = SettledRows::default();
-            let mode = Mode::Dataset { rows: rows.clone() };
+            let mode = Mode::Dataset {
+                rows: rows.clone(),
+                deciding_from: from + dataset.warmup(),
+            };
             let venue = config.model().dataset;
             Backtest {
                 catalog: catalog.clone(),

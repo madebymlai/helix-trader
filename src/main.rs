@@ -32,7 +32,7 @@ use helix_trader::{
     },
     venues::{self, HistoryVenueArgs, LiveVenueArgs},
 };
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use nautilus_common::logging::{
     bridge::init_tracing, init_logging, logger::LoggerConfig, writer::FileWriterConfig,
 };
@@ -438,8 +438,12 @@ fn backtest_strategy<S: Runnable>(
             );
         }
         let dataset = blueprint.dataset(catalog)?;
+        let dataset_warmup = dataset.warmup();
         let (first, last) = dataset::days(start, end);
-        let built = dataset.build(first, last, |from, to| run.replay::<S>(&config, from, to))?;
+        let built = dataset.build(first, last, |from, to| {
+            run.replay::<S>(&config, dataset_warmup, from, to)
+        })?;
+
         if let (Some(from), Some(to)) = (built.first(), built.last()) {
             println!("built {} days of the dataset, {from} to {to}", built.len());
         }
@@ -608,11 +612,13 @@ impl DatasetRun {
             .context(DATASET_BALANCE)
     }
 
-    /// Returns the rows that the model strategy `S` of `config` settles over `[start, end]`.
+    /// Returns the rows that the model strategy `S` of `config` settles over `[start, end]`,
+    /// suppressing decisions inside the `warmup` prefix `[start, start + warmup)`.
     ///
     /// # Errors
     ///
     /// Returns an error if:
+    /// - `start + warmup` overflows.
     /// - The strategy cannot be built.
     /// - The run fails.
     /// - A target's order was denied, or a side's reference size rounds to none
@@ -620,12 +626,16 @@ impl DatasetRun {
     fn replay<S: Runnable>(
         &self,
         config: &StandardConfig<S::Params>,
+        warmup: SignedDuration,
         start: Timestamp,
         end: Timestamp,
     ) -> anyhow::Result<Vec<TargetRow>> {
         let requirements = config.data_requirements();
         let rows = SettledRows::default();
-        let mode = Mode::Dataset { rows: rows.clone() };
+        let mode = Mode::Dataset {
+            rows: rows.clone(),
+            deciding_from: start.checked_add(warmup)?,
+        };
         let venue = config.model().dataset;
         let backtest = Backtest {
             catalog: self.catalog.clone(),
@@ -734,8 +744,9 @@ fn train<S: Runnable>(
         anyhow::bail!("the {name} strategy trades on no model");
     };
     run.refuse_balance(&config)?;
+    let dataset_warmup = blueprint.dataset_warmup();
     let training = blueprint.training(&args.catalog, &args.models)?;
-    let replay = |start, end| run.replay::<S>(&config, start, end);
+    let replay = |start, end| run.replay::<S>(&config, dataset_warmup, start, end);
     match trains {
         Trains::At(at) => reported(meter, at, &training.train_at(at, replay)),
         Trains::Over { from, to } => {

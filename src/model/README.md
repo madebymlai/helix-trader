@@ -195,7 +195,7 @@ Each `DatasetRow` ([`dataset.rs`](dataset.rs)) is self-contained:
 
 ### Building datasets
 
-Datasets store by day keyed by strategy and fingerprint. Builds replay from `first_missing_day - warmup` through `last_day + limit (+ latency + 1m)` using existing catalog data (without fetching missing history).
+Datasets store by day keyed by strategy and fingerprint. Builds replay from `first_missing_day - warmup` through `last_day + limit (+ latency + 1m)` using existing catalog data (without fetching missing history), keeping `Warmup::is_warming()` true until `first_missing_day` (`Mode::Dataset { deciding_from }`) so no simulated target brackets open during the warmup prefix.
 
 - **Warmup sizing**: Declare `FeatureSetBuilder::warmup` to cover the full causal dependency depth of every feature and event filter so replaying from `t - warmup` and from `t - warmup - Δ` agree at `t` (start-time invariance). Calendar-anchored or chained periodic refits must include the full anchor-plus-lookback depth, not just the inner lookback window. Recursive features (EMA, Wilder ATR) need roughly 5x to 10x their longest period to make start-state dependence negligible. Warmup is calendar time, so size it to cover required trading bars across the longest market closure (weekends/holidays). Longer warmups increase live history requests (one 23-hour request per series) and single-timestamp `train --at` replay time.
 - **Maintenance**: Rebuilding deletes existing covered day files before rewriting. Never consolidate the dataset directory (consolidation destroys per-day intervals). Incomplete days at `train --at t` replay up to `t` without caching as complete. Never run concurrent writers (such as a backtest and live retraining) against the same catalog and store.

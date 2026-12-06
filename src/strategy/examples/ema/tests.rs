@@ -613,6 +613,7 @@ fn runnable_in_live_mode_requests_its_warmup_at_start() {
 fn runnable_refuses_dataset_mode() {
     let mode = crate::model::handle::Mode::Dataset {
         rows: crate::model::handle::SettledRows::default(),
+        deciding_from: Timestamp::UNIX_EPOCH,
     };
     let err =
         <EmaCross as crate::strategy::Runnable>::new(EmaCrossConfig::load(CONFIG).unwrap(), mode)

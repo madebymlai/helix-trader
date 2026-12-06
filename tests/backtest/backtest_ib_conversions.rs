@@ -209,7 +209,10 @@ fn rows() -> Vec<TargetRow> {
         logging: LoggerConfig::default(),
     };
     let rows = SettledRows::default();
-    let mode = Mode::Dataset { rows: rows.clone() };
+    let mode = Mode::Dataset {
+        rows: rows.clone(),
+        deciding_from: Timestamp::UNIX_EPOCH,
+    };
 
     backtest
         .run_dataset(ModelEma::new(config, mode).unwrap())

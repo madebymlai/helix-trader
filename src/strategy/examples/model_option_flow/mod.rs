@@ -231,6 +231,7 @@ mod tests {
             },
             TestMode::Dataset => Mode::Dataset {
                 rows: SettledRows::default(),
+                deciding_from: jiff::Timestamp::UNIX_EPOCH,
             },
         };
         let config =

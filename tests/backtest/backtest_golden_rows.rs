@@ -29,6 +29,7 @@ use helix_trader::{
     },
 };
 use jiff::{SignedDuration, Timestamp};
+use nautilus_core::UnixNanos;
 use rstest::rstest;
 
 use crate::common::{
@@ -95,14 +96,27 @@ fn the_rows_of_the_example_model_strategy_are_the_snapshots() {
         .build(first, last, |start, end| {
             let requirements = config.data_requirements();
             let rows = SettledRows::default();
-            let mode = Mode::Dataset { rows: rows.clone() };
+            let mode = Mode::Dataset {
+                rows: rows.clone(),
+                deciding_from: start + dataset.warmup(),
+            };
             let backtest = Backtest {
                 bar_types: requirements.bar_types,
                 ticks: requirements.ticks,
                 ..backtest(catalog.path(), start, end)
             };
             backtest.run_dataset(ModelEma::new(config.clone(), mode)?)?;
-            rows.take()
+            let settled = rows.take()?;
+            assert!(
+                settled
+                    .iter()
+                    .all(|row| row.decision.ts_event >= UnixNanos::from(from)),
+                "dataset replay opened targets during warmup before {from}: first={:?}",
+                settled
+                    .first()
+                    .map(|row| Timestamp::from(row.decision.ts_event))
+            );
+            Ok(settled)
         })
         .unwrap();
     let manifest = dataset.manifest().unwrap();

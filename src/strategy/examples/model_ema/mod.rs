@@ -518,12 +518,15 @@ mod tests {
     }
 
     #[rstest]
-    fn runnable_in_dataset_mode_starts_without_warmup_gate() {
+    fn runnable_in_dataset_mode_gates_warmup_until_deciding_from() {
         let aud = InstrumentAny::CurrencyPair(audusd_sim());
         let cache = Rc::new(RefCell::new(Cache::default()));
         cache.borrow_mut().add_instrument(aud).unwrap();
+        let deciding_from =
+            jiff::Timestamp::from(UnixNanos::from(NOW)) + jiff::SignedDuration::from_hours(1);
         let mode = Mode::Dataset {
             rows: crate::model::handle::SettledRows::default(),
+            deciding_from,
         };
         let mut strategy = ModelEma::new(ModelEmaConfig::load(CONFIG).unwrap(), mode).unwrap();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -538,10 +541,15 @@ mod tests {
         )));
         strategy
             .core
-            .register(TraderId::from("HELIX-001"), clock, cache, portfolio)
+            .register(TraderId::from("HELIX-001"), clock.clone(), cache, portfolio)
             .unwrap();
         DataActor::on_start(&mut strategy).unwrap();
 
+        assert!(strategy.warmup().is_warming());
+
+        clock
+            .borrow_mut()
+            .advance_time(UnixNanos::from(deciding_from), true);
         assert!(!strategy.warmup().is_warming());
     }
 }
