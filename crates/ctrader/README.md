@@ -60,7 +60,7 @@ Live quotes derive from cTrader spot events merged by the same millisecond rule:
 
 ### Identity and CFDs
 
-Instrument IDs use `<SYMBOL>.<VENUE>` (resolved by symbol name because numeric cTrader symbol IDs vary by server). Known currency-backed symbols decode as Nautilus `Cfd` instruments (`FX` asset class for fiat bases like `EUR`, `Commodity` for metals like `XAU`, `Cryptocurrency` for crypto). Cash and forward index symbols classified under cTrader's index asset classes/categories decode as `AssetClass::Index` `Cfd` instruments with `base_currency: None`. Equities, non-currency commodities, bonds, test symbols, and spread-betting contracts are rejected.
+Instrument IDs use `<SYMBOL>.<VENUE>` (resolved by symbol name because numeric cTrader symbol IDs vary by server). Currency-backed and index symbols decode as Nautilus `Cfd` instruments ([`common/parse.rs`](src/common/parse.rs)); equities, non-currency commodities, bonds, and spread-betting contracts are rejected.
 
 ### Margins
 
