@@ -2732,7 +2732,7 @@ mod tests {
         assert_eq!(
             (asked("start"), asked("end")),
             (
-                "2026-11-12T00:00:00Z".parse().unwrap(),
+                "2026-11-06T00:00:00Z".parse().unwrap(),
                 "2026-11-13T09:31:40.093383Z".parse().unwrap()
             )
         );
@@ -2743,6 +2743,59 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    /// A gap starting one nanosecond past UTC midnight before a weekend still asks Databento from
+    /// UTC midnight across the preceding weekdays (`#155`).
+    #[rstest]
+    fn a_cme_group_fill_starting_off_utc_midnight_asks_databento_from_utc_midnight() {
+        let dir = tempfile::tempdir().unwrap();
+        let lse = MockLse::start(vec![
+            Reply::json(PAIRS_GCZ6),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+            Reply::refusal(404, DATA_UNAVAILABLE),
+        ]);
+        let databento = MockDatabento::start();
+        let requirements = DataRequirements {
+            bar_types: vec![],
+            ticks: vec![TickSeries {
+                data: NautilusDataType::TradeTick,
+                instrument_id: InstrumentId::from(GCZ26),
+            }],
+            custom: vec![],
+            options: vec![],
+            warmup: SignedDuration::ZERO,
+        };
+
+        fill_from(
+            dir.path(),
+            &lse,
+            Some(&databento),
+            &requirements,
+            vec![],
+            (
+                "2018-06-29T00:00:00.000000001Z".parse().unwrap(),
+                "2018-06-30T23:59:59.999999999Z".parse().unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let calls = databento.calls();
+        let definition = calls
+            .iter()
+            .find(|call| call.param("schema") == Some("definition"))
+            .unwrap();
+
+        let asked = |param: &str| {
+            Timestamp::from_nanosecond(definition.param(param).unwrap().parse().unwrap()).unwrap()
+        };
+        assert_eq!(
+            (asked("start"), asked("end")),
+            (
+                "2018-06-25T00:00:00Z".parse().unwrap(),
+                "2018-07-01T00:00:00Z".parse().unwrap()
+            )
         );
     }
 
